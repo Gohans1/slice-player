@@ -1,0 +1,109 @@
+/// Tags and duration of WAV files.
+namespace media
+
+const RIFF_HEAD_BYTES: u64 = 12
+const CHUNK_HEAD_BYTES: u64 = 8
+
+@derive(Copy)
+priv struct RiffChunk {
+    at: u64
+    len: u64
+    /// Where the next chunk starts.
+    next: u64
+}
+
+/// The chunk at `at` in a list ending at `limit`, or `.None` where the chunks end.
+priv fn next_chunk(mut input: FileInput, at: u64, limit: u64) -> Option<RiffChunk> needs { std.sys.Fs } fails { Unreadable } {
+    if limit < at + CHUNK_HEAD_BYTES { return .None }
+    let head = input.read(at, CHUNK_HEAD_BYTES)?
+    let len = std.bytes.load_u32_le(head, 4).to_u64()
+    if !is_chunk_name(head[0..4]) || len > limit - at { return .None }
+    let next = at + CHUNK_HEAD_BYTES + len
+    // Chunks of odd length should be padded, but not every tool does it
+    if len % 2 == 1 && next < limit {
+        let after = input.read_some(next, 4)?
+        let is_unpadded = limit - next > 4 && after[0] != 0 && is_chunk_name(after)
+        if !is_unpadded { next += 1 }
+    }
+    .Some(RiffChunk { at, len, next })
+}
+
+/// Four printable characters, with spaces only at the end.
+priv fn is_chunk_name(name: [u8]) -> bool {
+    let has_space = false
+    for byte in name {
+        if byte < ' ' || byte > '~' || has_space && byte != ' ' { return false }
+        has_space = byte == ' '
+    }
+    name.len() == 4
+}
+
+pub fn RiffChunk.content(c: RiffChunk, mut input: FileInput) -> Vec<u8> needs { std.sys.Fs } fails { Unreadable } {
+    input.read(c.at + CHUNK_HEAD_BYTES, c.len)?
+}
+
+priv fn read_wav_song(mut input: FileInput) -> SongFile needs { std.sys.Fs } fails { Unreadable } {
+    let riff = input.read(0, RIFF_HEAD_BYTES)?
+    if !riff[0..4].eq(b"RIFF") || !riff[8..12].eq(b"WAVE") { fail Unreadable {} }
+    let id3: Option<SongTags> = .None
+    let info = SongTags.default()
+    let format: Vec<u8> = []
+    let samples: u64 = 0
+    let data_len: u64 = 0
+    let at = RIFF_HEAD_BYTES
+    while next_chunk(mut input, at, input.len)? is .Some(chunk) {
+        at = chunk.next
+        let name = input.read(chunk.at, 4)?
+        if name.view_of().eq(b"fmt ") && format.is_empty() {
+            format = chunk.content(mut input)?
+        } else if name.view_of().eq(b"fact") && samples == 0 {
+            samples = u32_le(chunk.content(mut input)?, 0)?.to_u64()
+        } else if name.view_of().eq(b"data") && data_len == 0 {
+            data_len = chunk.len
+        } else if name.view_of().eq(b"LIST") {
+            read_info_list(mut input, chunk, mut info)?
+        } else if (name.view_of().eq(b"ID3 ") || name.view_of().eq(b"id3 ")) && chunk.len >= ID3_HEAD_BYTES {
+            add_tags(mut id3, parse_id3v2(chunk.content(mut input)?)?)
+        }
+    }
+    SongFile { tags: id3.unwrap_or(info), duration_ms: wav_duration_ms(format, samples, data_len)? }
+}
+
+priv fn read_info_list(mut input: FileInput, list: RiffChunk, mut info: SongTags) needs { std.sys.Fs } fails { Unreadable } {
+    let from = list.at + CHUNK_HEAD_BYTES
+    let end = from + list.len
+    if list.len < 4 || end > input.len { fail Unreadable {} }
+    if !input.read(from, 4)?.view_of().eq(b"INFO") { return }
+    let at = from + 4
+    while next_chunk(mut input, at, end)? is .Some(entry) {
+        at = entry.next
+        let name = std.text.ascii_lower_str(latin1_text(input.read(entry.at, 4)?))
+        if name == "inam" && info.title.is_none() { info.title = info_text(entry.content(mut input)?) }
+        if name == "iart" && info.artist.is_none() { info.artist = info_text(entry.content(mut input)?) }
+    }
+}
+
+priv fn info_text(bytes: [u8]) -> Option<str> {
+    let from: u64 = 0
+    while from < bytes.len() && bytes[from] == 0 { from += 1 }
+    try_utf8(bytes[from..])
+}
+
+priv fn wav_duration_ms(format: [u8], counted_samples: u64, data_len: u64) -> u64 fails { Unreadable } {
+    if format.len() < 16 || data_len == 0 { fail Unreadable {} }
+    let declared_tag = u16_le(format, 0)?
+    // More than 255 channels were never told apart from their low byte
+    let channels = format[2].to_u64()
+    let rate = u32_le(format, 4)?.to_u64()
+    let bytes_per_second = u32_le(format, 8)?.to_u64()
+    let sample_bits = u16_le(format, 14)?.to_u64()
+    if declared_tag == TAG_EXTENSIBLE && format.len() < 40 { fail Unreadable {} }
+    let tag = if declared_tag == TAG_EXTENSIBLE { u16_le(format, 24)? } else { declared_tag }
+    if channels == 0 || sample_bits % 8 != 0 { fail Unreadable {} }
+
+    let is_pcm = tag == TAG_PCM || tag == TAG_FLOAT
+    if !is_pcm && counted_samples == 0 { fail Unreadable {} }
+    let samples = if is_pcm && sample_bits > 0 { data_len / (channels * sample_bits / 8) } else { counted_samples }
+    if rate > 0 && samples > 0 { return div_round(samples * 1000, rate) }
+    if bytes_per_second > 0 { div_round(data_len * 1000, bytes_per_second) } else { 0 }
+}

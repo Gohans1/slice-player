@@ -1,0 +1,9 @@
+/// Audio analysis, thumbnails, tags and external tools for the Slice Player engine.
+Package {
+    name: "media"
+    deps: [
+        Dep { name: "flac", source: .Blood }
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: Ffi { symbols: ["GetFileAttributesExW"] }
+}

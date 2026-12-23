@@ -1,0 +1,55 @@
+/// Tags and duration of FLAC files.
+namespace media
+
+const FLAC_STREAM_INFO: u8 = 0
+const FLAC_COMMENTS: u8 = 4
+const FLAC_PICTURE: u8 = 6
+
+priv fn read_flac_song(mut input: FileInput) -> SongFile needs { std.sys.Fs } fails { Unreadable } {
+    let id3: Option<SongTags> = .None
+    let at: u64 = 0
+    if input.read_some(0, 3)?.view_of().eq(b"ID3") {
+        let Id3Read { tags, end } = read_id3v2(mut input, 0)?
+        id3 = .Some(tags)
+        at = end
+    }
+    if !input.read(at, 4)?.view_of().eq(b"fLaC") { fail Unreadable {} }
+    at += 4
+
+    let duration_ms: Option<u64> = .None
+    let comments: Option<SongTags> = .None
+    let picture: Option<Vec<u8>> = .None
+    loop {
+        let head = input.read(at, 4)?
+        let kind = head[0] & 0x7f
+        let len = std.bytes.load_u24_be(head, 1).to_u64()
+        let body = at + 4
+        at = body + len
+        if duration_ms.is_none() {
+            if kind != FLAC_STREAM_INFO { fail Unreadable {} }
+            duration_ms = .Some(stream_info_ms(input.read(body, len)?)?)
+        } else if kind == FLAC_COMMENTS && len > 0 {
+            comments = .Some(parse_vorbis_comments(input.read(body, len)?)?)
+        } else if kind == FLAC_PICTURE && picture.is_none() {
+            picture = parse_flac_picture(input.read(body, len)?)
+        }
+        let is_last = head[0] & 0x80 != 0
+        if is_last { break }
+    }
+    if at > input.len { fail Unreadable {} }
+
+    if comments.is_none() && picture.is_none() {
+        return SongFile { tags: id3.unwrap_or(SongTags.default()), duration_ms: duration_ms.unwrap_or(0) }
+    }
+    let tags = comments.unwrap_or(SongTags.default())
+    if tags.picture.is_none() { tags.picture = picture }
+    SongFile { tags, duration_ms: duration_ms.unwrap_or(0) }
+}
+
+priv fn stream_info_ms(info: [u8]) -> u64 fails { Unreadable } {
+    if info.len() < 34 { fail Unreadable {} }
+    let fields = std.bytes.load_u64_be(info, 10)
+    let rate = fields >> 44
+    let samples = fields & 0xf_ffff_ffff
+    if rate == 0 { 0 } else { samples * 1000 / rate }
+}

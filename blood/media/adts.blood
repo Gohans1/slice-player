@@ -1,0 +1,67 @@
+/// Tags and duration of raw AAC files, a bare run of ADTS frames.
+namespace media
+
+/// What stays the same from frame to frame.
+const ADTS_STREAM_MASK: u32 = 0xffff_ffe0
+const ADTS_RATES: [u32; 15] = [96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8000, 7350, 0, 0]
+const ADTS_HEAD_BYTES: u64 = 7
+const ADTS_CHECKSUM_BYTES: u64 = 2
+
+@derive(Copy)
+priv struct AdtsFrame { bitrate: u64, end: u64 }
+
+/// The next frame at or after `from` that another frame of the same stream follows.
+priv fn find_adts_frame(mut input: FileInput, from: u64) -> Option<AdtsFrame> needs { std.sys.Fs } fails { Unreadable } {
+    let search_at = from
+    while input.find_frame_sync(search_at)? is .Some(at) {
+        let head: [u8; 6] = [0; 6]
+        for n in 0..6 { head[n] = input.byte(at + n)? }
+        let _ = input.byte(at + ADTS_HEAD_BYTES - 1)?
+        let rate_index = (head[2] >> 2 & 15).to_u64()
+        if rate_index == 15 { fail Unreadable {} }
+        let len = (head[3].to_u64() & 3) << 11 | head[4].to_u64() << 3 | head[5].to_u64() >> 5
+        let head_len = if head[1] & 1 == 0 { ADTS_HEAD_BYTES + ADTS_CHECKSUM_BYTES } else { ADTS_HEAD_BYTES }
+        let next_at = at + std.num.max(len, head_len)
+        if next_at + 4 > input.len { return .None }
+        let next = std.bytes.Bytes.new()
+        for n in 0..4 { next.push_byte(input.byte(next_at + n)?) }
+        if u32_be(head, 0)? & ADTS_STREAM_MASK == u32_be(next, 0)? & ADTS_STREAM_MASK {
+            let bitrate = len * ADTS_RATES[rate_index].to_u64() / 1024 * 8 / 1024
+            return .Some(AdtsFrame { bitrate, end: at + len })
+        }
+        search_at = next_at
+    }
+    .None
+}
+
+priv fn read_adts_song(mut input: FileInput) -> SongFile needs { std.sys.Fs } fails { Unreadable } {
+    let id3: Option<SongTags> = .None
+    let audio_len = input.len
+    let at = input.first_content()?
+    while input.read_some(at, 3)?.view_of().eq(b"ID3") {
+        let Id3Read { tags, end } = read_id3v2(mut input, at)?
+        add_tags(mut id3, tags)
+        // The library's durations count the tag's own ten header bytes as audio
+        audio_len = audio_len.saturating_sub(end - at - ID3_HEAD_BYTES)
+        at = end
+    }
+    let .Some(first) = find_adts_frame(mut input, at)? else { fail Unreadable {} }
+    if first.bitrate == 0 { fail Unreadable {} }
+    let id3v1 = read_id3v1(mut input)?
+    if id3v1.is_some() { audio_len = audio_len.saturating_sub(ID3V1_BYTES) }
+
+    let frames: u64 = 1
+    let bitrates = first.bitrate
+    let search_at = first.end
+    while find_adts_frame(mut input, search_at)? is .Some(frame) {
+        frames += 1
+        bitrates += frame.bitrate
+        // A frame that claims no length at all would be found again and again
+        search_at = std.num.max(frame.end, search_at + 1)
+    }
+    let bitrate = bitrates / frames
+    SongFile {
+        tags: id3 ?? id3v1 ?? SongTags.default(),
+        duration_ms: if bitrate > 0 { audio_len * 8 / bitrate } else { 0 },
+    }
+}

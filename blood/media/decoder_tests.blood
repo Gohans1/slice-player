@@ -1,0 +1,217 @@
+namespace media
+
+/// Short files kept with the package, made by ffmpeg.
+priv fn fixture(name: str) -> str { "media/fixtures/$name" }
+
+priv fn measured(path: str) -> LoudnessMeasurement
+    needs { WaveformJobs, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { AnalysisError, NotFound }
+{
+    let .Some(loudness) = analyze_audio_file(path, WAVEFORM_POINTS)?.loudness else { fail NotFound {} }
+    loudness
+}
+
+priv fn is_near(a: f64, b: f64, tolerance: f64) -> bool { (a - b).abs() <= tolerance }
+
+priv fn mean(xs: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for x in xs { sum += x }
+    sum / xs.len().to_f64()
+}
+
+@derive(Copy)
+priv struct EngineMeasurement { channels: u64, rate: u32, loudness: f64, true_peak: f64 }
+
+/// 16-bit noise that is the same on every machine, louder in each further channel.
+priv fn noise(channels: u64, frames: u64) -> Vec<u8> {
+    let data = std.bytes.Bytes.new()
+    let state: u64 = 1
+    for _ in 0..frames {
+        for c in 0..channels {
+            state = (state * 48_271) % 2_147_483_647
+            data.push_u16_le((((state % 8192).to_i64() - 4096) * (c + 1).to_i64()).to_u16())
+        }
+    }
+    data.into_vec()
+}
+
+priv fn noise_wav(channels: u64, rate: u32, frames: u64) -> Vec<u8> {
+    wav_file(1, channels.to_u16(), rate, 16, noise(channels, frames))
+}
+
+priv fn noise_flac(channels: u64, rate: u32, frames: u64) -> Vec<u8> fails { flac.Error } {
+    let format = flac.Format { sample_rate: rate, channels: channels.to_u8(), bits_per_sample: 16 }
+    flac.encode(format, noise(channels, frames))?
+}
+
+priv fn wav_file(tag: u16, channels: u16, rate: u32, bits: u16, data: [u8]) -> Vec<u8> {
+    let file = std.bytes.Bytes.new()
+    file.push_str("RIFF")
+    file.push_u32_le((36 + data.len()).to_u32())
+    file.push_str("WAVEfmt ")
+    file.push_u32_le(16)
+    file.push_u16_le(tag)
+    file.push_u16_le(channels)
+    file.push_u32_le(rate)
+    file.push_u32_le(rate * channels.to_u32() * (bits / 8).to_u32())
+    file.push_u16_le(channels * (bits / 8))
+    file.push_u16_le(bits)
+    file.push_str("data")
+    file.push_u32_le(data.len().to_u32())
+    file.push_bytes(data)
+    file.into_vec()
+}
+
+@timeout(ms: 600_000)
+test "half the amplitude is 6 dB quieter and half as high in the waveform" {
+    provide { std.sys.Host, WaveformJobs.Memory } {
+        let loud = analyze_audio_file(fixture("loud.opus"), 1000)?
+        let quiet = analyze_audio_file(fixture("quiet.opus"), 1000)?
+        let loud_level = loud.loudness.get()?
+        let quiet_level = quiet.loudness.get()?
+        assert is_near(loud_level.loudness - quiet_level.loudness, 6.0, 0.6)
+        assert is_near(loud_level.true_peak - quiet_level.true_peak, 6.0, 0.7)
+        assert loud.peaks.len() == 1000
+        assert quiet.peaks.len() == 1000
+        assert is_near(mean(loud.peaks), 0.5, 0.1)
+        assert is_near(mean(quiet.peaks), 0.25, 0.05)
+    }
+}
+
+@timeout(ms: 600_000)
+test "lossy files measure like ffmpeg's own meter" {
+    provide { std.sys.Host, WaveformJobs.Memory } {
+        // The numbers `ffmpeg -af ebur128=peak=true` prints, which the oldest songs in the library
+        // carry. AC-3 is a codec only ffmpeg knows.
+        let printed: [(str, f64, f64); 3] = [("mono.mp3", -25.6, -12.2), ("stereo.opus", -7.3, -4.1), ("tone.ac3", -9.7, -6.0)]
+        for (name, loudness, true_peak) in printed {
+            let ours = measured(fixture(name))?
+            assert is_near(ours.loudness, loudness, 0.1)
+            assert is_near(ours.true_peak, true_peak, 0.2)
+        }
+    }
+}
+
+@timeout(ms: 600_000)
+test "every sample layout measures exactly as the Rust engine did" {
+    provide { std.sys.Host, WaveformJobs.Memory } {
+        let dir = std.test.TempDir.with_prefix("media-decoder")?
+        defer std.test.TempDir.close_quiet(move dir)
+        // Measured by the Rust engine on the same bytes
+        let expected = [
+            EngineMeasurement { channels: 1, rate: 44_100, loudness: -19.718477692634202, true_peak: -13.90792663181696 },
+            EngineMeasurement { channels: 2, rate: 48_000, loudness: -12.687536391056915, true_peak: -7.83325618030414 },
+            EngineMeasurement { channels: 6, rate: 96_000, loudness: 0.39658270618110525, true_peak: 2.356321629714081 },
+            EngineMeasurement { channels: 2, rate: 192_000, loudness: -12.568453547365015, true_peak: -12.041199826559248 },
+        ]
+        let path = dir.join("noise.wav")?
+        for engine in expected {
+            std.sys.Fs.write(path, noise_wav(engine.channels, engine.rate, engine.rate.to_u64() * 2))?
+            let ours = measured(path)?
+            assert is_near(ours.loudness, engine.loudness, 1.0e-9)
+            assert is_near(ours.true_peak, engine.true_peak, 1.0e-9)
+        }
+    }
+}
+
+@timeout(ms: 600_000)
+test "an MP4 keeps the encoder's lead-in, as every stored waveform does" {
+    provide { std.sys.Host, WaveformJobs.Memory } {
+        let peaks = analyze_audio_file(fixture("lead_in.m4a"), WAVEFORM_POINTS)?.peaks
+        // 1024 samples at 44.1 kHz are 23 ms, and a point covers 5 ms
+        assert peaks[2] < 0.1
+        assert peaks[10] > 0.4
+    }
+}
+
+@timeout(ms: 600_000)
+test "FLAC and WAV copies of a song give the same analysis" {
+    provide { std.sys.Host, WaveformJobs.Memory } {
+        let dir = std.test.TempDir.with_prefix("media-decoder")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let wav = dir.join("song.wav")?
+        std.sys.Fs.write(wav, noise_wav(2, 44_100, 70_000))?
+        let copy = dir.join("song.flac")?
+        std.sys.Fs.write(copy, noise_flac(2, 44_100, 70_000)?)?
+        let from_wav = analyze_audio_file(wav, WAVEFORM_POINTS)?
+        let from_flac = analyze_audio_file(copy, WAVEFORM_POINTS)?
+        assert from_flac.loudness.is_some()
+        assert from_flac.peaks == from_wav.peaks
+        assert from_flac.loudness == from_wav.loudness
+    }
+}
+
+@timeout(ms: 600_000)
+test "silence has a waveform but no loudness" {
+    provide { std.sys.Host, WaveformJobs.Memory } {
+        let result = analyze_audio_file(fixture("silent.opus"), 1000)?
+        assert result.loudness is .None
+        assert result.peaks == Vec.filled(1000, 0.0)
+    }
+}
+
+test "a missing file can't be analysed" {
+    provide { std.sys.Host, WaveformJobs.Memory } {
+        let missing = r"C:\no\such\song.opus"
+        assert (try analyze_audio_file(missing, 1000)).err() == .Some(.Missing(missing.clone()))
+    }
+}
+
+@timeout(ms: 600_000)
+test "a file nothing can decode gets flat placeholder peaks" {
+    provide { std.sys.Host, WaveformJobs.Memory } {
+        let dir = std.test.TempDir.with_prefix("media-decoder")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let corrupt = dir.join("corrupt.opus")?
+        std.sys.write_text(corrupt, "not valid audio bytes")?
+        let result = analyze_audio_file(corrupt, 1000)?
+        assert result.peaks == Vec.filled(1000, 0.1)
+        assert result.loudness is .None
+    }
+}
+
+/// A machine on which no program starts.
+priv layer NoPrograms: std.sys.Process needs { std.sys.Process } { .. }
+
+@timeout(ms: 600_000)
+test "without a working ffmpeg there is an error instead of a placeholder" {
+    provide { std.sys.Host, WaveformJobs.Memory } {
+        let unstartable = provide { NoPrograms } { try analyze_audio_file(fixture("loud.opus"), 1000) }
+        assert unstartable is .Err(.DecoderUnavailable(_))
+        // `where` starts, but takes neither a file to decode nor `-version`
+        let broken = try decode_with_ffmpeg("where", fixture("loud.opus"), .Other, { => false })
+        assert broken is .Err(.DecoderUnavailable(_))
+    }
+}
+
+@timeout(ms: 600_000)
+test "a decoder that gets stuck or crashes gives an error, not the part it got to" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("media-decoder")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let song = dir.join("song.wav")?
+        std.sys.Fs.write(song, noise_wav(1, 8_000, 20_000))?
+        let stuck = try decode_tool_output("cmd", ["/d", "/c", "type $song& $HANG"], std.time.seconds(3), { => false })
+        assert stuck is .Err(.DecoderUnavailable(_))
+        // What Windows ends a program with after an access violation
+        let crashed = try decode_tool_output("cmd", ["/d", "/c", "type $song& exit -1073741819"], FFMPEG_SILENCE, { => false })
+        assert crashed is .Err(.DecoderUnavailable(_))
+    }
+}
+
+test "cancelling a file under another spelling stops its analysis" {
+    provide { std.sys.Host, WaveformJobs.Memory } {
+        let dir = std.test.TempDir.with_prefix("media-decoder")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let song = dir.join("Song.wav")?
+        std.sys.Fs.write(song, noise_wav(1, 8_000, 200_000))?
+        let respelled = "${dir.path().replace("\\", "/")}/x/../SONG.WAV"
+        let outcome = try analyze_audio_file_with(song, 1000, { =>
+            assert is_waveform_busy()
+            cancel_waveform_for_file(respelled)
+            false
+        })
+        assert outcome is .Err(.Cancelled)
+        assert !is_waveform_busy()
+    }
+}

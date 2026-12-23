@@ -1,0 +1,40 @@
+/// The dates of a file. std's `Stat` leaves out when it was made, and ends in the year 2262.
+namespace media
+
+/// Provided at a root: `provide { media.FileAttributes } { .. }`.
+pub shareable extern service FileAttributes {
+    priv fn read_attributes(@ptr path: [u16], level: u32, @ptr mut data: [u32]) -> i32 = "GetFileAttributesExW";
+}
+
+/// `GetFileExInfoStandard`
+const STANDARD_ATTRIBUTES: u32 = 0
+/// From 1601, where Windows starts counting, to 1970.
+const UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000
+
+/// What sets one state of a file apart from another. The dates are nanoseconds since 1970.
+priv struct FileFacts {
+    len: u64
+    modified: str
+    created: str
+}
+
+/// `.None` when there is no such file.
+priv fn file_facts(path: str) -> Option<FileFacts> needs { FileAttributes } {
+    let wide = std.sys.to_win32_wide_path(path)
+    // `WIN32_FILE_ATTRIBUTE_DATA`: attributes, then dates of creation, access and change with their
+    // lower halves first, then the size with its upper half first
+    let data: [u32; 9] = [0; 9]
+    if FileAttributes.read_attributes(wide, STANDARD_ATTRIBUTES, mut data) == 0 { return .None }
+    .Some(FileFacts {
+        len: data[7].to_u64() << 32 | data[8].to_u64(),
+        modified: windows_ticks_as_ns_text(data[6].to_u64() << 32 | data[5].to_u64()),
+        created: windows_ticks_as_ns_text(data[2].to_u64() << 32 | data[1].to_u64()),
+    })
+}
+
+/// A Windows date, counted in 100 ns, as nanoseconds since 1970. Those are text, because dates
+/// Windows can store don't fit 64 bits of them. A date before 1970 counts as 1970.
+priv fn windows_ticks_as_ns_text(ticks: u64) -> str {
+    let since_epoch = ticks.saturating_sub(UNIX_EPOCH_TICKS)
+    if since_epoch == 0 { "0" } else { "${since_epoch}00" }
+}

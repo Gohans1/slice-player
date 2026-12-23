@@ -1,0 +1,171 @@
+namespace media
+
+const TITLE: str = "Đường về nhà"
+const ARTIST: str = "Đen Vâu, 音楽"
+
+test "every format tells its title, artist and duration" {
+    provide { std.sys.Host } {
+        let names = [
+            "tagged_v23.mp3",
+            "tagged_v24.mp3",
+            "tagged_no_length.mp3",
+            "tagged.m4a",
+            "tagged.opus",
+            "tagged.ogg",
+            "tagged.flac",
+            "tagged.wav",
+            "tagged.aac",
+        ]
+        for name in names {
+            let song = read_local_metadata(fixture(name))
+            assert song.title == .Some(TITLE)
+            assert song.artist == .Some(ARTIST)
+            assert is_near(song.duration, 3.0, 0.2)
+        }
+    }
+}
+
+test "embedded cover art comes back byte for byte" {
+    provide { std.sys.Host } {
+        let cover = std.sys.Fs.read(fixture("cover.png"))?
+        for name in ["tagged_v23.mp3", "tagged.m4a", "tagged.flac"] {
+            assert read_local_metadata(fixture(name)).picture.get()? == cover
+        }
+    }
+}
+
+/// What is read from an mp3 of one second with `before` and `after` around its audio.
+priv fn metadata_of_mp3(before: [u8], after: [u8]) -> LocalMetadata needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.with_prefix("media-metadata")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let path = dir.join("song.mp3")?
+    let song = std.bytes.Bytes.new()
+    song.push_bytes(before)
+    song.push_bytes(std.sys.Fs.read(fixture("bare.mp3"))?)
+    song.push_bytes(after)
+    std.sys.Fs.write(path, song.into_vec())?
+    read_local_metadata(path)
+}
+
+test "the older tag at the end of an mp3 is read when there is no other" {
+    provide { std.sys.Host } {
+        let tag = b"TAGOld Song".to_vec()
+        for _ in tag.len()..ID3V1_BYTES { tag.push(0) }
+        assert metadata_of_mp3([], tag)?.title == .Some("Old Song")
+    }
+}
+
+/// A version 2 tag, which has the same 32 bytes in front and behind but for one flag.
+priv fn ape_tag(items: [(str, str)]) -> Vec<u8> {
+    let content = std.bytes.Bytes.new()
+    for (key, value) in items {
+        content.push_u32_le(value.len().to_u32())
+        content.push_u32_le(0)
+        content.push_str(key)
+        content.push_byte(0)
+        content.push_str(value)
+    }
+    let tag = std.bytes.Bytes.new()
+    for (flags, is_header) in [(0xa000_0000u32, true), (0x8000_0000, false)] {
+        tag.push_str("APETAGEX")
+        tag.push_u32_le(2000)
+        tag.push_u32_le((content.len() + APE_HEAD_BYTES).to_u32())
+        tag.push_u32_le(items.len().to_u32())
+        tag.push_u32_le(flags)
+        tag.push_u64_le(0)
+        if is_header { tag.push_bytes(content) }
+    }
+    tag.into_vec()
+}
+
+test "an APE tag is read from either end of an mp3" {
+    provide { std.sys.Host } {
+        let tag = ape_tag([("Year", "2001"), ("Title", TITLE), ("ARTIST", ARTIST)])
+        for song in [metadata_of_mp3(tag, [])?, metadata_of_mp3([], tag)?] {
+            assert song.title == .Some(TITLE)
+            assert song.artist == .Some(ARTIST)
+            assert is_near(song.duration, 1.0, 0.1)
+        }
+    }
+}
+
+@timeout(ms: 600_000)
+test "webm and untagged files still get their duration" {
+    provide { std.sys.Host } {
+        let expected: [(str, f64); 2] = [("bare.webm", 2.0), ("bare.mp3", 1.0)]
+        for (name, seconds) in expected {
+            let song = read_metadata_within(fixture(name), PATIENCE)
+            assert song.title == .None
+            assert is_near(song.duration, seconds, 0.1)
+        }
+    }
+}
+
+@timeout(ms: 600_000)
+test "a file that isn't what its name says has no metadata" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("media-metadata")?
+        defer std.test.TempDir.close_quiet(move dir)
+        for extension in SUPPORTED_AUDIO_EXTENSIONS {
+            let path = dir.join("fake$extension")?
+            std.sys.write_text(path, "ID3 this is only text, OggS fLaC RIFF")?
+            assert read_local_metadata(path) == LocalMetadata.default()
+        }
+    }
+}
+
+/// A size of a 2.4 tag, seven bits to a byte.
+priv fn id3v24_size(size: u64) -> Vec<u8> {
+    [(size >> 21 & 127).to_u8(), (size >> 14 & 127).to_u8(), (size >> 7 & 127).to_u8(), (size & 127).to_u8()]
+}
+
+/// A 2.4 tag of one frame.
+priv fn id3v24_tag(id: str, flags: u16, content: [u8]) -> Vec<u8> {
+    let tag = std.bytes.of_str("ID3\u{4}\0\0")
+    tag.append_cloned(id3v24_size(content.len() + 10))
+    tag.append_cloned(std.bytes.of_str(id))
+    tag.append_cloned(id3v24_size(content.len()))
+    tag.append_cloned([(flags >> 8).to_u8(), (flags & 255).to_u8()])
+    tag.append_cloned(content.to_vec())
+    tag
+}
+
+test "an mp3 is measured when its start, audio and end lie more than one read apart" {
+    provide { std.sys.Host } {
+        let filling: Vec<u8> = Vec.filled(100_000, 0x55)
+        assert is_near(metadata_of_mp3(id3v24_tag("PRIV", 0, filling), filling)?.duration, 1.0, 0.1)
+    }
+}
+
+test "tag texts are read in each of their encodings" {
+    assert parse_id3v2(id3v24_tag("TIT2", 0, b"\x00Caf\xe9\x00"))?.title == .Some("Café")
+    assert parse_id3v2(id3v24_tag("TIT2", 0, b"\x01\xff\xfeC\x00\xe9\x00"))?.title == .Some("Cé")
+    assert parse_id3v2(id3v24_tag("TIT2", 0, b"\x02\x00C\x00\xe9"))?.title == .Some("Cé")
+    assert parse_id3v2(id3v24_tag("TIT2", 0, b"\x03C\xc3\xa9"))?.title == .Some("Cé")
+}
+
+test "zeros stuffed into a frame against false frame marks are taken out" {
+    assert parse_id3v2(id3v24_tag("TIT2", 2, b"\x01\xff\x00\xfeC\x00"))?.title == .Some("C")
+}
+
+test "saved cover art replaces the track's older art" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("media-metadata")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.write_text(dir.join("loc_1.jpg")?, "old jpeg art")?
+        let url = save_cover_art("loc_1", b"\x89PNG\r\n\x1a\n\x01\x02\x03", dir.path()).get()?
+        assert url.starts_with("/api/thumbs/loc_1.png?v=")
+        assert url.len() == "/api/thumbs/loc_1.png?v=".len() + 8
+        assert names_in(dir.path())? == ["loc_1.png"]
+    }
+}
+
+test "cover art that isn't a JPEG, PNG or WebP is refused" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("media-metadata")?
+        defer std.test.TempDir.close_quiet(move dir)
+        assert save_cover_art("loc_2", b"GIF89a....", dir.path()) == .None
+        assert save_cover_art("loc_2", b"\xff\xd8", dir.path()) == .None
+        assert names_in(dir.path())?.is_empty()
+    }
+}

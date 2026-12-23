@@ -1,0 +1,289 @@
+// Port of the ebur128 0.1.10 crate (https://github.com/sdroege/ebur128), so that a song measured
+// here gets the number the library already stores for it. Integrated loudness and true peak only.
+//
+// Copyright (c) 2011 Jan Kokemüller
+// Copyright (c) 2020 Sebastian Dröge <sebastian@centricular.com>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+/// EBU R 128 integrated loudness and true peak of a stream of 32-bit float frames.
+namespace media
+
+const MIN_RATE: u32 = 16
+const MAX_RATE: u32 = 2_822_400
+const MAX_CHANNELS: u64 = 64
+/// The energy of -70 LUFS, below which a block counts as silence.
+const SILENCE_ENERGY: f64 = 1.17246530458229809506033624374e-7
+/// Weight of the surround channels (about +1.5 dB).
+const SURROUND_WEIGHT: f64 = 1.41
+/// Coefficients of the true-peak interpolator, split over its output phases.
+const INTERPOLATOR_TAPS: u64 = 48
+const PI: f64 = 3.14159265358979323846
+/// Filter memory this small is inaudible, but would crawl through the CPU's denormal path.
+const TINY: f64 = 1.0e-290
+
+@derive(Copy)
+pub struct UnsupportedFormat { pub channels: u64, pub rate: u32 }
+
+@derive(Copy, Eq)
+priv enum ChannelRole { Front, Surround, Unused }
+
+pub struct R128Meter {
+    priv roles: Vec<ChannelRole>
+    priv weighting: Weighting
+    priv memory: Vec<[f64; 4]>
+    /// K-weighted samples, one lane of `lane_frames` per channel, each used as a ring.
+    priv lanes: Vec<f64>
+    priv lane_frames: u64
+    priv at: u64
+    priv step_frames: u64
+    priv frames_until_block: u64
+    priv block_energies: Vec<f64>
+    priv interpolator: Interpolator
+    priv peaks: Vec<f32>
+}
+
+pub fn R128Meter.new(channels: u64, rate: u32) -> R128Meter fails { UnsupportedFormat } {
+    if channels == 0 || channels > MAX_CHANNELS || rate < MIN_RATE || rate > MAX_RATE {
+        fail UnsupportedFormat { channels, rate }
+    }
+    let step_frames = ((rate + 5) / 10).to_u64()
+    // 400 ms, rounded up to whole steps. At 16 and 17 Hz that is less than the four steps of a block.
+    let window_frames = (rate.to_u64() * 400 / 1000 + step_frames - 1) / step_frames * step_frames
+    let lane_frames = std.num.max(window_frames, 4 * step_frames)
+    R128Meter {
+        roles: [channel_role(channels, c) for c in 0..channels],
+        weighting: Weighting.k(rate),
+        memory: Vec.filled(channels, [0.0; 4]),
+        lanes: Vec.filled(channels * lane_frames, 0.0),
+        lane_frames,
+        at: 0,
+        step_frames,
+        frames_until_block: 4 * step_frames,
+        block_energies: [],
+        interpolator: Interpolator.for_rate(channels, rate),
+        peaks: Vec.filled(channels, 0.0),
+    }
+}
+
+priv fn channel_role(channels: u64, channel: u64) -> ChannelRole {
+    match channels {
+        4 => if channel < 2 { .Front } else { .Surround },
+        5 => if channel < 3 { .Front } else { .Surround },
+        _ => match channel {
+            0 | 1 | 2 => .Front,
+            4 | 5 => .Surround,
+            _ => .Unused,
+        },
+    }
+}
+
+/// Measures whole interleaved frames; a partial last frame is ignored.
+pub fn R128Meter.add(mut m: R128Meter, interleaved: [f32]) {
+    let channels = m.roles.len()
+    let frames = interleaved.len() / channels
+    let from: u64 = 0
+    while from < frames {
+        let count = std.num.min(frames - from, m.frames_until_block)
+        m.add_within_block(interleaved[from * channels..(from + count) * channels])
+        from += count
+        m.at += count
+        m.frames_until_block -= count
+        if m.frames_until_block == 0 {
+            let energy = m.block_energy()
+            if energy >= SILENCE_ENERGY { m.block_energies.push(energy) }
+            m.frames_until_block = m.step_frames
+        }
+        if m.at == m.lane_frames { m.at = 0 }
+    }
+}
+
+/// Runs frames that end no later than the next 400 ms block through the filters.
+priv fn R128Meter.add_within_block(mut m: R128Meter, interleaved: [f32]) {
+    let channels = m.roles.len()
+    for c in 0..channels {
+        if m.roles[c] != .Unused {
+            let from = c * m.lane_frames + m.at
+            let lane = m.lanes.items.slice_mut(from, from + interleaved.len() / channels)
+            m.weighting.apply(mut m.memory[c], interleaved, c, channels, mut lane)
+        }
+        let peak = m.peaks[c]
+        let at = c
+        while at < interleaved.len() {
+            let level = interleaved[at].abs()
+            if level > peak { peak = level }
+            at += channels
+        }
+        m.peaks[c] = m.interpolator.peak(interleaved, c, channels, peak)
+    }
+}
+
+/// Mean energy of the last 400 ms, summed over the weighted channels.
+priv fn R128Meter.block_energy(m: R128Meter) -> f64 {
+    let block = 4 * m.step_frames
+    let total = 0.0
+    for c in 0..m.roles.len() {
+        let weight = match m.roles[c] {
+            .Front => 1.0,
+            .Surround => SURROUND_WEIGHT,
+            .Unused => continue,
+        }
+        let lane = m.lanes[c * m.lane_frames..(c + 1) * m.lane_frames]
+        // Summed in ring order, not time order: the last bits of the result depend on it
+        let energy = if m.at < block {
+            add_energy(add_energy(0.0, lane[..m.at]), lane[m.lane_frames + m.at - block..])
+        } else {
+            add_energy(0.0, lane[m.at - block..m.at])
+        }
+        total += energy * weight
+    }
+    total / block.to_f64()
+}
+
+priv fn add_energy(start: f64, samples: [f64]) -> f64 {
+    let sum = start
+    for x in samples { sum += x * x }
+    sum
+}
+
+/// Integrated loudness in LUFS; minus infinity when nothing was louder than silence.
+pub fn R128Meter.integrated(m: R128Meter) -> f64 {
+    let mean = mean_from(m.block_energies, 0.0)
+    if mean == 0.0 { return -std.f64.INFINITY }
+    let gate = std.f64.pow(10.0, -10.0 / 10.0) * mean
+    10.0 * mean_from(m.block_energies, gate).log10() - 0.691
+}
+
+priv fn mean_from(energies: [f64], gate: f64) -> f64 {
+    let sum = 0.0
+    let count: u64 = 0
+    for energy in energies {
+        if energy >= gate {
+            sum += energy
+            count += 1
+        }
+    }
+    if count == 0 { 0.0 } else { sum / count.to_f64() }
+}
+
+/// The loudest true peak of any channel, as a linear amplitude.
+pub fn R128Meter.true_peak(m: R128Meter) -> f64 {
+    let loudest: f32 = 0.0
+    for peak in m.peaks {
+        if peak > loudest { loudest = peak }
+    }
+    loudest.to_f64()
+}
+
+/// The K-weighting curve: the head's high shelf and the RLB high-pass, multiplied into one filter.
+priv struct Weighting { b: [f64; 5], a: [f64; 5] }
+
+priv fn Weighting.k(rate: u32) -> Weighting {
+    let shelf_q = 0.7071752369554196
+    let k = std.f64.tan(PI * 1681.974450955533 / rate.to_f64())
+    let vh = std.f64.pow(10.0, 3.999843853973347 / 20.0)
+    let vb = std.f64.pow(vh, 0.4996667741545416)
+    let a0 = 1.0 + k / shelf_q + k * k
+    let pb0 = (vh + vb * k / shelf_q + k * k) / a0
+    let pb1 = 2.0 * (k * k - vh) / a0
+    let pb2 = (vh - vb * k / shelf_q + k * k) / a0
+    let pa1 = 2.0 * (k * k - 1.0) / a0
+    let pa2 = (1.0 - k / shelf_q + k * k) / a0
+
+    let pass_q = 0.5003270373238773
+    let r = std.f64.tan(PI * 38.13547087602444 / rate.to_f64())
+    let ra1 = 2.0 * (r * r - 1.0) / (1.0 + r / pass_q + r * r)
+    let ra2 = (1.0 - r / pass_q + r * r) / (1.0 + r / pass_q + r * r)
+
+    Weighting {
+        b: [pb0, pb0 * -2.0 + pb1, pb0 + pb1 * -2.0 + pb2, pb1 + pb2 * -2.0, pb2],
+        a: [1.0, ra1 + pa1, ra2 + pa1 * ra1 + pa2, pa1 * ra2 + pa2 * ra1, pa2 * ra2],
+    }
+}
+
+/// Filters channel `channel` of `interleaved` into `out`.
+priv fn Weighting.apply(w: Weighting, mut memory: [f64; 4], interleaved: [f32], channel: u64, channels: u64, mut out: [f64]) {
+    let a = w.a
+    let b = w.b
+    let s1 = memory[0]
+    let s2 = memory[1]
+    let s3 = memory[2]
+    let s4 = memory[3]
+    for i in 0..out.len() {
+        let s0 = interleaved[i * channels + channel].to_f64() - a[1] * s1 - a[2] * s2 - a[3] * s3 - a[4] * s4
+        out[i] = b[0] * s0 + b[1] * s1 + b[2] * s2 + b[3] * s3 + b[4] * s4
+        s4 = s3
+        s3 = s2
+        s2 = s1
+        s1 = s0
+    }
+    memory = [flush_tiny(s1), flush_tiny(s2), flush_tiny(s3), flush_tiny(s4)]
+}
+
+priv fn flush_tiny(x: f64) -> f64 { if x.abs() < TINY { 0.0 } else { x } }
+
+/// Finds the peaks between samples by raising the rate two or four times.
+priv struct Interpolator {
+    /// One row per tap, newest sample first, holding the coefficient of each output phase. Empty
+    /// from 192 kHz up, where the samples themselves are close enough.
+    rows: Vec<simd<f32, 4>>
+    /// Per channel the last `rows.len() - 1` samples, oldest first, followed by the ones being read.
+    lines: Vec<Vec<f32>>
+}
+
+priv fn Interpolator.for_rate(channels: u64, rate: u32) -> Interpolator {
+    if rate >= 192_000 { return Interpolator { rows: [], lines: [] } }
+    let phases: u64 = if rate < 96_000 { 4 } else { 2 }
+    let taps = INTERPOLATOR_TAPS / phases
+    let rows = []
+    for tap in 0..taps {
+        let row: [f32; 4] = [0.0; 4]
+        for phase in 0..phases { row[phase] = interpolator_coefficient(tap * phases + phase, phases) }
+        rows.push(std.simd.f32x4.from_array(row))
+    }
+    Interpolator { rows, lines: Vec.filled(channels, Vec.filled(taps - 1, 0.0)) }
+}
+
+/// A Hann-windowed sinc.
+priv fn interpolator_coefficient(index: u64, phases: u64) -> f32 {
+    let taps = INTERPOLATOR_TAPS.to_f64()
+    let window = 0.5 * (1.0 - std.f64.cos(2.0 * PI * index.to_f64() / taps))
+    let m = index.to_f64() - taps / 2.0
+    if m.abs() <= 0.000001 { return window.to_f32() }
+    (window * std.f64.sin(m * PI / phases.to_f64()) / (m * PI / phases.to_f64())).to_f32()
+}
+
+/// The larger of `peak` and the interpolated peak of channel `channel` of `interleaved`.
+priv fn Interpolator.peak(mut f: Interpolator, interleaved: [f32], channel: u64, channels: u64, peak: f32) -> f32 {
+    if f.rows.is_empty() { return peak }
+    let kept = f.rows.len() - 1
+    let frames = interleaved.len() / channels
+    f.lines[channel].reserve(frames)
+    for i in 0..frames { f.lines[channel].push(interleaved[i * channels + channel]) }
+    let line = f.lines[channel].view_of()
+    let loudest = std.simd.f32x4.splat(peak)
+    for i in 0..frames {
+        let level = std.simd.f32x4.splat(0.0)
+        for tap in 0..=kept { level = level + std.simd.f32x4.splat(line[i + kept - tap]) * f.rows[tap] }
+        let magnitude = level.abs()
+        loudest = std.simd.f32x4.select(magnitude > loudest, magnitude, loudest)
+    }
+    f.lines[channel].drop_front(frames)
+    loudest.reduce_max()
+}

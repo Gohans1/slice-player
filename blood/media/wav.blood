@@ -1,0 +1,168 @@
+/// Decodes a WAV stream piece by piece, from a file or from ffmpeg's pipe.
+namespace media
+
+const TAG_PCM: u16 = 1
+const TAG_FLOAT: u16 = 3
+/// The real tag then sits in the sub-format field.
+const TAG_EXTENSIBLE: u16 = 0xfffe
+/// ffmpeg writes this length to a pipe, where it can't know the real one.
+const UNKNOWN_LENGTH: u32 = 0xffff_ffff
+const MAX_FORMAT_CHUNK: u64 = 4096
+
+@derive(Copy, Eq)
+pub enum SampleEncoding { U8, I16, I24, I32, F32, F64 }
+
+pub fn SampleEncoding.width(e: SampleEncoding) -> u64 {
+    match e {
+        .U8 => 1,
+        .I16 => 2,
+        .I24 => 3,
+        .I32 | .F32 => 4,
+        .F64 => 8,
+    }
+}
+
+@derive(Copy)
+priv enum WavPhase {
+    FileHeader
+    ChunkHeader
+    FormatChunk { len: u64 }
+    Skipping { left: u64 }
+    /// `left` is `.None` when only the end of the stream tells how long the audio is.
+    Samples { left: Option<u64> }
+    Finished
+}
+
+pub struct WavReader {
+    priv phase: WavPhase
+    /// Bytes received but not yet decoded.
+    priv pending: std.bytes.Bytes
+    priv format: Option<SoundFormat>
+    priv encoding: SampleEncoding
+    priv samples: Vec<f32>
+}
+
+pub fn WavReader.new() -> WavReader {
+    WavReader { phase: .FileHeader, pending: std.bytes.Bytes.new(), format: .None, encoding: .I16, samples: [] }
+}
+
+/// Known once the header has been read.
+pub fn WavReader.sound_format(r: WavReader) -> Option<SoundFormat> { r.format }
+
+/// The interleaved samples the last [[WavReader.push]] completed.
+pub fn WavReader.decoded(r: WavReader) -> [f32] { r.samples }
+
+/// Takes the next bytes of the stream, in pieces of any size.
+pub fn WavReader.push(mut r: WavReader, bytes: [u8]) fails { Undecodable } {
+    r.samples.clear()
+    r.pending.push_bytes(bytes)
+    while r.step()? {}
+}
+
+/// Handles the next element of the stream; false when it needs more bytes first.
+priv fn WavReader.step(mut r: WavReader) -> bool fails { Undecodable } {
+    let ready = r.pending.len()
+    match r.phase {
+        .FileHeader => {
+            if ready < 12 { return false }
+            if !r.pending.view_range(0, 4).eq(b"RIFF") || !r.pending.view_range(8, 12).eq(b"WAVE") {
+                fail Undecodable { reason: "not a WAV stream" }
+            }
+            r.pending.consume(12)
+            r.phase = .ChunkHeader
+        },
+        .ChunkHeader => {
+            if ready < 8 { return false }
+            r.phase = r.chunk_phase()?
+            r.pending.consume(8)
+        },
+        .FormatChunk(len) => {
+            if ready < len { return false }
+            r.read_format()?
+            r.phase = .Skipping(len + len % 2)
+        },
+        .Skipping(left) => {
+            let count = std.num.min(left, ready)
+            r.pending.consume(count)
+            if count < left {
+                r.phase = .Skipping(left - count)
+                return false
+            }
+            r.phase = .ChunkHeader
+        },
+        .Samples(left) => {
+            r.decode_samples(left)
+            return false
+        },
+        .Finished => {
+            r.pending.clear()
+            return false
+        },
+    }
+    true
+}
+
+priv fn WavReader.chunk_phase(r: WavReader) -> WavPhase fails { Undecodable } {
+    let declared = r.pending.view_of().load_u32_le(4)
+    let len = declared.to_u64()
+    if r.pending.view_range(0, 4).eq(b"fmt ") {
+        if len < 16 || len > MAX_FORMAT_CHUNK { fail Undecodable { reason: "malformed WAV format chunk" } }
+        return .FormatChunk(len)
+    }
+    if r.pending.view_range(0, 4).eq(b"data") {
+        if r.format is .None { fail Undecodable { reason: "WAV samples without a format" } }
+        return .Samples(if declared == UNKNOWN_LENGTH { .None } else { .Some(len) })
+    }
+    .Skipping(len + len % 2)
+}
+
+priv fn WavReader.read_format(mut r: WavReader) fails { Undecodable } {
+    let chunk = r.pending.view_of()
+    let tag = chunk.load_u16_le(0)
+    if tag == TAG_EXTENSIBLE {
+        if chunk.len() < 40 { fail Undecodable { reason: "malformed WAV format chunk" } }
+        tag = chunk.load_u16_le(24)
+    }
+    let bits = chunk.load_u16_le(14)
+    let encoding: SampleEncoding = match (tag, bits) {
+        (TAG_PCM, 8) => .U8,
+        (TAG_PCM, 16) => .I16,
+        (TAG_PCM, 24) => .I24,
+        (TAG_PCM, 32) => .I32,
+        (TAG_FLOAT, 32) => .F32,
+        (TAG_FLOAT, 64) => .F64,
+        _ => fail Undecodable { reason: "WAV encoding $tag with $bits bits" },
+    }
+    let format = SoundFormat { channels: chunk.load_u16_le(2).to_u64(), rate: chunk.load_u32_le(4) }
+    if format.channels == 0 || format.rate == 0 { fail Undecodable { reason: "WAV without channels or a rate" } }
+    r.encoding = encoding
+    r.format = .Some(format)
+}
+
+/// Decodes the whole frames that have arrived.
+priv fn WavReader.decode_samples(mut r: WavReader, left: Option<u64>) {
+    let .Some(format) = r.format else { return }
+    let ready = std.num.min(r.pending.len(), left ?? std.u64.MAX)
+    let frame_bytes = format.channels * r.encoding.width()
+    let used = ready / frame_bytes * frame_bytes
+    r.encoding.decode_into(r.pending.view_range(0, used), mut r.samples)
+    r.pending.consume(used)
+    if left is .Some(before) {
+        let after = before - used
+        r.phase = if after < frame_bytes { .Finished } else { .Samples(.Some(after)) }
+    }
+}
+
+/// Appends little-endian samples as floats in -1..1.
+pub fn SampleEncoding.decode_into(e: SampleEncoding, bytes: [u8], mut out: Vec<f32>) {
+    let count = bytes.len() / e.width()
+    out.reserve(count)
+    match e {
+        .U8 => for x in bytes { out.push(x.to_f32() / 128.0 - 1.0) },
+        .I16 => for i in 0..count { out.push(bytes.load_i16_le(i * 2).to_f32() / 32_768.0) },
+        .I24 => for i in 0..count { out.push(bytes.load_i24_le(i * 3).to_f32() / 8_388_608.0) },
+        .I32 => for i in 0..count { out.push((bytes.load_i32_le(i * 4).to_f64() / 2_147_483_648.0).to_f32()) },
+        .F32 => for i in 0..count { out.push(std.f32.from_bits(bytes.load_u32_le(i * 4))) },
+        .F64 => for i in 0..count { out.push(std.f64.from_bits(bytes.load_u64_le(i * 8)).to_f32()) },
+    }
+}

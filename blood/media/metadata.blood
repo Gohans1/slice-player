@@ -1,0 +1,88 @@
+/// Tags, duration and cover art of a local file. The formats are read here, so that no process has
+/// to start for each song; ffprobe answers for WebM and where a file doesn't tell its duration.
+namespace media
+
+const MAX_COVER_ART_BYTES: u64 = 4 * 1024 * 1024
+const MIN_COVER_ART_BYTES: u64 = 4
+const FFPROBE_TIMEOUT: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+
+@derive(Eq, Show, Default)
+pub struct LocalMetadata {
+    pub title: Option<str>
+    pub artist: Option<str>
+    /// Seconds, or 0 when neither the file nor ffprobe knows.
+    pub duration: f64
+    /// The first embedded picture, not checked to be one.
+    pub picture: Option<Vec<u8>>
+}
+
+/// What the file says about itself, as far as it can be read.
+pub fn read_local_metadata(path: str) -> LocalMetadata needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    read_metadata_within(path, FFPROBE_TIMEOUT)
+}
+
+priv fn read_metadata_within(path: str, ffprobe_timeout: std.time.Duration) -> LocalMetadata needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let song = read_song_file(path) catch { Unreadable {} => SongFile.default() }
+    let SongFile { tags, duration_ms } = song
+    let SongTags { title, artist, picture } = tags
+    let duration = if duration_ms > 0 { seconds(duration_ms) } else { ffprobe_duration(path, ffprobe_timeout) }
+    LocalMetadata { title: non_blank(title), artist: non_blank(artist), duration, picture }
+}
+
+/// Goes by the extension, as the file's place in the library does.
+priv fn read_song_file(path: str) -> SongFile needs { std.sys.Fs } fails { Unreadable } {
+    let extension = dotted_extension(path)
+    let input = FileInput.open(path) catch { _ => fail Unreadable {} }
+    defer input.close()
+    match extension {
+        ".mp3" => read_mpeg_song(mut input)?,
+        ".m4a" | ".mp4" => read_mp4_song(mut input)?,
+        ".opus" => read_ogg_song(mut input, .Opus)?,
+        ".ogg" => read_ogg_song(mut input, .Vorbis)?,
+        ".flac" => read_flac_song(mut input)?,
+        ".wav" => read_wav_song(mut input)?,
+        ".aac" => read_adts_song(mut input)?,
+        _ => fail Unreadable {},
+    }
+}
+
+/// Added up from whole seconds and the rest, like every duration already in the library.
+priv fn seconds(ms: u64) -> f64 { (ms / 1000).to_f64() + (ms % 1000 * 1_000_000).to_f64() / 1.0e9 }
+
+priv fn non_blank(text: Option<str>) -> Option<str> {
+    let trimmed = trim_whitespace(text ?? "")
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+priv fn ffprobe_duration(path: str, timeout: std.time.Duration) -> f64 needs { std.sys.Process, std.sys.Clock } {
+    let args = ["-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", path.clone()]
+    let out = run_tool("ffprobe", args, timeout, true, { => false }) catch { std.sys.IoError { .. } => return 0.0 }
+    let duration = std.num.parse_f64(std.text.from_utf8_lossy(out.stdout).trim()) ?? 0.0
+    if duration.is_finite() && duration > 0.0 { duration } else { 0.0 }
+}
+
+priv fn cover_art_extension(data: [u8]) -> Option<str> {
+    if data.starts_with(b"\xff\xd8\xff") { return .Some(".jpg") }
+    if data.starts_with(b"\x89PNG") { return .Some(".png") }
+    if data.len() >= 12 && data.starts_with(b"RIFF") && data[8..12].eq(b"WEBP") { return .Some(".webp") }
+    .None
+}
+
+/// Saves embedded art as the track's thumbnail, replacing one in another format, and returns its
+/// cache-busting URL. Anything but a JPEG, PNG or WebP of up to 4 MiB is refused.
+pub fn save_cover_art(track_id: str, data: [u8], thumbs_dir: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_safe_entity_id(track_id) || data.len() < MIN_COVER_ART_BYTES || data.len() > MAX_COVER_ART_BYTES { return .None }
+    let .Some(extension) = cover_art_extension(data) else { return .None }
+    let flavor = std.path.host_flavor()
+    try {
+        std.sys.Fs.make_dir_all(thumbs_dir)?
+        for old in THUMBNAIL_EXTENSIONS {
+            if old != extension { remove_if_there(std.path.join_in(flavor, thumbs_dir, "$track_id$old")) }
+        }
+        std.sys.Fs.write(std.path.join_in(flavor, thumbs_dir, "$track_id$extension"), data.to_vec())?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let version = std.enc.hex_str(std.crypto.md5(data))
+    .Some("/api/thumbs/$track_id$extension?v=${version[0..8]}")
+}

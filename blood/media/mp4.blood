@@ -1,0 +1,164 @@
+/// Tags and duration of MP4 and M4A files.
+namespace media
+
+/// iTunes tags beyond this were never read, so such a file has no title from its tags.
+const MAX_ILST_BYTES: u64 = 16 * 1024 * 1024
+const BOX_HEAD_BYTES: u64 = 8
+
+@derive(Copy)
+priv struct Mp4Box {
+    kind: u32
+    body: u64
+    end: u64
+}
+
+priv fn fourcc(name: [u8]) -> u32 { std.bytes.load_u32_be(name, 0) }
+
+pub fn Mp4Box.is(b: Mp4Box, name: [u8]) -> bool { b.kind == fourcc(name) }
+
+/// The box whose header `head` starts with, at `at` in a container ending at `limit`. `.None` where
+/// the boxes end.
+priv fn parse_box(head: [u8], at: u64, limit: u64) -> Option<Mp4Box> fails { Unreadable } {
+    let left = limit - at
+    if left < BOX_HEAD_BYTES { return .None }
+    let kind = part(head, 4, 4)?
+    if !std.slice.all(kind, { byte => byte >= ' ' && byte <= '~' || byte == 0xa9 }) { return .None }
+    let declared = u32_be(head, 0)?.to_u64()
+    let body = at + (if declared == 1 { 2 * BOX_HEAD_BYTES } else { BOX_HEAD_BYTES })
+    // 0 means to the end, 1 that the real length follows as 64 bits
+    let len = match declared {
+        0 => left,
+        1 => u64_be(head, 8)?,
+        _ => declared,
+    }
+    if len < body - at { fail Unreadable {} }
+    if len > left {
+        if kind.eq(b"free") { return .None }
+        fail Unreadable {}
+    }
+    .Some(Mp4Box { kind: fourcc(kind), body, end: at + len })
+}
+
+priv fn next_box(bytes: [u8], at: u64, limit: u64) -> Option<Mp4Box> fails { Unreadable } {
+    parse_box(bytes[at..], at, limit)?
+}
+
+/// The first box called `name` between `from` and `limit`.
+priv fn find_box(bytes: [u8], from: u64, limit: u64, name: [u8]) -> Option<Mp4Box> fails { Unreadable } {
+    let at = from
+    while next_box(bytes, at, limit)? is .Some(child) {
+        if child.is(name) { return .Some(child) }
+        at = child.end
+    }
+    .None
+}
+
+priv fn next_file_box(mut input: FileInput, at: u64) -> Option<Mp4Box> needs { std.sys.Fs } fails { Unreadable } {
+    parse_box(input.read_some(at, 2 * BOX_HEAD_BYTES)?, at, input.len)?
+}
+
+priv fn read_mp4_song(mut input: FileInput) -> SongFile needs { std.sys.Fs } fails { Unreadable } {
+    let .Some(top) = next_file_box(mut input, 0)? else { fail Unreadable {} }
+    if !top.is(b"ftyp") { fail Unreadable {} }
+    while !top.is(b"moov") {
+        let .Some(next) = next_file_box(mut input, top.end)? else { fail Unreadable {} }
+        top = next
+    }
+    parse_moov(input.read(top.body, top.end - top.body)?)?
+}
+
+priv fn parse_moov(moov: [u8]) -> SongFile fails { Unreadable } {
+    let tags = SongTags.default()
+    let duration_ms: Option<u64> = .None
+    let at: u64 = 0
+    while next_box(moov, at, moov.len())? is .Some(child) {
+        if child.is(b"trak") && duration_ms.is_none() {
+            duration_ms = audio_track_ms(moov, child)?
+        } else if child.is(b"udta") {
+            read_user_data(moov, child, mut tags)?
+        }
+        at = child.end
+    }
+    let .Some(duration_ms) = duration_ms else { fail Unreadable {} }
+    SongFile { tags, duration_ms }
+}
+
+/// `.None` for a track that isn't audio.
+priv fn audio_track_ms(moov: [u8], trak: Mp4Box) -> Option<u64> fails { Unreadable } {
+    let .Some(mdia) = find_box(moov, trak.body, trak.end, b"mdia")? else { return .None }
+    let .Some(handler) = find_box(moov, mdia.body, mdia.end, b"hdlr")? else { return .None }
+    if handler.end - handler.body < 12 || !moov[handler.body + 8..handler.body + 12].eq(b"soun") { return .None }
+    let .Some(header) = find_box(moov, mdia.body, mdia.end, b"mdhd")? else { fail Unreadable {} }
+    let fields = moov[header.body..header.end]
+    let is_long = part(fields, 0, 1)?[0] == 1
+    let timescale = u32_be(fields, if is_long { 20 } else { 12 })?.to_u64()
+    let duration = if is_long { u64_be(fields, 24)? } else { u32_be(fields, 16)?.to_u64() }
+    if timescale == 0 { return .Some(0) }
+    if duration > std.u64.MAX / 2000 { fail Unreadable {} }
+    .Some(div_round(duration * 1000, timescale))
+}
+
+priv fn read_user_data(moov: [u8], udta: Mp4Box, mut tags: SongTags) fails { Unreadable } {
+    let .Some(meta) = find_box(moov, udta.body, udta.end, b"meta")? else { return }
+    if meta.end - meta.body < 8 { fail Unreadable {} }
+    // QuickTime leaves out the version field that MP4 puts before the children
+    let is_quicktime = std.slice.any([b"hdlr", b"ilst", b"mhdr", b"ctry", b"lang"], { name => moov[meta.body + 4..meta.body + 8].eq(name) })
+    let children = if is_quicktime { meta.body } else { meta.body + 4 }
+    let .Some(ilst) = find_box(moov, children, meta.end, b"ilst")? else { return }
+    if ilst.end - ilst.body > MAX_ILST_BYTES { fail Unreadable {} }
+
+    let at = ilst.body
+    while next_box(moov, at, ilst.end)? is .Some(item) {
+        if item.is(b"\xa9nam") {
+            if tags.title.is_none() { tags.title = item_text(moov, item)? }
+        } else if item.is(b"\xa9ART") {
+            if tags.artist.is_none() { tags.artist = item_text(moov, item)? }
+        } else if item.is(b"covr") {
+            if tags.picture.is_none() { tags.picture = item_picture(moov, item)? }
+        }
+        at = item.end
+    }
+}
+
+@derive(Copy)
+priv struct Mp4Value { format: u32, from: u64, end: u64 }
+
+/// The values of a tag that hold anything.
+priv fn item_values(moov: [u8], item: Mp4Box) -> Vec<Mp4Value> fails { Unreadable } {
+    let values: Vec<Mp4Value> = []
+    let at = item.body
+    while next_box(moov, at, item.end)? is .Some(data) {
+        at = data.end
+        // The value's format, of which only set 0 is defined, and its locale come first
+        if !data.is(b"data") || data.end - data.body <= 8 || moov[data.body] != 0 { continue }
+        values.push(Mp4Value { format: u32_be(moov, data.body)?, from: data.body + 8, end: data.end })
+    }
+    values
+}
+
+/// The first value that is text. One damaged value spoils the whole tag.
+priv fn item_text(moov: [u8], item: Mp4Box) -> Option<str> fails { Unreadable } {
+    let first: Option<str> = .None
+    for value in item_values(moov, item)? {
+        let bytes = moov[value.from..value.end]
+        let text: Option<str> = try {
+            match value.format {
+                1 => .Some(utf8_text(bytes)?),
+                2 => .Some(utf16_text(bytes, .Big)?),
+                _ => .None,
+            }
+        } catch {
+            Unreadable {} => return .None,
+        }
+        if first.is_none() { first = text }
+    }
+    first
+}
+
+priv fn item_picture(moov: [u8], item: Mp4Box) -> Option<Vec<u8>> fails { Unreadable } {
+    let values = item_values(moov, item)?
+    // No format, GIF, JPEG, PNG and BMP
+    let is_picture = std.slice.all(values, { value => value.format == 0 || value.format >= 12 && value.format <= 14 || value.format == 27 })
+    if values.is_empty() || !is_picture { return .None }
+    .Some(moov[values[0].from..values[0].end].to_vec())
+}

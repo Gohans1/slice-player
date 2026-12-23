@@ -1,1 +1,1 @@
-Workspace { members: ["api", "winsqlite", "store", "i18n", "icons", "text"] }
+Workspace { members: ["api", "winsqlite", "store", "media", "i18n", "icons", "text"] }

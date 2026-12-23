@@ -1,0 +1,256 @@
+/// ID3v2 tags in front of the audio and the older ID3v1 block behind it.
+namespace media
+
+const ID3V1_BYTES: u64 = 128
+const ID3_HEAD_BYTES: u64 = 10
+/// A tag's own header with the largest extended header after it.
+const ID3V2_HEAD_BYTES: u64 = 24
+
+@derive(Copy, Eq, Ord)
+priv enum Id3Version { V2, V3, V4 }
+
+@derive(Copy)
+priv struct Id3Header {
+    version: Id3Version
+    unsynchronised: bool
+    frames_at: u64
+    frames_len: u64
+    /// Where the audio goes on, counted from the start of the tag.
+    end: u64
+}
+
+priv fn parse_id3_header(head: [u8]) -> Id3Header fails { Unreadable } {
+    if !part(head, 0, 3)?.eq(b"ID3") { fail Unreadable {} }
+    let version: Id3Version = match part(head, 3, 1)?[0] {
+        2 => .V2,
+        3 => .V3,
+        4 => .V4,
+        _ => fail Unreadable {},
+    }
+    let flags = part(head, 5, 1)?[0]
+    let len = synchsafe(u32_be(head, 6)?).to_u64()
+    let frames_at = ID3_HEAD_BYTES
+    let extended: u64 = 0
+    if flags & 0x40 != 0 {
+        // In version 2.2 this bit means a compression nobody ever defined
+        if version == .V2 { fail Unreadable {} }
+        let raw = u32_be(head, 10)?
+        extended = (if version == .V4 { synchsafe(raw) } else { raw }).to_u64()
+        if extended < 6 || extended >= len { fail Unreadable {} }
+        let extended_flags = part(head, 15, 1)?[0]
+        frames_at = 16
+        if extended_flags & 0x20 != 0 { frames_at += 6 }
+        if extended_flags & 0x10 != 0 { frames_at += 2 }
+    }
+    let frames_len = len - extended
+    let footer: u64 = if version != .V2 && flags & 0x10 != 0 { 10 } else { 0 }
+    Id3Header { version, unsynchronised: flags & 0x80 != 0, frames_at, frames_len, end: frames_at + frames_len + footer }
+}
+
+/// Seven bits a byte, so that no length looks like the start of an audio frame.
+priv fn synchsafe(n: u32) -> u32 {
+    (n & 0x7f00_0000) >> 3 | (n & 0x7f_0000) >> 2 | (n & 0x7f00) >> 1 | n & 0x7f
+}
+
+@derive(Default)
+priv struct Id3Read {
+    tags: SongTags
+    end: u64
+}
+
+/// The tag at `at` and where it ends in the file.
+priv fn read_id3v2(mut input: FileInput, at: u64) -> Id3Read needs { std.sys.Fs } fails { Unreadable } {
+    let header = parse_id3_header(input.read_some(at, ID3V2_HEAD_BYTES)?)?
+    let frames = input.read_some(at + header.frames_at, header.frames_len)?
+    Id3Read { tags: parse_id3_frames(header, frames)?, end: at + header.end }
+}
+
+/// A tag held in memory, as a WAV file has it in a chunk.
+priv fn parse_id3v2(bytes: [u8]) -> SongTags fails { Unreadable } {
+    let header = parse_id3_header(bytes)?
+    if header.frames_at > bytes.len() { fail Unreadable {} }
+    let end = std.num.min(header.frames_at + header.frames_len, bytes.len())
+    parse_id3_frames(header, bytes[header.frames_at..end])?
+}
+
+/// Takes over what a further tag of the same kind repeats. Its pictures come after the known ones.
+pub fn SongTags.overlay(mut t: SongTags, move newer: SongTags) {
+    let SongTags { title, artist, picture } = newer
+    if title.is_some() { t.title = title }
+    if artist.is_some() { t.artist = artist }
+    if t.picture.is_none() { t.picture = picture }
+}
+
+priv fn parse_id3_frames(header: Id3Header, frames: [u8]) -> SongTags fails { Unreadable } {
+    if header.unsynchronised && header.version != .V4 {
+        return parse_frame_list(header, without_stuffing(frames))?
+    }
+    parse_frame_list(header, frames)?
+}
+
+priv fn parse_frame_list(header: Id3Header, bytes: [u8]) -> SongTags fails { Unreadable } {
+    let tags = SongTags.default()
+    let head_len: u64 = if header.version == .V2 { 6 } else { 10 }
+    let at: u64 = 0
+    // Zeros after the last frame are padding
+    while at + head_len <= bytes.len() && bytes[at] != 0 {
+        let len = frame_len(header.version, bytes, at)
+        let from = at + head_len
+        at = from + len
+        let kind = frame_kind(header.version, bytes[from - head_len..from])
+        let flags = if header.version == .V2 { 0u16 } else { std.bytes.load_u16_be(bytes, from - 2) }
+        if kind == .Other || len == 0 || is_encrypted(header.version, flags) { continue }
+        let content = frame_content(header, flags, bytes[from..std.num.min(at, bytes.len())])?
+        match kind {
+            .Title => replace_text(mut tags.title, frame_text(header.version, content)?),
+            .Artist => replace_text(mut tags.artist, frame_text(header.version, content)?),
+            .Picture => {
+                let picture = frame_picture(header.version, content)?
+                if tags.picture.is_none() { tags.picture = .Some(picture) }
+            },
+            .Other => {},
+        }
+    }
+    tags
+}
+
+@derive(Copy, Eq)
+priv enum Id3FrameKind { Title, Artist, Picture, Other }
+
+priv fn frame_kind(version: Id3Version, head: [u8]) -> Id3FrameKind {
+    let short_id = head[0..3]
+    // Some tools put the three letter ids of version 2.2 into a 2.3 tag
+    if version == .V2 || version == .V3 && head[3] == 0 {
+        if short_id.eq(b"TT2") { return .Title }
+        if short_id.eq(b"TP1") { return .Artist }
+        if short_id.eq(b"PIC") { return .Picture }
+        return .Other
+    }
+    let id = head[0..4]
+    if id.eq(b"TIT2") { return .Title }
+    if id.eq(b"TPE1") { return .Artist }
+    if id.eq(b"APIC") { return .Picture }
+    .Other
+}
+
+priv fn frame_len(version: Id3Version, bytes: [u8], at: u64) -> u64 {
+    match version {
+        .V2 => std.bytes.load_u24_be(bytes, at + 3).to_u64(),
+        .V3 => std.bytes.load_u32_be(bytes, at + 4).to_u64(),
+        .V4 => synchsafe(std.bytes.load_u32_be(bytes, at + 4)).to_u64(),
+    }
+}
+
+priv fn is_encrypted(version: Id3Version, flags: u16) -> bool {
+    flags & (if version == .V4 { 0x04 } else { 0x40 }) != 0
+}
+
+/// A frame's content without what its flags put around it.
+priv fn frame_content(header: Id3Header, flags: u16, bytes: [u8]) -> Vec<u8> fails { Unreadable } {
+    let is_v4 = header.version == .V4
+    let is_grouped = flags & (if is_v4 { 0x40 } else { 0x20 }) != 0
+    let is_compressed = flags & (if is_v4 { 0x08 } else { 0x80 }) != 0
+    let is_stuffed = is_v4 && (flags & 0x02 != 0 || header.unsynchronised)
+    let has_full_len = is_compressed || is_v4 && flags & 0x01 != 0
+
+    let from = (if is_grouped { 1u64 } else { 0 }) + (if has_full_len { 4u64 } else { 0 })
+    if from >= bytes.len() { fail Unreadable {} }
+    let content = if is_stuffed { without_stuffing(bytes[from..]) } else { bytes[from..].to_vec() }
+    if !is_compressed { return content }
+    std.compress.deflate.inflate_zlib(content, std.compress.deflate.Options { max_out: MAX_TAG_BYTES }) catch { _ => fail Unreadable {} }
+}
+
+/// Undoes "unsynchronisation": the zero written after every 0xff.
+priv fn without_stuffing(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    let after_ff = false
+    for byte in bytes {
+        if !(after_ff && byte == 0) { out.push(byte) }
+        after_ff = byte == 0xff
+    }
+    out
+}
+
+/// A repeated frame wins, unless it is empty.
+priv fn replace_text(mut current: Option<str>, move text: str) {
+    if text.is_empty() && current.is_some() { return }
+    current = .Some(text)
+}
+
+@derive(Copy, Eq)
+priv enum Id3Encoding { Latin1, Utf16, Utf16Big, Utf8 }
+
+priv fn parse_encoding(byte: u8) -> Id3Encoding fails { Unreadable } {
+    match byte {
+        0 => .Latin1,
+        1 => .Utf16,
+        2 => .Utf16Big,
+        3 => .Utf8,
+        _ => fail Unreadable {},
+    }
+}
+
+priv fn frame_text(version: Id3Version, content: [u8]) -> str fails { Unreadable } {
+    let encoding = parse_encoding(part(content, 0, 1)?[0])?
+    if version == .V2 && (encoding == .Utf16Big || encoding == .Utf8) { fail Unreadable {} }
+    let text = decode_id3_text(encoding, content[1..])?
+    // Several values come separated by zeros
+    text.split("\0")[0].clone()
+}
+
+priv fn decode_id3_text(encoding: Id3Encoding, bytes: [u8]) -> str fails { Unreadable } {
+    if bytes.is_empty() { return "" }
+    match encoding {
+        .Latin1 => latin1_text(bytes),
+        .Utf8 => utf8_text(bytes)?,
+        .Utf16Big => utf16_text(bytes, .Big)?,
+        .Utf16 => {
+            if bytes.len() % 2 != 0 { fail Unreadable {} }
+            match std.bytes.load_u16_be(bytes, 0) {
+                0xfeff => utf16_text(bytes, .Big)?,
+                0xfffe => utf16_text(bytes, .Little)?,
+                _ => fail Unreadable {},
+            }
+        },
+    }
+}
+
+priv fn frame_picture(version: Id3Version, content: [u8]) -> Vec<u8> fails { Unreadable } {
+    let encoding = parse_encoding(part(content, 0, 1)?[0])?
+    let at = if version == .V2 {
+        let format = part(content, 1, 3)?
+        if !format.eq(b"PNG") && !format.eq(b"JPG") { fail Unreadable {} }
+        4u64
+    } else {
+        text_end(.Latin1, content, 1)
+    }
+    // The kind of picture is one byte, its description a text
+    if at >= content.len() { fail Unreadable {} }
+    content[text_end(encoding, content, at + 1)..].to_vec()
+}
+
+/// Behind the text starting at `from` and its terminator.
+priv fn text_end(encoding: Id3Encoding, content: [u8], from: u64) -> u64 {
+    let width: u64 = if encoding == .Utf16 || encoding == .Utf16Big { 2 } else { 1 }
+    let at = from
+    while at + width <= content.len() {
+        let is_end = content[at] == 0 && content[at + width - 1] == 0
+        at += width
+        if is_end { return at }
+    }
+    content.len()
+}
+
+/// The block that ends the file, if it has one.
+priv fn read_id3v1(mut input: FileInput) -> Option<SongTags> needs { std.sys.Fs } fails { Unreadable } {
+    if input.len < ID3V1_BYTES { return .None }
+    let block = input.read(input.len - ID3V1_BYTES, ID3V1_BYTES)?
+    if !block[0..3].eq(b"TAG") { return .None }
+    .Some(SongTags { title: id3v1_text(block[3..33]), artist: id3v1_text(block[33..63]), picture: .None })
+}
+
+priv fn id3v1_text(field: [u8]) -> Option<str> {
+    let end: u64 = 0
+    while end < field.len() && field[end] != 0 { end += 1 }
+    if end == 0 { .None } else { .Some(latin1_text(field[0..end])) }
+}

@@ -1,0 +1,19 @@
+namespace media
+
+/// `text` without Unicode white space at either end.
+priv fn trim_whitespace(text: str) -> str {
+    let from: u64 = 0
+    while from < text.len() {
+        let next = std.text.decode_char(text, from)
+        if !std.text.is_whitespace(next.c) { break }
+        from += next.len
+    }
+    let to = from
+    let at = from
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        at += next.len
+        if !std.text.is_whitespace(next.c) { to = at }
+    }
+    text[from..to].clone()
+}

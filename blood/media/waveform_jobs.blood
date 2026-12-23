@@ -1,0 +1,62 @@
+/// The analyses running right now, so that deleting a track or restoring a backup can stop them.
+namespace media
+
+pub shareable service WaveformJobs {
+    /// Registers an analysis under the [[waveform_job_key]] of its file.
+    fn begin(key: str) -> u64;
+    fn end(id: u64);
+    fn is_cancelled(id: u64) -> bool;
+    fn cancel(key: str);
+    fn cancel_all();
+    fn is_empty() -> bool;
+}
+
+priv struct WaveformJob { id: u64, key: str, cancelled: bool }
+
+priv struct RunningJobs { next_id: u64, jobs: Vec<WaveformJob> }
+
+pub layer WaveformJobs.Memory: WaveformJobs {
+    let running: Shared<Mutex<RunningJobs>> = Shared.new_mutex(RunningJobs { next_id: 0, jobs: [] })
+
+    fn begin(key: str) -> u64 {
+        running.with_mutex { running =>
+            let id = running.next_id
+            running.next_id += 1
+            running.jobs.push(WaveformJob { id, key: key.clone(), cancelled: false })
+            id
+        }
+    }
+
+    fn end(id: u64) {
+        running.with_mutex { running => running.jobs.retain { job => job.id != id } }
+    }
+
+    fn is_cancelled(id: u64) -> bool {
+        running.with_mutex { running => std.slice.any(running.jobs, { job => job.id == id && job.cancelled }) }
+    }
+
+    fn cancel(key: str) {
+        running.with_mutex { running =>
+            for job in mut running.jobs {
+                if job.key == key { job.cancelled = true }
+            }
+        }
+    }
+
+    fn cancel_all() {
+        running.with_mutex { running =>
+            for job in mut running.jobs { job.cancelled = true }
+        }
+    }
+
+    fn is_empty() -> bool { running.with_mutex { running => running.jobs.is_empty() } }
+}
+
+/// The same for every spelling of a path.
+pub fn waveform_job_key(path: str) -> str needs { std.sys.Fs } { std.text.lower(resolve_abs_path(path)) }
+
+pub fn cancel_waveform_for_file(path: str) needs { WaveformJobs, std.sys.Fs } { WaveformJobs.cancel(waveform_job_key(path)) }
+
+pub fn abort_waveform_processes() needs { WaveformJobs } { WaveformJobs.cancel_all() }
+
+pub fn is_waveform_busy() -> bool needs { WaveformJobs } { !WaveformJobs.is_empty() }

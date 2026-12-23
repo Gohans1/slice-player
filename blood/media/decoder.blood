@@ -1,0 +1,217 @@
+/// Single-pass audio analysis: one decode feeds both the loudness meter and the waveform. WAV and
+/// ordinary FLAC files are decoded here; ffmpeg decodes everything else to a WAV pipe.
+namespace media
+
+/// How long ffmpeg may print nothing before it counts as stuck. On a busy machine it can take a
+/// minute to start. There is no limit on the whole decode, which takes long for an hour-long mix.
+const FFMPEG_SILENCE: std.time.Duration = std.time.Duration { ns: 300_000_000_000 }
+const READ_BYTES: u64 = 256 * 1024
+/// A FLAC file has to be decoded in one go, so one whose file or samples outgrow this goes through
+/// ffmpeg's pipe instead, which gives the same samples piece by piece.
+const MAX_FLAC_BYTES: u64 = 64 * 1024 * 1024
+const FLAC_SLICE_FRAMES: u64 = 65_536
+
+@derive(Eq, Show)
+pub enum AnalysisError {
+    Missing { path: str }
+    /// Stopped by the caller, [[cancel_waveform_for_file]] or [[abort_waveform_processes]].
+    Cancelled
+    /// ffmpeg is missing, broken or stuck. This says nothing about the file, so nothing may be stored
+    /// for it; a later attempt can succeed.
+    DecoderUnavailable { reason: str }
+}
+
+pub fn AnalysisError.message(e: AnalysisError) -> str {
+    match e {
+        .Missing(path) => "Audio file not found: $path",
+        .Cancelled => "Audio analysis cancelled",
+        .DecoderUnavailable(reason) => "Audio could not be decoded, ffmpeg is not working: $reason",
+    }
+}
+
+/// Peaks and loudness of a file in one decode. A file nothing can decode gets flat peaks.
+pub fn analyze_audio_file(path: str, target_points: u64) -> AudioAnalysisResult
+    needs { WaveformJobs, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { AnalysisError }
+{
+    analyze_audio_file_with(path, target_points, { => false })?
+}
+
+/// Same as [[analyze_audio_file]], also stopped once `is_cancelled` says so.
+pub fn analyze_audio_file_with(path: str, target_points: u64, is_cancelled: () -> bool) -> AudioAnalysisResult
+    needs { WaveformJobs, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { AnalysisError }
+{
+    if !(std.sys.Fs.exists(path) ?? false) { fail .Missing(path.clone()) }
+    let job = WaveformJobs.begin(waveform_job_key(path))
+    defer WaveformJobs.end(job)
+    analyze_sound(path, target_points, { => is_cancelled() || WaveformJobs.is_cancelled(job) })?
+}
+
+priv fn analyze_sound(path: str, target_points: u64, is_cancelled: () -> bool) -> AudioAnalysisResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { AnalysisError }
+{
+    let container = sniff_container(path)
+    let native: Option<SoundAnalyzer> = try {
+        match container {
+            .Wav => decode_wav(path, is_cancelled)?,
+            .Flac => decode_flac(path, is_cancelled)?,
+            .Mp4 | .Other => .None,
+        }
+    } catch {
+        Undecodable { reason } => {
+            std.sys.Stdio.eprintln("[Waveform] native decode failed for $path, trying ffmpeg: $reason")
+            .None
+        },
+        _ => ?,
+    }
+    if move native is .Some(analyzer) { return analyzer.finish(target_points) }
+    if (move decode_with_ffmpeg("ffmpeg", path, container, is_cancelled)?) is .Some(analyzer) { return analyzer.finish(target_points) }
+    std.sys.Stdio.eprintln("[Waveform] ffmpeg could not decode $path, using flat peaks")
+    AudioAnalysisResult.flat(target_points)
+}
+
+@derive(Copy, Eq)
+priv enum Container { Wav, Flac, Mp4, Other }
+
+/// Goes by content, since downloads and imports can carry the wrong extension.
+priv fn sniff_container(path: str) -> Container needs { std.sys.Fs } {
+    let head = std.bytes.Bytes.new()
+    try {
+        let file = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let _ = std.sys.Fs.read_at(file, 0, 12, mut head)?
+    } catch {
+        std.sys.IoError { .. } => return .Other,
+    }
+    if head.len() < 12 { return .Other }
+    if head.view_range(0, 4).eq(b"RIFF") && head.view_range(8, 12).eq(b"WAVE") { return .Wav }
+    if head.view_range(0, 4).eq(b"fLaC") { return .Flac }
+    if head.view_range(4, 8).eq(b"ftyp") { return .Mp4 }
+    .Other
+}
+
+/// A WAV stream on its way into the analysis.
+priv struct SoundStream {
+    reader: WavReader
+    analyzer: Option<SoundAnalyzer>
+}
+
+priv fn SoundStream.new() -> SoundStream { SoundStream { reader: WavReader.new(), analyzer: .None } }
+
+priv fn SoundStream.push(mut s: SoundStream, bytes: [u8]) fails { Undecodable } {
+    s.reader.push(bytes)?
+    let .Some(format) = s.reader.sound_format() else { return }
+    let analyzer = match move std.mem.take(mut s.analyzer) {
+        .Some(analyzer) => analyzer,
+        .None => SoundAnalyzer.new(format)?,
+    }
+    analyzer.add(s.reader.decoded())
+    s.analyzer = .Some(analyzer)
+}
+
+/// What the stream held, or `.None` when that was no audio at all.
+priv fn SoundStream.finish(move s: SoundStream) -> Option<SoundAnalyzer> {
+    let .Some(analyzer) = s.analyzer else { return .None }
+    if analyzer.frame_count() == 0 { .None } else { .Some(analyzer) }
+}
+
+priv fn decode_wav(path: str, is_cancelled: () -> bool) -> Option<SoundAnalyzer> needs { std.sys.Fs } fails { AnalysisError, Undecodable } {
+    let stream = SoundStream.new()
+    let chunk = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let file = std.sys.Fs.open(path, .Read) catch { e => fail undecodable_io(e) }
+    defer std.sys.Fs.close_quiet(move file)
+    loop {
+        if is_cancelled() { fail .Cancelled }
+        chunk.clear()
+        let count = std.sys.Fs.read_at(file, at, READ_BYTES, mut chunk) catch { e => fail undecodable_io(e) }
+        if count == 0 { break }
+        stream.push(chunk)?
+        at += count
+    }
+    stream.finish()
+}
+
+priv fn undecodable_io(e: std.sys.IoError) -> Undecodable { Undecodable { reason: std.text.show(e) } }
+
+/// `.None` when the file is too large for this.
+priv fn decode_flac(path: str, is_cancelled: () -> bool) -> Option<SoundAnalyzer> needs { std.sys.Fs } fails { AnalysisError, Undecodable } {
+    let stat = std.sys.Fs.stat(path) catch { e => fail undecodable_io(e) }
+    if stat.len > MAX_FLAC_BYTES { return .None }
+    let file = std.sys.Fs.read_regular_bounded(path, MAX_FLAC_BYTES) catch { e => fail undecodable_io(e) }
+    let pcm: Vec<u8> = []
+    let format = flac.decode_into(file, MAX_FLAC_BYTES, mut pcm) catch {
+        flac.Error.OutputTooLarge => return .None,
+        e => fail Undecodable { reason: "FLAC ${std.text.show(e)}" },
+    }
+    let channels = format.channels.to_u64()
+    let encoding: SampleEncoding = if format.bits_per_sample == 16 { .I16 } else { .I24 }
+    let analyzer = SoundAnalyzer.new(SoundFormat { channels, rate: format.sample_rate })?
+    let samples: Vec<f32> = []
+    let slice = FLAC_SLICE_FRAMES * channels * encoding.width()
+    let at: u64 = 0
+    while at < pcm.len() {
+        if is_cancelled() { fail .Cancelled }
+        let end = std.num.min(at + slice, pcm.len())
+        samples.clear()
+        encoding.decode_into(pcm[at..end], mut samples)
+        analyzer.add(samples)
+        at = end
+    }
+    if analyzer.frame_count() == 0 { .None } else { .Some(analyzer) }
+}
+
+/// `.None` when ffmpeg finds no audio it can decode. A damaged file gives what could be decoded of it.
+priv fn decode_with_ffmpeg(ffmpeg: str, path: str, container: Container, is_cancelled: () -> bool) -> Option<SoundAnalyzer>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { AnalysisError }
+{
+    let args: Vec<str> = ["-v", "error", "-nostdin"]
+    // Every waveform and loudness in the library was measured with the encoder's lead-in samples of
+    // an MP4 left in, which ffmpeg would cut
+    if container == .Mp4 { args.append_cloned(["-flags2", "+skip_manual"]) }
+    args.append_cloned(["-i", path.clone(), "-map", "0:a:0", "-c:a", "pcm_f32le", "-f", "wav", "-"])
+    let sound = decode_tool_output(ffmpeg, args, FFMPEG_SILENCE, is_cancelled)?
+    if sound.is_none() { check_ffmpeg_runs(ffmpeg, is_cancelled)? }
+    sound
+}
+
+/// Analyses the WAV stream a tool prints. Only a tool that ran to its end gives a result, since part
+/// of a song would pass for all of it. One killed with exit code 1, as Task Manager does, still counts
+/// as finished: ffmpeg's own errors look the same.
+priv fn decode_tool_output(program: str, args: [str], silence: std.time.Duration, is_cancelled: () -> bool) -> Option<SoundAnalyzer>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { AnalysisError }
+{
+    let stream = SoundStream.new()
+    let ending = try {
+        stream_tool(program, args, .Silence(silence), true, is_cancelled) { from, chunk =>
+            if from == .Stdout { stream.push(chunk)? }
+        }?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .DecoderUnavailable("$program: ${kind.message()}"),
+        Undecodable { reason } => {
+            std.sys.Stdio.eprintln("[Waveform] $program: $reason")
+            return .None
+        },
+    }
+    match ending {
+        .Exited(_) => {},
+        .Cancelled => fail .Cancelled,
+        .TimedOut => fail .DecoderUnavailable("$program got stuck"),
+        .Crashed => fail .DecoderUnavailable("$program crashed"),
+    }
+    stream.finish()
+}
+
+/// Tells a file ffmpeg can't decode from an ffmpeg that can't decode anything, like one with a DLL
+/// missing or a launcher left behind by an uninstall. Those start and then only exit with an error.
+priv fn check_ffmpeg_runs(ffmpeg: str, is_cancelled: () -> bool) needs { std.sys.Process, std.sys.Clock } fails { AnalysisError } {
+    let out = run_tool(ffmpeg, ["-version"], FFMPEG_SILENCE, false, is_cancelled) catch {
+        std.sys.IoError { kind, .. } => fail .DecoderUnavailable("$ffmpeg: ${kind.message()}"),
+    }
+    if out.ending == .Cancelled { fail .Cancelled }
+    if !out.success() { fail .DecoderUnavailable("$ffmpeg does not run: ${out.error_text()}") }
+}

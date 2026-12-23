@@ -1,0 +1,37 @@
+namespace media
+
+priv fn waveform_of(rate: u32, samples: [f32], points: u64) -> Vec<f64> fails { Undecodable } {
+    let analyzer = SoundAnalyzer.new(SoundFormat { channels: 1, rate })?
+    analyzer.add(samples)
+    analyzer.finish(points).peaks
+}
+
+test "each point is the loudest moment of its share, the last taking what is left over" {
+    // At 200 Hz every sample is one envelope value: 11 of them over 5 points
+    let samples: Vec<f32> = [0.1, -0.2, 0.3, 0.1, 0.0, 0.0, 2.0, 0.1, 0.1, 0.1, -0.4567]
+    assert waveform_of(200, samples, 5)? == [0.2, 0.3, 0.0, 1.0, 0.457]
+}
+
+test "a clip shorter than the waveform repeats its values" {
+    assert waveform_of(200, [0.5, 0.25], 4)? == [0.5, 0.5, 0.25, 0.25]
+}
+
+@timeout(ms: 600_000)
+test "audio past 30 minutes counts for the loudness, not the waveform" {
+    let analyzer = SoundAnalyzer.new(SoundFormat { channels: 1, rate: 200 })?
+    analyzer.add(Vec.filled(1800 * 200, 0.25f32))
+    analyzer.add(Vec.filled(200, 0.75f32))
+    let result = analyzer.finish(10)
+    assert result.peaks == Vec.filled(10, 0.25)
+    assert result.loudness is .Some(l) && l.true_peak > -3.0
+}
+
+test "whatever sample rate a file claims, it is analysed or refused" {
+    let samples = Vec.filled(400, 0.5f32)
+    for rate in 0..200 {
+        let outcome = try waveform_of(rate.to_u32(), samples, 5)
+        assert outcome.is_ok() == (rate >= MIN_RATE.to_u64())
+    }
+    assert (try waveform_of(MAX_RATE, samples, 5)).is_ok()
+    assert (try waveform_of(std.u32.MAX, samples, 5)).is_err()
+}

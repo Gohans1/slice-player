@@ -1,0 +1,39 @@
+namespace media
+
+test "a library from another machine plays from the audio cache" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("media-source")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.write_text(dir.join("song.wav")?, "cached audio")?
+        let resolved = resolve_audio_source(r"C:\old-machine\song.wav", dir.path())?
+        assert std.sys.Fs.read_text(resolved)? == "cached audio"
+    }
+}
+
+test "a file that is neither at its path nor in the cache is missing" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("media-source")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let resolved = try resolve_audio_source(dir.join("gone.opus")?, dir.path())
+        assert resolved is .Err(.Missing)
+        assert SourceError.Missing.status() == 404
+    }
+}
+
+test "network shares, device names and data streams are refused" {
+    let refused = [
+        r"\\server\share\song.mp3",
+        "//server/share/song.mp3",
+        r"\\?\C:\song.mp3",
+        r"C:\Music\CON\song.mp3",
+        r"C:\Music\nul.mp3",
+        r"C:\Music\song.mp3:hidden",
+        "   ",
+    ]
+    for path in refused { assert (try validate_safe_local_audio_path(path)).is_err() }
+    for path in [r"C:\Music\song.mp3", "/home/me/Music/song.flac", "\"/home/me/My Song.opus\"", "./data/cache/audio/yt_x.webm"] {
+        assert (try validate_safe_local_audio_path(path)).is_ok()
+    }
+}
+
+test "the audio of an mp4 can be a track" { assert is_supported_audio_file("clip.MP4") }

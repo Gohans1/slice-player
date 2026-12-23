@@ -1,0 +1,105 @@
+/// Where a track's audio actually lives, and which local paths are safe to touch.
+namespace media
+
+pub const SUPPORTED_AUDIO_EXTENSIONS: [str; 9] = [".m4a", ".mp3", ".opus", ".webm", ".ogg", ".flac", ".wav", ".aac", ".mp4"]
+
+@derive(Copy, Eq, Show)
+pub enum UnsafePath { Empty, Network, DeviceName, DataStream }
+
+/// What the user is told about a refused path.
+pub fn UnsafePath.message(e: UnsafePath) -> str {
+    match e {
+        .Empty => "Đường dẫn không hợp lệ.",
+        .Network => "Đường dẫn mạng UNC không được hỗ trợ vì lý do bảo mật.",
+        .DeviceName => "Tên file hoặc thư mục chứa tên thiết bị đặc biệt của hệ thống không được hỗ trợ.",
+        .DataStream => "Đường dẫn chứa luồng dữ liệu NTFS (Alternate Data Stream) không hợp lệ.",
+    }
+}
+
+/// Rejects paths that reach outside plain local files on Windows: network shares, DOS device names
+/// and NTFS alternate data streams. Checked before the file system is touched.
+pub fn validate_safe_local_audio_path(raw_path: str) fails { UnsafePath } {
+    let trimmed = trim_whitespace(raw_path)
+    if trimmed.is_empty() { fail .Empty }
+    let from: u64 = if is_quote(trimmed.byte(0)) { 1 } else { 0 }
+    let to = if trimmed.len() > from && is_quote(trimmed.byte(trimmed.len() - 1)) { trimmed.len() - 1 } else { trimmed.len() }
+    let cleaned: [u8] = trimmed[from..to]
+
+    if is_network_path(cleaned) { fail .Network }
+    let segment_start: u64 = 0
+    for i in 0..=cleaned.len() {
+        if i < cleaned.len() && !is_separator(cleaned[i]) { continue }
+        if is_dos_device_name(trimmed[from + segment_start..from + i]) { fail .DeviceName }
+        segment_start = i + 1
+    }
+    let after_drive: u64 = if cleaned.len() >= 2 && std.text.is_ascii_alpha(cleaned[0]) && cleaned[1] == ':' { 2 } else { 0 }
+    for byte in cleaned[after_drive..] {
+        if byte == ':' { fail .DataStream }
+    }
+}
+
+priv fn is_quote(byte: u8) -> bool { byte == '"' || byte == '\'' }
+
+/// `\\server\share`, `//server/share`, `\\?\UNC\` and `\??\`.
+priv fn is_network_path(path: [u8]) -> bool {
+    if path.len() < 2 || !is_separator(path[0]) { return false }
+    if is_separator(path[1]) { return true }
+    if path[1] != '?' || path.len() < 3 { return false }
+    is_separator(path[2]) || (path[2] == '?' && path.len() > 3 && is_separator(path[3]))
+}
+
+/// The lowercase extension with its dot (`.opus`), or nothing.
+pub fn dotted_extension(path: str) -> str {
+    let extension = std.path.extension_in(std.path.host_flavor(), path) catch { NotFound {} => return "" }
+    ".${std.text.ascii_lower_str(extension)}"
+}
+
+pub fn is_supported_audio_file(path: str) -> bool {
+    let extension = dotted_extension(path)
+    std.slice.any(SUPPORTED_AUDIO_EXTENSIONS, { known => known == extension })
+}
+
+pub fn audio_mime_type(dotted_ext: str) -> str {
+    match dotted_ext {
+        ".m4a" | ".mp4" => "audio/mp4",
+        ".webm" => "audio/webm",
+        ".flac" => "audio/flac",
+        ".opus" | ".ogg" => "audio/ogg",
+        ".mp3" => "audio/mpeg",
+        ".wav" => "audio/wav",
+        ".aac" => "audio/aac",
+        _ => "application/octet-stream",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SourceError { Forbidden, Missing }
+
+pub fn SourceError.status(e: SourceError) -> u16 {
+    match e {
+        .Forbidden => 403,
+        .Missing => 404,
+    }
+}
+
+pub fn SourceError.message(e: SourceError) -> str {
+    match e {
+        .Forbidden => "Invalid or forbidden audio file path",
+        .Missing => "Audio file missing on disk",
+    }
+}
+
+/// The file to serve for a track: its recorded path, or the file of the same name in the audio cache
+/// when the library came from another machine. The caller must not store the fallback: a slow read
+/// could then overwrite a concurrent delete or restore.
+pub fn resolve_audio_source(file_path: str, cache_dir: str) -> str needs { std.sys.Fs } fails { SourceError } {
+    if !is_acceptable_source(file_path) { fail .Forbidden }
+    if is_regular_non_symlink_file(file_path) { return file_path.clone() }
+    let candidate = resolve_abs_path(std.path.join_in(std.path.host_flavor(), cache_dir, get_cross_platform_basename(file_path)))
+    if !is_acceptable_source(candidate) || !is_regular_non_symlink_file(candidate) { fail .Missing }
+    candidate
+}
+
+priv fn is_acceptable_source(path: str) -> bool {
+    (try validate_safe_local_audio_path(path)).is_ok() && is_supported_audio_file(path)
+}

@@ -1,0 +1,195 @@
+/// Tags and duration of MP3 files.
+namespace media
+
+/// How far junk in front of the first frame is searched for a tag.
+const MAX_JUNK_BYTES: u64 = 1024
+/// The bits every frame of a stream has in common: version, layer and sample rate.
+const STREAM_MASK: u32 = 0xfffe_0c00
+const REVERSE_BLOCK_BYTES: u64 = 1024
+
+/// In kbit/s, by the four bits of the frame header.
+const BITRATES_V1_LAYER1: [u32; 16] = [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0]
+const BITRATES_V1_LAYER2: [u32; 16] = [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0]
+const BITRATES_V1_LAYER3: [u32; 16] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
+const BITRATES_V2_LAYER1: [u32; 16] = [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0]
+const BITRATES_V2_LAYER23: [u32; 16] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]
+
+@derive(Copy, Eq)
+priv enum MpegVersion { V1, V2, V25 }
+
+@derive(Copy)
+priv struct MpegFrame {
+    version: MpegVersion
+    layer: u32
+    rate: u32
+    /// kbit/s
+    bitrate: u32
+    samples: u32
+    len: u32
+    /// Of the Xing or VBRI header in the first frame.
+    info_at: u64
+}
+
+@derive(Copy)
+priv struct FoundMpegFrame { frame: MpegFrame, at: u64 }
+
+priv fn parse_mpeg_frame(header: u32) -> Option<MpegFrame> {
+    let version: MpegVersion = match header >> 19 & 3 {
+        0 => .V25,
+        2 => .V2,
+        3 => .V1,
+        _ => return .None,
+    }
+    if header >> 17 & 3 == 0 { return .None }
+    let layer = 4 - (header >> 17 & 3)
+    let is_v1 = version == .V1
+
+    let bitrates = match layer {
+        1 => if is_v1 { BITRATES_V1_LAYER1 } else { BITRATES_V2_LAYER1 },
+        2 => if is_v1 { BITRATES_V1_LAYER2 } else { BITRATES_V2_LAYER23 },
+        _ => if is_v1 { BITRATES_V1_LAYER3 } else { BITRATES_V2_LAYER23 },
+    }
+    let bitrate = bitrates[(header >> 12 & 15).to_u64()]
+    let base_rate: u32 = match header >> 10 & 3 {
+        0 => 44_100,
+        1 => 48_000,
+        2 => 32_000,
+        _ => return .None,
+    }
+    if bitrate == 0 { return .None }
+    let rate = match version {
+        .V1 => base_rate,
+        .V2 => base_rate / 2,
+        .V25 => base_rate / 4,
+    }
+
+    let samples: u32 = match layer {
+        1 => 384,
+        2 => 1152,
+        _ => if is_v1 { 1152 } else { 576 },
+    }
+    let padding: u32 = if header >> 9 & 1 == 0 { 0 } else if layer == 1 { 4 } else { 1 }
+    let is_mono = header >> 6 & 3 == 3
+    let info_at: u64 = if is_v1 { if is_mono { 21 } else { 36 } } else if is_mono { 13 } else { 21 }
+    .Some(MpegFrame { version, layer, rate, bitrate, samples, len: samples * bitrate * 125 / rate + padding, info_at })
+}
+
+/// The first frame at or after `from` that another frame of the same stream follows.
+priv fn find_mpeg_frame(mut input: FileInput, from: u64) -> Option<FoundMpegFrame> needs { std.sys.Fs } fails { Unreadable } {
+    let search_at = from
+    while input.find_frame_sync(search_at)? is .Some(at) {
+        let header = u32_be(input.read(at, 4)?, 0)?
+        search_at = at + 4
+        let .Some(frame) = parse_mpeg_frame(header) else { continue }
+        let next_at = at + std.num.max(frame.len, 4).to_u64()
+        if next_at + 4 > input.len { return .None }
+        if header & STREAM_MASK == u32_be(input.read(next_at, 4)?, 0)? & STREAM_MASK {
+            return .Some(FoundMpegFrame { frame, at })
+        }
+        search_at = next_at
+    }
+    .None
+}
+
+priv fn read_mpeg_song(mut input: FileInput) -> SongFile needs { std.sys.Fs } fails { Unreadable } {
+    let id3: Option<SongTags> = .None
+    let ape: Option<SongTags> = .None
+    let first: Option<FoundMpegFrame> = .None
+    let at = input.first_content()?
+    loop {
+        let head = input.read_some(at, 4)?
+        if head.len() < 4 { break }
+        if head[0..3].eq(b"ID3") {
+            let Id3Read { tags, end } = read_id3v2(mut input, at)?
+            add_tags(mut id3, tags)
+            at = end
+        } else if head.view_of().eq(b"APET") {
+            let .Some(header) = read_ape_header(mut input, at)? else { fail Unreadable {} }
+            let ApeRead { tags, end } = read_ape_items(mut input, header, at + APE_HEAD_BYTES)?
+            ape = .Some(tags)
+            at = end + APE_HEAD_BYTES
+        } else {
+            first = find_mpeg_frame(mut input, at)?
+            break
+        }
+    }
+    let .Some(found) = first else { fail Unreadable {} }
+    if id3.is_none() { id3 = find_id3_in_junk(mut input, std.num.min(found.at, MAX_JUNK_BYTES))? }
+
+    let id3v1 = read_id3v1(mut input)?
+    let audio_end = if id3v1.is_some() { input.len - ID3V1_BYTES } else { input.len }
+    if audio_end < APE_HEAD_BYTES { fail Unreadable {} }
+    if read_ape_header(mut input, audio_end - APE_HEAD_BYTES)? is .Some(footer) {
+        if footer.len > audio_end { fail Unreadable {} }
+        let ApeRead { tags, end } = read_ape_items(mut input, footer, audio_end - footer.len)?
+        ape = .Some(tags)
+        audio_end = (end + APE_HEAD_BYTES).checked_sub(footer.full_len) ?? fail Unreadable {}
+    }
+    SongFile {
+        tags: id3 ?? id3v1 ?? ape ?? SongTags.default(),
+        duration_ms: mpeg_duration_ms(mut input, found, audio_end)?,
+    }
+}
+
+/// Joins a further tag of a file to the ones already read.
+priv fn add_tags(mut known: Option<SongTags>, move more: SongTags) {
+    match move std.mem.take(mut known) {
+        .Some(tags) => {
+            tags.overlay(more)
+            known = .Some(tags)
+        },
+        .None => known = .Some(more),
+    }
+}
+
+priv fn find_id3_in_junk(mut input: FileInput, junk_len: u64) -> Option<SongTags> needs { std.sys.Fs } fails { Unreadable } {
+    let junk = input.read(0, junk_len)?
+    for at in 0..junk.len() {
+        if at + 3 > junk.len() || !junk[at..at + 3].eq(b"ID3") { continue }
+        let _ = parse_id3_header(input.read_some(at, ID3V2_HEAD_BYTES)?) catch { Unreadable {} => return .None }
+        return .Some(read_id3v2(mut input, at)?.tags)
+    }
+    .None
+}
+
+priv fn mpeg_duration_ms(mut input: FileInput, first: FoundMpegFrame, audio_end: u64) -> u64 needs { std.sys.Fs } fails { Unreadable } {
+    let frame = first.frame
+    let frames = encoded_frames(input.read(first.at + frame.info_at, 32)?)?
+    if frames > 0 { return div_round(frame.samples.to_u64() * 1000 * frames, frame.rate.to_u64()) }
+
+    // Without a count from the encoder every frame is taken to have the first one's bitrate
+    let .Some(last) = find_last_mpeg_frame(mut input, frame, audio_end)? else { return 0 }
+    let stream_end = last.at + last.frame.len.to_u64()
+    if stream_end < first.at { return 0 }
+    div_round((stream_end - first.at) * 8, frame.bitrate.to_u64())
+}
+
+/// The number of frames an encoder noted in a Xing, Info or VBRI header, or 0.
+priv fn encoded_frames(info: [u8]) -> u64 fails { Unreadable } {
+    let kind = info[0..4]
+    if kind.eq(b"Xing") || kind.eq(b"Info") {
+        let has_frames_and_bytes = info[7] & 3 == 3
+        return if has_frames_and_bytes && u32_be(info, 12)? > 0 { u32_be(info, 8)?.to_u64() } else { 0 }
+    }
+    if kind.eq(b"VBRI") && u32_be(info, 10)? > 0 { return u32_be(info, 14)?.to_u64() }
+    0
+}
+
+priv fn find_last_mpeg_frame(mut input: FileInput, like: MpegFrame, audio_end: u64) -> Option<FoundMpegFrame> needs { std.sys.Fs } fails { Unreadable } {
+    let end = audio_end
+    while end > 0 {
+        let start = end.saturating_sub(REVERSE_BLOCK_BYTES)
+        let block = input.read(start, end - start)?
+        end = start
+        let n = block.len().saturating_sub(3)
+        while n > 0 {
+            n -= 1
+            if block[n] != 0xff || block[n + 1] < 0xe0 { continue }
+            let .Some(frame) = parse_mpeg_frame(std.bytes.load_u32_be(block, n)) else { continue }
+            if frame.version == like.version && frame.layer == like.layer && frame.rate == like.rate {
+                return .Some(FoundMpegFrame { frame, at: start + n })
+            }
+        }
+    }
+    .None
+}

@@ -1,0 +1,46 @@
+/// Path rules shared by everything that touches the library's files.
+namespace media
+
+/// Characters that separate path segments in a path from any system.
+@inline priv fn is_separator(byte: u8) -> bool { byte == '/' || byte == '\\' }
+
+/// The file name of a path written on Windows or Unix, whichever machine it came from.
+pub fn get_cross_platform_basename(file_path: str) -> str {
+    let start = file_path.len()
+    while start > 0 && !is_separator(file_path.byte(start - 1)) { start -= 1 }
+    if start == file_path.len() { file_path.clone() } else { file_path[start..].clone() }
+}
+
+/// `path` made absolute and cleaned of `.` and `..` without asking the file system about it.
+pub fn resolve_abs_path(path: str) -> str needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let absolute = if std.path.is_fully_qualified_win(path) {
+        path.clone()
+    } else {
+        std.path.join_in(flavor, std.sys.Fs.resolve(".") ?? ".", path)
+    }
+    let clean = std.path.normalize_in(flavor, absolute)
+    if clean.starts_with(r"\\?\") && !clean.starts_with(r"\\?\UNC\") { clean[4..].clone() } else { clean }
+}
+
+pub fn is_regular_non_symlink_file(path: str) -> bool needs { std.sys.Fs } {
+    let status = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    status.kind is .File
+}
+
+/// CON, PRN, AUX, NUL, COM1-9, LPT1-9, CONIN$ and CONOUT$, with or without an extension.
+pub fn is_dos_device_name(segment: str) -> bool {
+    let stem = std.text.ascii_lower_str(segment.split(".")[0])
+    match stem {
+        "con" | "prn" | "aux" | "nul" | "conin$$" | "conout$$" => true,
+        _ => stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem.byte(3) >= '1' && stem.byte(3) <= '9',
+    }
+}
+
+/// Whether an id from outside may name a file.
+pub fn is_safe_entity_id(id: str) -> bool {
+    let bytes: [u8] = id
+    !id.is_empty() && id.len() <= 128 && !is_dos_device_name(id) && std.slice.all(bytes, { byte => is_id_byte(byte) })
+}
+
+priv fn is_id_byte(byte: u8) -> bool { std.text.is_ascii_alnum(byte) || byte == '_' || byte == '-' }

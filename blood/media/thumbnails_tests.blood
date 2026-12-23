@@ -1,0 +1,232 @@
+namespace media
+
+/// Square cover art of one colour, as local files embed it.
+priv fn cover_art(path: str, size: u32) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let pixels: Vec<u8> = []
+    for _ in 0..size * size { pixels.append_cloned(b"\xff\x00\x00\xff") }
+    std.sys.Fs.write(path, image.png_encode(image.Image { w: size, h: size, pixels })?)?
+}
+
+priv fn width_of(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    image.inspect(std.sys.Fs.read(path)?, image.Caps.default())?.w
+}
+
+/// Moves a file's modification time `seconds` away from now.
+priv fn date_from_now(path: str, seconds: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let now = std.sys.Fs.stat(path)?.modified.ns
+    std.sys.Fs.set_times(path, .Omit, .At(std.time.Timestamp { ns: now + seconds * 1_000_000_000 }))?
+}
+
+priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [entry.name.clone() for entry in std.sys.Fs.list(dir)?]
+    names.sort()
+    names
+}
+
+priv fn name_of(path: str) -> str fails { NotFound } { std.path.file_name_in(std.path.host_flavor(), path)? }
+
+test "large cover art is scaled down to the slot and small art never up" {
+    provide { std.sys.Host, FileAttributes, ThumbnailSlots.Memory } {
+        let dir = std.test.TempDir.with_prefix("media-thumbs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let large = dir.join("loc_large.jpg")?
+        cover_art(large, 1500)?
+        let small = dir.join("loc_small.jpg")?
+        cover_art(small, 100)?
+        let sized = dir.join("sized")?
+        assert width_of(resized_thumbnail(large, 192, sized).get()?)? == 192
+        assert width_of(resized_thumbnail(small, 192, sized).get()?)? == 100
+    }
+}
+
+test "a scaled copy keeps the shape of the art" {
+    assert fitted_size(1600, 900, 640) == (640, 360)
+    assert fitted_size(700, 1301, 192) == (103, 192)
+    assert fitted_size(3000, 5, 192) == (192, 1)
+}
+
+test "a scaled copy is reused until the cover art changes" {
+    provide { std.sys.Host, FileAttributes, ThumbnailSlots.Memory } {
+        let dir = std.test.TempDir.with_prefix("media-thumbs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let source = dir.join("loc_abc.jpg")?
+        let sized = dir.join("sized")?
+        cover_art(source, 400)?
+        let first = resized_thumbnail(source, 192, sized).get()?
+        let made_at = std.sys.Fs.stat(first)?.modified.ns
+        assert resized_thumbnail(source, 192, sized).get()? == first
+        assert std.sys.Fs.stat(first)?.modified.ns == made_at
+
+        // A re-imported file brings new cover art
+        cover_art(source, 300)?
+        date_from_now(source, 5)?
+        assert resized_thumbnail(source, 192, sized).get()? != first
+        // A request may still be sending the older copy
+        assert std.sys.Fs.exists(first)?
+    }
+}
+
+test "a restore that brings back older art gets a new copy, and the sweep keeps only that" {
+    provide { std.sys.Host, FileAttributes, ThumbnailSlots.Memory } {
+        let dir = std.test.TempDir.with_prefix("media-thumbs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let source = dir.join("loc_abc.jpg")?
+        let sized = dir.join("sized")?
+        cover_art(source, 400)?
+        assert width_of(resized_thumbnail(source, 192, sized).get()?)? == 192
+
+        // A restore keeps the backup's older modification time
+        cover_art(source, 100)?
+        date_from_now(source, -86_400)?
+        let current = resized_thumbnail(source, 192, sized).get()?
+        assert width_of(current)? == 100
+
+        sweep_thumbnail_variants(dir.path(), sized)
+        assert names_in(sized)? == [name_of(current)?]
+    }
+}
+
+priv shareable service Requests {
+    fn came();
+    fn wait_for_both();
+    fn copy_written();
+    fn copies_written() -> u64;
+}
+
+priv layer Requests.Two: Requests {
+    let waiting: std.sync.Latch = std.sync.Latch.new(2)
+    let written: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn came() { waiting.count_down() }
+    fn wait_for_both() { let _ = waiting.wait_timeout(PATIENCE) }
+    fn copy_written() { let _ = written.fetch_add(1, .AcqRel) }
+    fn copies_written() -> u64 { written.load(.Acquire) }
+}
+
+/// A request asks for a slot once it has seen that there is no copy yet.
+priv layer CountedSlots: ThumbnailSlots needs { ThumbnailSlots, Requests } {
+    fn begin(variant_path: str) {
+        Requests.came()
+        ThumbnailSlots.begin(variant_path)
+    }
+    fn end(variant_path: str) { ThumbnailSlots.end(variant_path) }
+}
+
+/// Holds the first copy back until every request has missed it.
+priv layer SlowWrites: std.sys.Fs needs { std.sys.Fs, Requests } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        Requests.wait_for_both()
+        Requests.copy_written()
+        std.sys.Fs.write(path, bytes)?
+    }
+    ..
+}
+
+@timeout(ms: 600_000)
+test "the same size asked for at the same time is made once" {
+    provide { std.sys.Host, FileAttributes, ThumbnailSlots.Memory, Requests.Two, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("media-thumbs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let source = dir.join("loc_abc.jpg")?
+        let sized = dir.join("sized")?
+        cover_art(source, 300)?
+        let paths = provide { CountedSlots, SlowWrites } {
+            std.tasks.par_map([192u32, 192], { width => resized_thumbnail(source, width, sized) })
+        }
+        assert Requests.copies_written() == 1
+        assert paths[0].is_some()
+        assert paths[0] == paths[1]
+    }
+}
+
+/// Brings new cover art right after the old one was read.
+priv layer ArtChanges: std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        let art = std.sys.Fs.read(path)?
+        date_from_now(path, 5)?
+        art
+    }
+    ..
+}
+
+test "a copy of art that was replaced meanwhile is dropped" {
+    provide { std.sys.Host, FileAttributes, ThumbnailSlots.Memory } {
+        let dir = std.test.TempDir.with_prefix("media-thumbs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let source = dir.join("loc_abc.jpg")?
+        let sized = dir.join("sized")?
+        cover_art(source, 300)?
+        assert (provide { ArtChanges } { resized_thumbnail(source, 192, sized) }) == .None
+        assert names_in(sized)?.is_empty()
+    }
+}
+
+test "every date Windows can store counts as nanoseconds since 1970" {
+    // 1 January of 1970 and of 3000
+    assert windows_ticks_as_ns_text(116_444_736_000_000_000) == "0"
+    assert windows_ticks_as_ns_text(441_481_536_000_000_000) == "32503680000000000000"
+    assert windows_ticks_as_ns_text(0) == "0"
+    assert windows_ticks_as_ns_text(std.u64.MAX) == "1833029933770955161500"
+}
+
+test "a file under a very long path has its size and dates" {
+    provide { std.sys.Host, FileAttributes } {
+        let dir = std.test.TempDir.with_prefix("media-thumbs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let deep = dir.join("${"a".repeat(150)}\\${"b".repeat(150)}")?
+        std.sys.Fs.make_dir_all(deep)?
+        let file = std.path.join(deep, "cover.jpg")
+        std.sys.write_text(file, "art")?
+        let facts = file_facts(file).get()?
+        assert facts.len == 3
+        assert facts.modified == std.text.show(std.sys.Fs.stat(file)?.modified.ns)
+        assert facts.created != "0"
+    }
+}
+
+test "a deleted track takes its copies along and leaves other tracks alone" {
+    provide { std.sys.Host, FileAttributes, ThumbnailSlots.Memory } {
+        let dir = std.test.TempDir.with_prefix("media-thumbs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let sized = dir.join("sized")?
+        for id in ["loc_abc", "loc_abc-192", "loc_other"] { cover_art(dir.join("$id.jpg")?, 200)? }
+        let _ = resized_thumbnail(dir.join("loc_abc.jpg")?, 192, sized).get()?
+        let _ = resized_thumbnail(dir.join("loc_abc.jpg")?, 640, sized).get()?
+        let dashed = resized_thumbnail(dir.join("loc_abc-192.jpg")?, 192, sized).get()?
+        let other = resized_thumbnail(dir.join("loc_other.jpg")?, 192, sized).get()?
+
+        remove_thumbnail_variants("loc_abc", sized)
+        assert names_in(sized)? == [name_of(dashed)?, name_of(other)?]
+    }
+}
+
+test "the sweep clears copies of gone tracks and whatever isn't a copy" {
+    provide { std.sys.Host, FileAttributes, ThumbnailSlots.Memory } {
+        let dir = std.test.TempDir.with_prefix("media-thumbs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let sized = dir.join("sized")?
+        let source = dir.join("loc_abc.jpg")?
+        let gone = dir.join("loc_gone.jpg")?
+        cover_art(source, 200)?
+        cover_art(gone, 200)?
+        let kept = resized_thumbnail(source, 192, sized).get()?
+        let _ = resized_thumbnail(gone, 192, sized).get()?
+        std.sys.write_text(std.path.join(sized, "loc_abc-192-x.jpg.partial.jpg"), "half")?
+
+        std.sys.Fs.remove(gone)?
+        sweep_thumbnail_variants(dir.path(), sized)
+        assert names_in(sized)? == [name_of(kept)?]
+    }
+}
+
+test "a file that isn't an image gets no copy" {
+    provide { std.sys.Host, FileAttributes, ThumbnailSlots.Memory } {
+        let dir = std.test.TempDir.with_prefix("media-thumbs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let source = dir.join("loc_abc.jpg")?
+        let sized = dir.join("sized")?
+        std.sys.write_text(source, "not an image")?
+        assert resized_thumbnail(source, 192, sized) == .None
+        assert names_in(sized)?.is_empty()
+    }
+}

@@ -1,0 +1,172 @@
+/// Cover art scaled to the slot the client shows it in. Embedded art is often 3000 pixels wide; a
+/// JPEG copy of it is made once per size and reused until the art changes.
+namespace media
+
+/// What a track's thumbnail may be stored as, in the order they are looked for.
+pub const THUMBNAIL_EXTENSIONS: [str; 3] = [".jpg", ".png", ".webp"]
+
+const THUMBNAIL_JPEG_QUALITY: u32 = 85
+/// Largest art that is scaled; anything beyond is served as it is.
+const MAX_ART_PIXELS: u64 = image.MAX_RASTER_PIXELS
+const VERSION_LEN: u64 = 12
+
+pub fn thumbnail_width(size: str) -> Option<u32> {
+    match size {
+        "small" => .Some(192),
+        "large" => .Some(640),
+        _ => .None,
+    }
+}
+
+/// Changes whenever the art file is written, even when a restore brings back an older modification
+/// time, so a copy of earlier art is never taken for one of the current art.
+priv fn cover_art_version(path: str) -> Option<str> needs { FileAttributes } {
+    let .Some(FileFacts { len, modified, created }) = file_facts(path) else { return .None }
+    let digest = std.enc.hex_str(std.crypto.md5("$len:$modified:$created"))
+    .Some(digest[0..VERSION_LEN].clone())
+}
+
+@derive(Eq, Show)
+priv struct ThumbnailVariant { track_id: str, width: u32, version: str }
+
+/// `<track id>-<width>-<version>.jpg`
+priv fn ThumbnailVariant.file_name(v: ThumbnailVariant) -> str { "${v.track_id}-${v.width}-${v.version}.jpg" }
+
+priv fn parse_variant_name(name: str) -> Option<ThumbnailVariant> {
+    if !name.ends_with(".jpg") { return .None }
+    let stem = name[0..name.len() - 4].clone()
+    let parts = stem.split("-")
+    if parts.len() < 3 { return .None }
+    let version = parts[parts.len() - 1].clone()
+    let width = parts[parts.len() - 2].clone()
+    let track_id = std.text.join(parts[0..parts.len() - 2].to_vec(), "-")
+    let version_bytes: [u8] = version
+    let width_bytes: [u8] = width
+    let is_version = !version.is_empty() && std.slice.all(version_bytes, { b => std.text.is_ascii_digit(b) || b >= 'a' && b <= 'z' })
+    let is_width = !width.is_empty() && std.slice.all(width_bytes, { b => std.text.is_ascii_digit(b) })
+    if track_id.is_empty() || !is_version || !is_width { return .None }
+    let number = std.num.parse_u64(width) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if number > std.u32.MAX.to_u64() { return .None }
+    .Some(ThumbnailVariant { track_id, width: number.to_u32(), version })
+}
+
+priv fn remove_variants_where(variants_dir: str, should_remove: (Option<ThumbnailVariant>) -> bool) needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(variants_dir) else { return }
+    for entry in entries {
+        if should_remove(parse_variant_name(entry.name)) {
+            remove_if_there(std.path.join_in(std.path.host_flavor(), variants_dir, entry.name))
+        }
+    }
+}
+
+/// A deleted track takes its scaled copies with it.
+pub fn remove_thumbnail_variants(track_id: str, variants_dir: str) needs { std.sys.Fs } {
+    let ids: Set<str> = Set.new()
+    let _ = ids.insert(track_id.clone())
+    remove_thumbnail_variants_batch(ids, variants_dir)
+}
+
+/// Reads `variants_dir` once, however many tracks go.
+pub fn remove_thumbnail_variants_batch(track_ids: Set<str>, variants_dir: str) needs { std.sys.Fs } {
+    if track_ids.is_empty() { return }
+    remove_variants_where(variants_dir, { variant =>
+        match variant {
+            .Some(v) => track_ids.contains(v.track_id),
+            .None => false,
+        }
+    })
+}
+
+/// For the start of the app: clears copies whose art is gone or changed, and anything that isn't a
+/// copy, such as half-written files.
+pub fn sweep_thumbnail_variants(thumbs_dir: str, variants_dir: str) needs { std.sys.Fs, FileAttributes } {
+    remove_variants_where(variants_dir, { variant =>
+        match variant {
+            .Some(v) => match find_cover_art(v.track_id, thumbs_dir) {
+                .Some(source) => cover_art_version(source) != .Some(v.version.clone()),
+                .None => true,
+            },
+            .None => true,
+        }
+    })
+}
+
+priv fn find_cover_art(track_id: str, thumbs_dir: str) -> Option<str> needs { std.sys.Fs } {
+    for extension in THUMBNAIL_EXTENSIONS {
+        let path = std.path.join_in(std.path.host_flavor(), thumbs_dir, "$track_id$extension")
+        if file_exists(path) { return .Some(path) }
+    }
+    .None
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)).unwrap_or(false) }
+
+/// The path of a copy of the art that fits `width` in both directions (never scaled up), or
+/// `.None` when it can't be made and the original has to do. Requests for the same copy at the
+/// same time make it once.
+pub fn resized_thumbnail(source: str, width: u32, variants_dir: str) -> Option<str> needs { std.sys.Fs, FileAttributes, ThumbnailSlots } {
+    let flavor = std.path.host_flavor()
+    let .Some(version) = cover_art_version(source) else { return .None }
+    let .Ok(track_id) = try file_stem(source) else { return .None }
+    let variant = ThumbnailVariant { track_id, width, version }
+    let variant_path = std.path.join_in(flavor, variants_dir, variant.file_name())
+    if file_exists(variant_path) { return .Some(variant_path) }
+
+    ThumbnailSlots.begin(variant_path)
+    defer ThumbnailSlots.end(variant_path)
+    let is_there = file_exists(variant_path) || write_variant(source, variant, variant_path, variants_dir)
+    if is_there { .Some(variant_path.clone()) } else { .None }
+}
+
+/// Whether the copy now stands at `variant_path`.
+priv fn write_variant(source: str, variant: ThumbnailVariant, variant_path: str, variants_dir: str) -> bool needs { std.sys.Fs, FileAttributes } {
+    // Written under another name and renamed into place, so that nobody reads a half-written file
+    let partial = "$variant_path.partial.jpg"
+    defer remove_if_there(partial)
+    try {
+        std.sys.Fs.make_dir_all(variants_dir)?
+        std.sys.Fs.write(partial, scale_down(std.sys.Fs.read(source)?, variant.width)?)?
+        std.sys.Fs.rename(partial, variant_path)?
+    } catch {
+        std.sys.IoError { .. } | image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return false,
+    }
+    let is_current = match cover_art_version(source) {
+        .Some(version) => version == variant.version,
+        .None => false,
+    }
+    // The art was replaced, or its track deleted, while it was being scaled
+    if !is_current { remove_if_there(variant_path) }
+    is_current
+}
+
+/// Whether it went or not changes nothing for the caller.
+priv fn remove_if_there(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+
+priv fn file_stem(path: str) -> str fails { NotFound } {
+    let name = std.path.file_name_in(std.path.host_flavor(), path)?
+    let extension = std.path.extension_in(std.path.host_flavor(), path) catch { NotFound {} => return name }
+    name[0..name.len() - extension.len() - 1].clone()
+}
+
+priv fn scale_down(art: [u8], width: u32) -> Vec<u8> fails { image.Error } {
+    let caps = image.Caps { max_pixels: MAX_ART_PIXELS }
+    let format = image.inspect(art, caps)?.format
+    if format != .Jpeg && format != .Png && format != .Webp { fail image.Error.Unsupported }
+    let picture = image.decode(art, caps)?
+    // JPEG has no transparency, so what lies under transparent parts shows and has to be scaled too
+    let at: u64 = 3
+    while at < picture.pixels.len() {
+        picture.pixels[at] = 255
+        at += 4
+    }
+    if picture.w <= width && picture.h <= width { return image.jpeg_encode(picture, THUMBNAIL_JPEG_QUALITY)? }
+    let (w, h) = fitted_size(picture.w, picture.h, width)
+    image.jpeg_encode(image.resize(picture, w, h)?, THUMBNAIL_JPEG_QUALITY)?
+}
+
+/// The size with the same shape that just fits a square of `width`.
+priv fn fitted_size(w: u32, h: u32, width: u32) -> (u32, u32) {
+    let ratio = std.num.min(width.to_f64() / w.to_f64(), width.to_f64() / h.to_f64())
+    let scaled = (std.f64.round(w.to_f64() * ratio).to_u32(), std.f64.round(h.to_f64() * ratio).to_u32())
+    (std.num.max(scaled.0, 1), std.num.max(scaled.1, 1))
+}

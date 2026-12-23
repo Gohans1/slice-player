@@ -1,0 +1,118 @@
+/// One pass over a song's samples gives both its loudness and its waveform.
+namespace media
+
+pub const WAVEFORM_POINTS: u64 = 1000
+/// Later audio still counts towards the loudness, but not the waveform.
+const MAX_WAVEFORM_SECONDS: u64 = 1800
+/// The waveform is picked from this many peaks per second.
+const ENVELOPE_RATE: u64 = 200
+
+@derive(Copy, Eq, Show)
+pub struct SoundFormat { pub channels: u64, pub rate: u32 }
+
+/// Why a decoder gave up on a file.
+pub struct Undecodable { pub reason: str }
+
+@derive(Copy, Eq, Show)
+pub struct LoudnessMeasurement {
+    /// Integrated loudness, LUFS.
+    pub loudness: f64
+    /// True peak, dBTP.
+    pub true_peak: f64
+}
+
+pub struct AudioAnalysisResult {
+    pub peaks: Vec<f64>
+    /// `.None` for silence and for audio nothing could decode.
+    pub loudness: Option<LoudnessMeasurement>
+}
+
+/// What the client draws for a file nothing could decode.
+pub fn AudioAnalysisResult.flat(target_points: u64) -> AudioAnalysisResult {
+    AudioAnalysisResult { peaks: Vec.filled(target_points, 0.1), loudness: .None }
+}
+
+pub struct SoundAnalyzer {
+    priv format: SoundFormat
+    priv meter: R128Meter
+    /// The loudest mono sample of each 1/200 s so far, at most `MAX_WAVEFORM_SECONDS` of them.
+    priv envelope: Vec<f32>
+    priv window_frames: u64
+    priv window_filled: u64
+    priv window_peak: f32
+    priv frames: u64
+}
+
+pub fn SoundAnalyzer.new(format: SoundFormat) -> SoundAnalyzer fails { Undecodable } {
+    // Mono keeps its single-channel weighting (no dual mono), like every loudness already stored
+    let meter = R128Meter.new(format.channels, format.rate) catch {
+        UnsupportedFormat { channels, rate } => fail Undecodable { reason: "can't meter $channels channels at $rate Hz" },
+    }
+    SoundAnalyzer {
+        format,
+        meter,
+        envelope: [],
+        window_frames: std.num.max(format.rate.to_u64() / ENVELOPE_RATE, 1),
+        window_filled: 0,
+        window_peak: 0.0,
+        frames: 0,
+    }
+}
+
+/// Frames measured so far.
+pub fn SoundAnalyzer.frame_count(a: SoundAnalyzer) -> u64 { a.frames }
+
+/// Takes whole interleaved frames.
+pub fn SoundAnalyzer.add(mut a: SoundAnalyzer, interleaved: [f32]) {
+    a.meter.add(interleaved)
+    let channels = a.format.channels
+    let frames = interleaved.len() / channels
+    a.frames += frames
+    let divisor = channels.to_f32()
+    for i in 0..frames {
+        if a.envelope.len() >= MAX_WAVEFORM_SECONDS * ENVELOPE_RATE { return }
+        let sum: f32 = 0.0
+        for x in interleaved[i * channels..(i + 1) * channels] { sum += x }
+        let level = (sum / divisor).abs()
+        if level > a.window_peak { a.window_peak = level }
+        a.window_filled += 1
+        if a.window_filled == a.window_frames { a.close_window() }
+    }
+}
+
+priv fn SoundAnalyzer.close_window(mut a: SoundAnalyzer) {
+    a.envelope.push(if a.window_peak > 1.0 { 1.0 } else { a.window_peak })
+    a.window_filled = 0
+    a.window_peak = 0.0
+}
+
+pub fn SoundAnalyzer.finish(move a: SoundAnalyzer, target_points: u64) -> AudioAnalysisResult {
+    if a.window_filled > 0 && a.envelope.len() < MAX_WAVEFORM_SECONDS * ENVELOPE_RATE { a.close_window() }
+    let loudness = a.meter.integrated()
+    let true_peak = 20.0 * a.meter.true_peak().log10()
+    AudioAnalysisResult {
+        peaks: bin_peaks(a.envelope, target_points),
+        // Silence has no loudness to match and a peak of minus infinity
+        loudness: if loudness.is_finite() && true_peak.is_finite() { .Some(LoudnessMeasurement { loudness, true_peak }) } else { .None },
+    }
+}
+
+/// Reduces the envelope to `target` points: the loudest value of each block, or the nearest value
+/// when there are fewer than two per point.
+priv fn bin_peaks(envelope: [f32], target: u64) -> Vec<f64> {
+    if envelope.is_empty() { return Vec.filled(target, 0.05) }
+    let block = envelope.len() / std.num.max(target, 1)
+    if block <= 1 { return [round3(envelope[i * envelope.len() / target]) for i in 0..target] }
+    let peaks = Vec.with_capacity(target)
+    for i in 0..target {
+        let end = if i + 1 == target { envelope.len() } else { (i + 1) * block }
+        let loudest: f32 = 0.0
+        for level in envelope[i * block..end] {
+            if level > loudest { loudest = level }
+        }
+        peaks.push(round3(loudest))
+    }
+    peaks
+}
+
+priv fn round3(value: f32) -> f64 { (value.to_f64() * 1000.0).round() / 1000.0 }

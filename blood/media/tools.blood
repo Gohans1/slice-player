@@ -1,0 +1,220 @@
+/// Runs the external tools the engine relies on (ffmpeg, ffprobe, yt-dlp): arguments pass without a
+/// shell, no console window opens, and the whole process tree dies on a timeout or a cancel
+/// (yt-dlp spawns ffmpeg).
+namespace media
+
+/// Output kept per stream; the rest is read and dropped so the tool can't stall on a full pipe.
+const MAX_TOOL_OUTPUT_BYTES: u64 = 32 * 1024 * 1024
+/// A line longer than this is handed over in pieces.
+const MAX_TOOL_LINE_BYTES: u64 = 64 * 1024
+/// How often the deadline and the cancel question are looked at while the tool is silent.
+const POLL_NS: u64 = 100_000_000
+const MAX_ERROR_CHARS: u64 = 150
+
+@derive(Copy, Eq, Show)
+pub enum ToolStream { Stdout, Stderr }
+
+@derive(Copy, Eq, Show)
+pub enum ToolEnding {
+    Exited { code: u8 }
+    /// The tool died from an exception or an outside kill.
+    Crashed
+    TimedOut
+    Cancelled
+}
+
+pub fn ToolEnding.success(e: ToolEnding) -> bool { e is .Exited(0) }
+
+/// The exit code clients are shown; a killed tool counts as 1.
+pub fn ToolEnding.exit_code(e: ToolEnding) -> i32 {
+    match e {
+        .Exited(code) => code.to_i32(),
+        .Crashed | .TimedOut | .Cancelled => 1,
+    }
+}
+
+/// What a tool that never ends is recognised by.
+@derive(Copy, Eq, Show)
+pub enum ToolLimit {
+    /// It has to be done by then.
+    Total { time: std.time.Duration }
+    /// It may work as long as it needs to, but never go this long without printing anything.
+    Silence { time: std.time.Duration }
+}
+
+pub struct ToolOutput {
+    pub ending: ToolEnding
+    pub stdout: Vec<u8>
+    pub stderr: str
+}
+
+pub fn ToolOutput.success(out: ToolOutput) -> bool { out.ending.success() }
+
+/// The last `ERROR:` line of stderr, else its last line, cut to 150 characters.
+pub fn ToolOutput.error_text(out: ToolOutput) -> str {
+    let last = ""
+    let last_error: Option<str> = .None
+    for row in out.stderr.trim().split("\n") {
+        for line in row.split("\r") {
+            if line.is_empty() { continue }
+            if line.starts_with("ERROR:") { last_error = .Some(line.clone()) }
+            last = line.clone()
+        }
+    }
+    first_chars(last_error ?? last, MAX_ERROR_CHARS)
+}
+
+priv fn first_chars(text: str, count: u64) -> str {
+    let end: u64 = 0
+    for _ in 0..count {
+        if end >= text.len() { break }
+        end += std.text.decode_char(text, end).len
+    }
+    text[..end].clone()
+}
+
+/// Runs `program` to its end and keeps what it printed. `is_cancelled` is asked about ten times a
+/// second. Fails only when the tool can't be started or read.
+pub fn run_tool(
+    program: str,
+    args: [str],
+    timeout: std.time.Duration,
+    capture_stdout: bool,
+    is_cancelled: () -> bool,
+) -> ToolOutput needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let ending = stream_tool(program, args, .Total(timeout), capture_stdout, is_cancelled) { from, chunk =>
+        match from {
+            .Stdout => push_capped(mut stdout, chunk),
+            .Stderr => push_capped(mut stderr, chunk),
+        }
+    }?
+    ToolOutput { ending, stdout: stdout.into_vec(), stderr: std.text.from_utf8_lossy(stderr) }
+}
+
+priv fn push_capped(mut into: std.bytes.Bytes, chunk: [u8]) {
+    let room = MAX_TOOL_OUTPUT_BYTES - into.len()
+    into.push_bytes(chunk[..std.num.min(room, chunk.len())])
+}
+
+/// Like [[run_tool]], handing over each line as it is printed. `\n` and `\r` both end a line, since
+/// progress bars use the latter; empty lines are skipped.
+pub fn run_tool_lines(
+    program: str,
+    args: [str],
+    timeout: std.time.Duration,
+    is_cancelled: () -> bool,
+    on_line: (ToolStream, str) -> (),
+) -> ToolEnding needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let ending = stream_tool(program, args, .Total(timeout), true, is_cancelled) { from, chunk =>
+        match from {
+            .Stdout => push_lines(mut stdout, chunk, { line => on_line(from, line) }),
+            .Stderr => push_lines(mut stderr, chunk, { line => on_line(from, line) }),
+        }
+    }?
+    if !stdout.is_empty() { on_line(.Stdout, std.text.from_utf8_lossy(stdout)) }
+    if !stderr.is_empty() { on_line(.Stderr, std.text.from_utf8_lossy(stderr)) }
+    ending
+}
+
+priv fn push_lines(mut pending: std.bytes.Bytes, chunk: [u8], on_line: str -> ()) {
+    for byte in chunk {
+        let ends_line = byte == '\n' || byte == '\r'
+        if !ends_line { pending.push_byte(byte) }
+        if (ends_line && !pending.is_empty()) || pending.len() >= MAX_TOOL_LINE_BYTES {
+            on_line(std.text.from_utf8_lossy(pending))
+            pending.clear()
+        }
+    }
+}
+
+@derive(Copy)
+priv enum ToolPhase { ReadingStdout, ReadingStderr, Exiting }
+
+/// Runs `program`, handing over raw output as it arrives. A failing `on_chunk` kills the tool.
+pub fn stream_tool(
+    program: str,
+    args: [str],
+    limit: ToolLimit,
+    capture_stdout: bool,
+    is_cancelled: () -> bool,
+    on_chunk: (ToolStream, [u8]) -> () fails E,
+) -> ToolEnding needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, E } {
+    let command = std.sys.command(program)
+    for arg in args { command.args.push(arg.clone()) }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: if capture_stdout { .Capture } else { .Null },
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    })?
+    defer child.abort()
+    follow_tool(mut child, limit, capture_stdout, is_cancelled, on_chunk)?
+}
+
+/// Hands over output until the tool has exited or has to be stopped.
+priv fn follow_tool(
+    mut child: std.sys.IoChild,
+    limit: ToolLimit,
+    capture_stdout: bool,
+    is_cancelled: () -> bool,
+    on_chunk: (ToolStream, [u8]) -> () fails E,
+) -> ToolEnding needs { std.sys.Clock } fails { std.sys.IoError, E } {
+    let chunk = std.bytes.Bytes.new()
+    let (time, is_silence_limit) = match limit {
+        .Total(time) => (time, false),
+        .Silence(time) => (time, true),
+    }
+    let deadline = std.sys.Clock.now() + time.ns.to_u64()
+    let phase: ToolPhase = if capture_stdout { .ReadingStdout } else { .ReadingStderr }
+    loop {
+        if is_cancelled() { return .Cancelled }
+        if std.sys.Clock.now() >= deadline { return .TimedOut }
+        let heard: u64 = 0
+        match phase {
+            .ReadingStdout => {
+                let more = read_within(mut child, .Stdout, POLL_NS, mut chunk)?
+                heard += chunk.len()
+                on_chunk(.Stdout, chunk)?
+                if !more { phase = .ReadingStderr }
+                let _ = read_within(mut child, .Stderr, 0, mut chunk)?
+                heard += chunk.len()
+                on_chunk(.Stderr, chunk)?
+            },
+            .ReadingStderr => {
+                let more = read_within(mut child, .Stderr, POLL_NS, mut chunk)?
+                heard += chunk.len()
+                on_chunk(.Stderr, chunk)?
+                if !more { phase = .Exiting }
+            },
+            .Exiting => {
+                if child.wait_within(POLL_NS)? is .Some(exit) {
+                    return match exit {
+                        .Code(code) => .Exited(code),
+                        .Signal(_) | .Unknown => .Crashed,
+                    }
+                }
+            },
+        }
+        if is_silence_limit && heard > 0 { deadline = std.sys.Clock.now() + time.ns.to_u64() }
+    }
+}
+
+/// Replaces `chunk` with what arrived within `wait_ns`; false once the stream has ended.
+priv fn read_within(mut child: std.sys.IoChild, from: ToolStream, wait_ns: u64, mut chunk: std.bytes.Bytes) -> bool fails { std.sys.IoError } {
+    chunk.clear()
+    let count = try {
+        match from {
+            .Stdout => child.read_stdout_within(mut chunk, wait_ns)?,
+            .Stderr => child.read_stderr_within(mut chunk, wait_ns)?,
+        }
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return true,
+        e => fail e,
+    }
+    count > 0
+}

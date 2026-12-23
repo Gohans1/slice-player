@@ -1,0 +1,122 @@
+namespace media
+
+/// Only ends a test that hangs. Tests that start programs or compute much also have ten minutes
+/// instead of the usual 30 seconds, since a busy machine can take a minute to start a program.
+priv const PATIENCE: std.time.Duration = std.time.Duration { ns: 300_000_000_000 }
+/// Something that prints nothing for ten minutes.
+priv const HANG: str = "ping -n 600 127.0.0.1 >nul"
+
+@timeout(ms: 600_000)
+test "a tool gets its arguments as written, without a shell" {
+    provide { std.sys.Host } {
+        let name = r#"100% & "half" %PATH% ^|.opus"#
+        let out = run_tool("ffprobe", ["-v", "error", name.clone()], PATIENCE, true, { => false })?
+        assert !out.success()
+        assert out.error_text() == "$name: Invalid argument"
+    }
+}
+
+@timeout(ms: 600_000)
+test "captured stdout and the exit code come back" {
+    provide { std.sys.Host } {
+        let out = run_tool("cmd", ["/d", "/c", "echo out& echo ERROR: broken 1>&2& echo later 1>&2& exit 3"], PATIENCE, true, { => false })?
+        assert out.ending == .Exited(3)
+        assert out.ending.exit_code() == 3
+        assert std.text.from_utf8_lossy(out.stdout).trim() == "out"
+        assert out.error_text().trim() == "ERROR: broken"
+    }
+}
+
+@timeout(ms: 600_000)
+test "stdout nobody asked for is not kept" {
+    provide { std.sys.Host } {
+        let out = run_tool("cmd", ["/d", "/c", "echo out"], PATIENCE, false, { => false })?
+        assert out.success()
+        assert out.stdout.is_empty()
+    }
+}
+
+@timeout(ms: 600_000)
+test "a missing program fails to start" {
+    provide { std.sys.Host } {
+        let started = try run_tool("no-such-tool-here", [], PATIENCE, true, { => false })
+        assert started is .Err(std.sys.IoError { kind: .NotFound, .. })
+    }
+}
+
+@timeout(ms: 600_000)
+test "lines arrive while the tool runs, and a cancel stops it early" {
+    provide { std.sys.Host } {
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        let seen: Vec<str> = []
+        let ending = run_tool_lines("cmd", ["/d", "/c", "echo first& $HANG"], PATIENCE, { => stop.is_cancelled() }) { from, line =>
+            assert from == .Stdout
+            seen.push(line.clone())
+            stop.cancel()
+        }?
+        assert ending == .Cancelled
+        assert ending.exit_code() == 1
+        assert seen == ["first"]
+    }
+}
+
+/// How a tool ends that prints 1 MB, with 40 seconds passing on the clock at each piece of it.
+priv fn chatty_tool_ending(limit: ToolLimit) -> ToolEnding needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.with_prefix("media-tools")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let text = dir.join("text")?
+    std.sys.Fs.write(text, Vec.filled(1_000_000, 'x'))?
+    provide { std.sys.Clock.Test } {
+        stream_tool("cmd", ["/d", "/c", "type", text], limit, true, { => false }) { _, chunk =>
+            if !chunk.is_empty() { std.sys.Clock.Test.advance(std.time.seconds(40)) }
+        }?
+    }
+}
+
+@timeout(ms: 600_000)
+test "a silence limit starts over whenever the tool prints, a total limit doesn't" {
+    provide { std.sys.Host } {
+        assert chatty_tool_ending(.Silence(std.time.seconds(60)))? == .Exited(0)
+        assert chatty_tool_ending(.Total(std.time.seconds(60)))? == .TimedOut
+    }
+}
+
+@timeout(ms: 600_000)
+test "a silence limit ends a tool that prints nothing" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.seconds(20))
+        let ending = stream_tool("cmd", ["/d", "/c", HANG], .Silence(std.time.seconds(60)), true, { => false }) { _, _ => {} }?
+        assert ending == .TimedOut
+    }
+}
+
+/// Whether the file can be removed within two minutes, which Windows refuses while a program has it open.
+priv fn is_let_go(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..1200 {
+        if (try std.sys.Fs.remove(path)).is_ok() { return true }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    false
+}
+
+@timeout(ms: 600_000)
+test "stopping a tool also stops what it started" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("media-tools")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let held = dir.join("held")?
+        // Says "up" once it has the file open
+        let grandchild = "(echo up 1>&2& ping -n 600 127.0.0.1) > $held"
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        let ending = run_tool_lines("cmd", ["/d", "/c", "cmd", "/d", "/c", grandchild], PATIENCE, { => stop.is_cancelled() }) { _, _ => stop.cancel() }?
+        assert ending == .Cancelled
+        assert is_let_go(held)
+    }
+}
+
+test "a long error is cut to 150 characters, however many bytes they take" {
+    let out = ToolOutput { ending: .Exited(1), stdout: [], stderr: "ERROR: ${"ả".repeat(200)}\nlast line" }
+    assert out.error_text() == "ERROR: ${"ả".repeat(143)}"
+}

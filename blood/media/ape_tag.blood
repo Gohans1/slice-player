@@ -1,0 +1,57 @@
+/// APE tags, which some MP3 files carry in front of or behind the audio.
+namespace media
+
+const APE_HEAD_BYTES: u64 = 32
+
+@derive(Copy)
+priv struct ApeHeader {
+    /// Bytes of the items and the footer.
+    len: u64
+    /// Same, with the header that version 2 puts in front.
+    full_len: u64
+    items: u32
+}
+
+priv struct ApeRead {
+    tags: SongTags
+    /// Behind the last item.
+    end: u64
+}
+
+/// The header or footer at `at`, if there is one.
+priv fn read_ape_header(mut input: FileInput, at: u64) -> Option<ApeHeader> needs { std.sys.Fs } fails { Unreadable } {
+    let head = input.read(at, APE_HEAD_BYTES)?
+    if !head[0..8].eq(b"APETAGEX") { return .None }
+    let len = u32_le(head, 12)?.to_u64()
+    let full_len = if u32_le(head, 8)? == 2000 { len + APE_HEAD_BYTES } else { len }
+    if len < APE_HEAD_BYTES || full_len > input.len { fail Unreadable {} }
+    .Some(ApeHeader { len, full_len, items: u32_le(head, 16)? })
+}
+
+priv fn read_ape_items(mut input: FileInput, header: ApeHeader, from: u64) -> ApeRead needs { std.sys.Fs } fails { Unreadable } {
+    let bytes = input.read_some(from, header.len)?
+    let tags = SongTags.default()
+    let at: u64 = 0
+    for _ in 0..header.items {
+        // The smallest item: both numbers, a two letter key and its zero
+        if header.len - std.num.min(at, header.len) < 11 { break }
+        let value_len = u32_le(bytes, at)?.to_u64()
+        let kind = u32_le(bytes, at + 4)? >> 1 & 3
+        let key_end = text_end(.Latin1, bytes, at + 8)
+        if key_end - at < 11 { fail Unreadable {} }
+        let key = std.text.ascii_lower_str(latin1_text(bytes[at + 8..key_end]))
+        let value = part(bytes, key_end, value_len)?
+        at = key_end + value_len
+        // 0 is text; the others are binary data and links
+        match key {
+            "title" => tags.title = if kind == 0 { .Some(first_ape_value(value)?) } else { .None },
+            "artist" => tags.artist = if kind == 0 { .Some(first_ape_value(value)?) } else { .None },
+            _ => {},
+        }
+    }
+    ApeRead { tags, end: from + at }
+}
+
+priv fn first_ape_value(value: [u8]) -> str fails { Unreadable } {
+    utf8_text(value)?.split("\0")[0].clone()
+}

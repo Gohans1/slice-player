@@ -1,0 +1,36 @@
+/// Who may scale cover art when.
+namespace media
+
+/// A page of local tracks asks for many covers at once; two at a time keeps the app responsive.
+const RESIZE_SLOTS: u64 = 2
+/// Copies that share a lane by chance only wait for each other.
+const RESIZE_LANES: u64 = 16
+
+pub shareable service ThumbnailSlots {
+    /// Waits until nobody else makes this copy and a slot is free.
+    fn begin(variant_path: str);
+    fn end(variant_path: str);
+}
+
+pub layer ThumbnailSlots.Memory: ThumbnailSlots {
+    let lanes: Vec<std.sync.Semaphore> = resize_lanes()
+    let slots: std.sync.Semaphore = std.sync.Semaphore.new(RESIZE_SLOTS)
+
+    fn begin(variant_path: str) {
+        lanes[resize_lane(variant_path)].acquire(1)
+        slots.acquire(1)
+    }
+
+    fn end(variant_path: str) {
+        slots.release(1)
+        lanes[resize_lane(variant_path)].release(1)
+    }
+}
+
+priv fn resize_lanes() -> Vec<std.sync.Semaphore> {
+    let lanes: Vec<std.sync.Semaphore> = []
+    for _ in 0..RESIZE_LANES { lanes.push(std.sync.Semaphore.new(1)) }
+    lanes
+}
+
+priv fn resize_lane(variant_path: str) -> u64 { std.hash.xxh64(variant_path, 0) % RESIZE_LANES }

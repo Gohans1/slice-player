@@ -1,0 +1,154 @@
+/// Tags and duration of Ogg files, and the comment and picture formats that FLAC shares with them.
+namespace media
+
+const PAGE_HEAD_BYTES: u64 = 27
+const PAGE_SEARCH_BYTES: u64 = 16 * 1024
+/// Opus always counts its samples at this rate.
+const OPUS_RATE: u64 = 48_000
+
+@derive(Copy, Eq)
+priv enum OggCodec { Opus, Vorbis }
+
+priv struct OggPage {
+    /// Samples played by the end of the page.
+    position: u64
+    segments: Vec<u8>
+    content: u64
+}
+
+/// `.None` where no page starts.
+priv fn read_ogg_page(mut input: FileInput, at: u64) -> Option<OggPage> needs { std.sys.Fs } fails { Unreadable } {
+    if !input.read_some(at, 5)?.view_of().eq(b"OggS\0") { return .None }
+    let head = input.read(at, PAGE_HEAD_BYTES)?
+    let segment_count = head[26].to_u64()
+    if segment_count == 0 { return .None }
+    let segments = input.read(at + PAGE_HEAD_BYTES, segment_count)?
+    .Some(OggPage { position: u64_le(head, 6)?, segments, content: at + PAGE_HEAD_BYTES + segment_count })
+}
+
+priv fn read_ogg_song(mut input: FileInput, codec: OggCodec) -> SongFile needs { std.sys.Fs } fails { Unreadable } {
+    let .Some(first) = read_ogg_page(mut input, 0)? else { fail Unreadable {} }
+    let header_count: u64 = if codec == .Opus { 2 } else { 3 }
+    let packets = read_ogg_packets(mut input, header_count)?
+    let identification = packets[0].view_of()
+    let comments = packets[1].view_of()
+    let is_known = match codec {
+        .Opus => identification.starts_with(b"OpusHead") && comments.starts_with(b"OpusTags"),
+        .Vorbis => identification.starts_with(b"\x01vorbis") && comments.starts_with(b"\x03vorbis"),
+    }
+    if !is_known { fail Unreadable {} }
+    let magic_len: u64 = if codec == .Opus { 8 } else { 7 }
+    let tags = parse_vorbis_comments(comments[magic_len..])?
+
+    let (rate, skipped) = match codec {
+        .Opus => (OPUS_RATE, opus_pre_skip(identification)?),
+        .Vorbis => (u32_le(identification, 12)?.to_u64(), 0u64),
+    }
+    let last = last_ogg_position(mut input) catch { Unreadable {} => .None }
+    let samples = last.unwrap_or(0).saturating_sub(first.position).saturating_sub(skipped)
+    let duration_ms = if rate == 0 || samples > std.u64.MAX / 2000 { 0 } else { div_round(samples * 1000, rate) }
+    SongFile { tags, duration_ms }
+}
+
+/// Samples the decoder makes before the music starts.
+priv fn opus_pre_skip(head: [u8]) -> u64 fails { Unreadable } {
+    if head.len() < 19 { fail Unreadable {} }
+    let channels = head[9]
+    let max_channels: u8 = match head[18] {
+        0 => 2,
+        1 => 8,
+        _ => fail Unreadable {},
+    }
+    if channels == 0 || channels > max_channels { fail Unreadable {} }
+    u16_le(head, 10)?.to_u64()
+}
+
+/// The first `count` packets, put together from the pages they are spread over.
+priv fn read_ogg_packets(mut input: FileInput, count: u64) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { Unreadable } {
+    let packets: Vec<Vec<u8>> = []
+    let packet: Vec<u8> = []
+    let at: u64 = 0
+    loop {
+        let .Some(page) = read_ogg_page(mut input, at)? else { fail Unreadable {} }
+        at = page.content
+        for segment in page.segments {
+            let len = segment.to_u64()
+            if packet.len() + len > MAX_TAG_BYTES { fail Unreadable {} }
+            packet.append_cloned(input.read(at, len)?)
+            at += len
+            // A full segment goes on in the next one
+            if segment < 255 {
+                packets.push(std.mem.take(mut packet))
+                if packets.len() == count { return packets }
+            }
+        }
+    }
+}
+
+/// The position in the last page, which tells how long the song is.
+priv fn last_ogg_position(mut input: FileInput) -> Option<u64> needs { std.sys.Fs } fails { Unreadable } {
+    let end = input.len
+    while end > 0 {
+        let start = end.saturating_sub(PAGE_SEARCH_BYTES)
+        // A little more than the block, for a mark that crosses its end
+        let block = input.read_some(start, end - start + 3)?
+        let n = end - start
+        while n > 0 {
+            n -= 1
+            if n + 4 > block.len() || !block[n..n + 4].eq(b"OggS") { continue }
+            let .Some(page) = read_ogg_page(mut input, start + n)? else { continue }
+            let content_len: u64 = 0
+            for segment in page.segments { content_len += segment.to_u64() }
+            return if page.content + content_len > input.len { .None } else { .Some(page.position) }
+        }
+        end = start
+    }
+    .None
+}
+
+priv fn parse_vorbis_comments(bytes: [u8]) -> SongTags fails { Unreadable } {
+    let tags = SongTags.default()
+    let vendor_len = u32_le(bytes, 0)?.to_u64()
+    let _ = part(bytes, 4, vendor_len)?
+    let count = u32_le(bytes, 4 + vendor_len)?.to_u64()
+    if count > (bytes.len() - vendor_len) / 4 { fail Unreadable {} }
+    let at = 8 + vendor_len
+    for _ in 0..count {
+        let len = u32_le(bytes, at)?.to_u64()
+        let comment = part(bytes, at + 4, len)?
+        at += 4 + len
+        let split: u64 = 0
+        while split < len && comment[split] != '=' { split += 1 }
+        if split == len { continue }
+        let value = comment[split + 1..]
+        match std.text.ascii_lower_str(latin1_text(comment[0..split])) {
+            "title" => if tags.title.is_none() { tags.title = try_utf8(value) },
+            "artist" => if tags.artist.is_none() { tags.artist = try_utf8(value) },
+            "metadata_block_picture" => if tags.picture.is_none() { tags.picture = encoded_picture(value) },
+            "coverart" => if tags.picture.is_none() { tags.picture = decode_base64(value) },
+            _ => {},
+        }
+    }
+    tags
+}
+
+priv fn try_utf8(bytes: [u8]) -> Option<str> { (try utf8_text(bytes)).ok() }
+
+priv fn decode_base64(text: [u8]) -> Option<Vec<u8>> { (try std.enc.base64_decode_vec(text, .Standard)).ok() }
+
+priv fn encoded_picture(text: [u8]) -> Option<Vec<u8>> {
+    let .Some(block) = decode_base64(text) else { return .None }
+    parse_flac_picture(block)
+}
+
+/// The image in a FLAC picture block, or nothing when the block is damaged.
+priv fn parse_flac_picture(block: [u8]) -> Option<Vec<u8>> { (try flac_picture_data(block)).ok() }
+
+priv fn flac_picture_data(block: [u8]) -> Vec<u8> fails { Unreadable } {
+    let type_len = u32_be(block, 4)?.to_u64()
+    let _ = utf8_text(part(block, 8, type_len)?)?
+    let description_len = u32_be(block, 8 + type_len)?.to_u64()
+    // Width, height, depth and colours come between the description and the length
+    let at = 12 + type_len + description_len + 16
+    part(block, at + 4, u32_be(block, at)?.to_u64())?.to_vec()
+}
