@@ -1,0 +1,22 @@
+/// Paths as the library stores them.
+namespace store
+
+/// The last part of a path from any system, so a library moved here from Linux still names its
+/// files.
+pub fn get_cross_platform_basename(file_path: str) -> str {
+    let parts = file_path.replace("\\", "/").split("/")
+    let name = parts[parts.len() - 1].clone()
+    if name.is_empty() { file_path.clone() } else { name }
+}
+
+/// `path` made absolute, with `.` and `..` folded and the separators of this system. Links stay as
+/// they are, and the file needn't exist. Fails only if the working directory of a relative path is
+/// gone.
+pub fn resolve_abs_path(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let base: str = if std.path.is_abs_in(flavor, path) { "" } else { std.sys.Fs.resolve(".")? }
+    let walk = std.path.resolve_start_in(flavor, base, path)
+    while std.path.resolve_next(mut walk) is .Some(_) {}
+    let resolved = std.path.resolve_finish(walk)
+    if resolved.starts_with(r"\\?\") && !resolved.starts_with(r"\\?\UNC\") { resolved[4..resolved.len()].clone() } else { resolved }
+}

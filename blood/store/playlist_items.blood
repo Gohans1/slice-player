@@ -1,0 +1,372 @@
+/// What playlists hold. Adding to a sub-playlist also adds to its parent, and removing from a
+/// parent also removes from its sub-playlists.
+namespace store
+
+/// What an item points at. A playlist holds each key once.
+@derive(Eq, Hash)
+priv struct ItemKey {
+    priv track_id: str,
+    priv segment_id: Option<str>,
+}
+
+/// A blank segment id means the whole track.
+priv fn item_key(track_id: str, segment_id: Option<str>) -> ItemKey {
+    let segment: Option<str> = match segment_id {
+        .Some(id) if !trimmed(id).is_empty() => .Some(trimmed(id)),
+        _ => .None,
+    }
+    ItemKey { track_id: track_id.clone(), segment_id: segment }
+}
+
+@derive(sql.Row)
+priv struct ItemRow {
+    priv id: str,
+    priv playlist_id: str,
+    priv track_id: str,
+    priv segment_id: Option<str>,
+    priv sort_order: i64,
+    priv added_at: i64,
+}
+
+priv fn item_details(move row: ItemRow, move track: api.Track, move segment: Option<api.Segment>) -> api.PlaylistItemWithDetails {
+    api.PlaylistItemWithDetails {
+        id: row.id,
+        playlist_id: row.playlist_id,
+        track_id: row.track_id,
+        segment_id: row.segment_id,
+        sort_order: row.sort_order,
+        added_at: row.added_at,
+        track,
+        segment,
+    }
+}
+
+/// An item joined with its track and segment.
+@derive(sql.Row)
+priv struct JoinedRow {
+    priv id: str,
+    priv playlist_id: str,
+    priv track_id: str,
+    priv segment_id: Option<str>,
+    priv sort_order: i64,
+    priv added_at: i64,
+    priv source_type: str,
+    priv source_uri: str,
+    priv track_title: str,
+    priv track_artist: Option<str>,
+    priv track_duration: f64,
+    priv thumbnail_url: Option<str>,
+    priv file_path: Option<str>,
+    priv track_status: Option<str>,
+    priv track_error: Option<str>,
+    priv track_volume: Option<f64>,
+    priv track_loudness: Option<f64>,
+    priv track_true_peak: Option<f64>,
+    priv track_created_at: Option<i64>,
+    priv segment_name: Option<str>,
+    priv segment_start_time: Option<f64>,
+    priv segment_end_time: Option<f64>,
+    priv segment_color: Option<str>,
+    priv segment_sort_order: Option<i64>,
+    priv segment_created_at: Option<i64>,
+}
+
+priv fn joined_details(move row: JoinedRow) -> api.PlaylistItemWithDetails fails { sql.Error } {
+    let track = track_of(TrackRow {
+        id: row.track_id.clone(),
+        source_type: row.source_type,
+        source_uri: row.source_uri,
+        title: row.track_title,
+        artist: row.track_artist,
+        duration: row.track_duration,
+        thumbnail_url: row.thumbnail_url,
+        file_path: row.file_path,
+        peaks_json: .None,
+        status: row.track_status,
+        error_message: row.track_error,
+        volume: row.track_volume,
+        loudness: row.track_loudness,
+        true_peak: row.track_true_peak,
+        created_at: row.track_created_at,
+        segment_count: .None,
+    })?
+    let segment: Option<api.Segment> = match (row.segment_id.clone(), row.segment_name, row.segment_start_time, row.segment_end_time) {
+        (.Some(id), .Some(name), .Some(start_time), .Some(end_time)) => .Some(segment_of(SegmentRow {
+            id,
+            track_id: row.track_id.clone(),
+            name,
+            start_time,
+            end_time,
+            color: row.segment_color,
+            sort_order: row.segment_sort_order,
+            created_at: row.segment_created_at,
+        })),
+        _ => .None,
+    }
+    let item = ItemRow {
+        id: row.id,
+        playlist_id: row.playlist_id,
+        track_id: row.track_id,
+        segment_id: row.segment_id,
+        sort_order: row.sort_order,
+        added_at: row.added_at,
+    }
+    item_details(move item, move track, move segment)
+}
+
+/// The items a playlist itself holds, which for a mix are none.
+priv fn stored_items(playlist_id: str, is_custom_ordered: bool) -> Vec<api.PlaylistItemWithDetails> needs { sql.Db } fails { sql.Error } {
+    let order = if is_custom_ordered { sql.frag("pi.sort_order ASC, pi.added_at ASC") } else { sql.frag("pi.added_at DESC, pi.sort_order ASC") }
+    let rows = sql"""
+        SELECT
+          pi.id, pi.playlist_id, pi.track_id, pi.segment_id, pi.sort_order, pi.added_at,
+          t.source_type, t.source_uri, t.title as track_title, t.artist as track_artist,
+          t.duration as track_duration, t.thumbnail_url, t.file_path,
+          t.status as track_status, t.error_message as track_error, t.volume as track_volume,
+          t.loudness as track_loudness, t.true_peak as track_true_peak,
+          t.created_at as track_created_at,
+          s.name as segment_name, s.start_time as segment_start_time, s.end_time as segment_end_time,
+          s.color as segment_color, s.sort_order as segment_sort_order, s.created_at as segment_created_at
+        FROM playlist_items pi
+        JOIN tracks t ON pi.track_id = t.id
+        LEFT JOIN segments s ON pi.segment_id = s.id
+        WHERE pi.playlist_id = $playlist_id
+        ORDER BY $order
+        """.query_as<JoinedRow>()?
+    let items: Vec<api.PlaylistItemWithDetails> = Vec.with_capacity(rows.len())
+    for row in move rows { items.push(joined_details(move row)?) }
+    items
+}
+
+/// The items of `source_ids` one playlist after the other, each track or segment where it first
+/// appears. Items keep the id and playlist they have in their source.
+priv fn mix_items(source_ids: [str]) -> Vec<api.PlaylistItemWithDetails> needs { sql.Db } fails { sql.Error } {
+    let seen: Set<ItemKey> = Set.new()
+    let merged: Vec<api.PlaylistItemWithDetails> = []
+    for source_id in source_ids {
+        let .Some(kind) = playlist_kind(source_id)? else { continue }
+        for item in move stored_items(source_id, kind.is_custom_ordered)? {
+            if !seen.insert(ItemKey { track_id: item.track_id.clone(), segment_id: item.segment_id.clone() }) { continue }
+            item.sort_order = merged.len().to_i64()
+            merged.push(item)
+        }
+    }
+    merged
+}
+
+/// A playlist's items in the order it shows them, without the tracks' peaks. A playlist that isn't
+/// there has none.
+pub fn get_playlist_items(playlist_id: str) -> Vec<api.PlaylistItemWithDetails> needs { sql.Db } fails { sql.Error } {
+    sql.tx { tx =>
+        provide { sql.InTx(tx.id()) } {
+            let .Some(kind) = playlist_kind(playlist_id)? else { return [] }
+            if kind.is_mix { mix_items(get_mix_source_ids(playlist_id)?)? } else { stored_items(playlist_id, kind.is_custom_ordered)? }
+        }
+    }?
+}
+
+/// The parent of a playlist that can hold items.
+priv fn parent_to_fill(playlist_id: str) -> Option<str> needs { sql.Db } fails { sql.Error, Error } {
+    let .Some(kind) = playlist_kind(playlist_id)? else { fail Error.PlaylistNotFound(playlist_id.clone()) }
+    if kind.is_mix { fail Error.MixHoldsNoItems }
+    kind.parent_id
+}
+
+/// Libraries from before the unique index may hold a key twice; this is the older item.
+priv fn find_item(playlist_id: str, key: ItemKey) -> Option<ItemRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM playlist_items WHERE playlist_id = $playlist_id AND track_id = ${key.track_id} AND segment_id IS ${key.segment_id} ORDER BY rowid LIMIT 1".query_opt<ItemRow>()?
+}
+
+priv fn insert_item(playlist_id: str, key: ItemKey, sort_order: i64) -> ItemRow needs { sql.Db, std.sys.Random } fails { sql.Error, Error } {
+    let id = new_id("pli_")?
+    sql"""
+        INSERT INTO playlist_items (id, playlist_id, track_id, segment_id, sort_order, added_at)
+        VALUES ($id, $playlist_id, ${key.track_id}, ${key.segment_id}, $sort_order, unixepoch())
+        RETURNING *
+        """.returning_one<ItemRow>()?
+}
+
+/// The item for `key`, put first in the playlist if it isn't in there yet.
+priv fn ensure_item(playlist_id: str, key: ItemKey) -> ItemRow needs { sql.Db, std.sys.Random } fails { sql.Error, Error } {
+    if find_item(playlist_id, key)? is .Some(item) { return item }
+    let _ = sql"UPDATE playlist_items SET sort_order = sort_order + 1 WHERE playlist_id = $playlist_id".exec()?
+    let item = insert_item(playlist_id, key, 0)?
+    touch(playlist_id)?
+    item
+}
+
+/// Puts a track, or one of its segments, first in a playlist. If it's already in there, that item
+/// is returned and nothing moves.
+pub fn add_playlist_item(playlist_id: str, track_id: str, segment_id: Option<str>) -> api.PlaylistItemWithDetails needs { sql.Db, std.sys.Random } fails { sql.Error, Error } {
+    let key = item_key(track_id, segment_id)
+    sql.tx_write { tx =>
+        provide { sql.InTx(tx.id()) } {
+            let parent_id = parent_to_fill(playlist_id)?
+            let .Some(track) = get_track(track_id)? else { fail Error.TrackNotFound(track_id.clone()) }
+            track.peaks_json = .None
+            let segment: Option<api.Segment> = match key.segment_id {
+                .Some(id) => match get_segment(id)? {
+                    .Some(found) if found.track_id == track_id => .Some(found),
+                    _ => fail Error.SegmentNotFound { id: id.clone(), track_id: track_id.clone() },
+                },
+                .None => .None,
+            }
+            if parent_id is .Some(parent) { let _ = ensure_item(parent, key)? }
+            item_details(ensure_item(playlist_id, key)?, move track, move segment)
+        }
+    }?
+}
+
+priv fn items_by_key(playlist_id: str) -> Map<ItemKey, ItemRow> needs { sql.Db } fails { sql.Error } {
+    let items: Map<ItemKey, ItemRow> = Map.new()
+    for row in move sql"SELECT * FROM playlist_items WHERE playlist_id = $playlist_id".query_as<ItemRow>()? {
+        items.insert(ItemKey { track_id: row.track_id.clone(), segment_id: row.segment_id.clone() }, row)
+    }
+    items
+}
+
+/// Appends those of `keys` the playlist doesn't hold yet, and returns the items for all of `keys`.
+priv fn append_items(playlist_id: str, keys: [ItemKey]) -> Vec<ItemRow> needs { sql.Db, std.sys.Random } fails { sql.Error, Error } {
+    let items = items_by_key(playlist_id)?
+    let next = sql"SELECT COALESCE(MAX(sort_order), -1) + 1 FROM playlist_items WHERE playlist_id = $playlist_id".scalar<i64>()?
+    let held = items.len()
+    let out: Vec<ItemRow> = Vec.with_capacity(keys.len())
+    for key in keys {
+        if items.lookup(key) is .Some(item) {
+            out.push(item)
+            continue
+        }
+        let item = insert_item(playlist_id, key, next)?
+        next += 1
+        items.insert(key.clone(), item.clone())
+        out.push(item)
+    }
+    if items.len() > held { touch(playlist_id)? }
+    out
+}
+
+priv fn tracks_by_id(ids: [str]) -> Map<str, api.Track> needs { sql.Db } fails { sql.Error } {
+    let tracks: Map<str, api.Track> = Map.new()
+    let rows = sql"SELECT ${sql.frag(LISTED_COLUMNS)}, NULL AS segment_count FROM tracks WHERE id IN ${any_of(ids)}".query_as<TrackRow>()?
+    for row in move rows { tracks.insert(row.id.clone(), track_of(move row)?) }
+    tracks
+}
+
+priv fn segments_by_id(ids: [str]) -> Map<str, api.Segment> needs { sql.Db } fails { sql.Error } {
+    let segments: Map<str, api.Segment> = Map.new()
+    for row in move sql"SELECT * FROM segments WHERE id IN ${any_of(ids)}".query_as<SegmentRow>()? {
+        segments.insert(row.id.clone(), segment_of(move row))
+    }
+    segments
+}
+
+/// Whether `key` names a whole track or a segment that belongs to its track.
+priv fn segment_fits(segments: Map<str, api.Segment>, key: ItemKey) -> bool {
+    match key.segment_id {
+        .Some(id) => segments.get_view(id) is .Some(segment) && segment.track_id == key.track_id,
+        .None => true,
+    }
+}
+
+/// Puts tracks and segments last in a playlist, in the order given, and returns an item for each.
+/// Entries that are already in there keep their place. Entries whose track or segment is gone are
+/// left out.
+pub fn add_playlist_items_batch(playlist_id: str, items: [api.BatchPlaylistItemInput]) -> Vec<api.PlaylistItemWithDetails> needs { sql.Db, std.sys.Random } fails { sql.Error, Error } {
+    if items.is_empty() { return [] }
+    sql.tx_write { tx =>
+        provide { sql.InTx(tx.id()) } {
+            let parent_id = parent_to_fill(playlist_id)?
+            let wanted: Vec<ItemKey> = [item_key(item.track_id, item.segment_id) for item in items]
+            let track_ids: Vec<str> = [key.track_id.clone() for key in wanted]
+            let segment_ids: Vec<str> = [key.segment_id.clone() ?? "" for key in wanted]
+            let tracks = tracks_by_id(track_ids)?
+            let segments = segments_by_id(segment_ids)?
+            let keys: Vec<ItemKey> = [key.clone() for key in wanted if tracks.contains(key.track_id) && segment_fits(segments, key)]
+
+            if parent_id is .Some(parent) { let _ = append_items(parent, keys)? }
+            let out: Vec<api.PlaylistItemWithDetails> = Vec.with_capacity(keys.len())
+            for row in move append_items(playlist_id, keys)? {
+                let .Some(track) = tracks.lookup(row.track_id) else { continue }
+                let segment: Option<api.Segment> = match row.segment_id { .Some(id) => segments.lookup(id), .None => .None }
+                out.push(item_details(move row, move track, move segment))
+            }
+            touch(playlist_id)?
+            out
+        }
+    }?
+}
+
+priv fn delete_key(playlist_id: str, key: ItemKey) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM playlist_items WHERE playlist_id = $playlist_id AND track_id = ${key.track_id} AND segment_id IS ${key.segment_id}".exec()? > 0
+}
+
+/// Takes an item out of a playlist and its sub-playlists. `false` if it isn't in there.
+pub fn remove_playlist_item(playlist_id: str, item_id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    remove_playlist_items_batch(playlist_id, [item_id.clone()])? > 0
+}
+
+/// Takes items out of a playlist and its sub-playlists. Returns how many of them it held.
+pub fn remove_playlist_items_batch(playlist_id: str, item_ids: [str]) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { tx =>
+        provide { sql.InTx(tx.id()) } {
+            let removed = sql"SELECT * FROM playlist_items WHERE playlist_id = $playlist_id AND id IN ${any_of(item_ids)}".query_as<ItemRow>()?
+            if removed.is_empty() { return 0 }
+            let keys: Vec<ItemKey> = [item_key(item.track_id, item.segment_id) for item in removed]
+            let children = get_child_playlist_ids(playlist_id)?
+            let cascaded = false
+            for child in children {
+                for key in keys {
+                    if delete_key(child, key)? { cascaded = true }
+                }
+            }
+            if cascaded {
+                for child in children { touch(child)? }
+            }
+            let _ = sql"DELETE FROM playlist_items WHERE playlist_id = $playlist_id AND id IN ${any_of(item_ids)}".exec()?
+            touch(playlist_id)?
+            removed.len().to_i64()
+        }
+    }?
+}
+
+/// Orders a playlist by hand. `item_ids` must be exactly its items; otherwise nothing changes and
+/// the answer is `false`.
+pub fn reorder_playlist_items(playlist_id: str, item_ids: [str]) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { tx =>
+        provide { sql.InTx(tx.id()) } {
+            if playlist_kind(playlist_id)? is .None { return false }
+            let left: Set<str> = Set.new()
+            for id in move sql.column<str>(sql"SELECT id FROM playlist_items WHERE playlist_id = $playlist_id")? { let _ = left.insert(id) }
+            for id in item_ids {
+                if !left.remove(id) { return false }
+            }
+            if !left.is_empty() { return false }
+            for i in 0..item_ids.len() {
+                let _ = sql"UPDATE playlist_items SET sort_order = ${i.to_i64()} WHERE id = ${item_ids[i]}".exec()?
+            }
+            let _ = sql"UPDATE playlists SET is_custom_ordered = 1, updated_at = unixepoch() WHERE id = $playlist_id".exec()?
+            true
+        }
+    }?
+}
+
+@derive(sql.Row)
+priv struct MembershipRow {
+    priv playlist_id: str,
+    priv item_id: str,
+}
+
+/// Which playlists hold a track. `segment_id` narrows it to that segment, and blank or `None` to the
+/// whole track; `include_all_segments` counts both, with one item per playlist.
+pub fn get_playlist_memberships(track_id: str, segment_id: Option<str>, include_all_segments: bool) -> Vec<api.PlaylistMembership> needs { sql.Db } fails { sql.Error } {
+    let query = if include_all_segments {
+        sql"SELECT playlist_id, min(id) AS item_id FROM playlist_items WHERE track_id = $track_id GROUP BY playlist_id"
+    } else {
+        sql"SELECT playlist_id, id AS item_id FROM playlist_items WHERE track_id = $track_id AND segment_id IS ${item_key(track_id, segment_id).segment_id}"
+    }
+    let memberships: Vec<api.PlaylistMembership> = []
+    for row in move query.query_as<MembershipRow>()? {
+        memberships.push(api.PlaylistMembership { playlist_id: row.playlist_id, item_id: row.item_id })
+    }
+    memberships
+}

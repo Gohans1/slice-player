@@ -1,0 +1,164 @@
+namespace text
+
+priv fn chorus_b() -> api.Segment {
+    api.Segment { name: "Chorus", start_time: 60.0, end_time: 90.0, ..a_segment("seg_b_chorus", "trk_b") }
+}
+
+priv fn library_songs() -> Vec<api.Track> {
+    [a_track("trk_a"), a_track("trk_b"), a_track("trk_c")]
+}
+
+priv fn queued(id: str, track_id: str, move segment: api.Segment) -> QueueItem {
+    QueueItem { queue_item_id: .Some(id.clone()), track: a_track(track_id), segment }
+}
+
+priv fn whole(id: str, track_id: str) -> QueueItem {
+    let segment = create_default_full_segment(a_track(track_id), "Full Track")
+    queued(id, track_id, segment)
+}
+
+/// Three songs, the second one's chorus playing 72.5 s in.
+priv fn playing_queue() -> QueueState {
+    QueueState {
+        queue_origin: .Some(.System { from_home: false }),
+        queue: [whole("q1", "trk_a"), queued("q2", "trk_b", chorus_b()), whole("q3", "trk_c")],
+        queue_index: .Some(1),
+        current_time: 72.5,
+    }
+}
+
+priv fn restored(state: QueueState, tracks: [api.Track], segments: [api.Segment]) -> Option<QueueState> {
+    load_saved_queue(save_queue(state), tracks, segments, "Full Track")
+}
+
+priv fn item_ids(items: [QueueItem]) -> Vec<str> {
+    let ids: Vec<str> = []
+    for item in items { ids.push(item.queue_item_id.clone() ?? "") }
+    ids
+}
+
+test "the queue comes back at the song and the time it was left at" {
+    let .Some(back) = restored(playing_queue(), library_songs(), [chorus_b()]) else { assert false; return }
+    assert item_ids(back.queue) == ["q1", "q2", "q3"]
+    assert back.queue_index == .Some(1)
+    assert back.queue[1].segment == chorus_b()
+    assert back.current_time == 72.5
+}
+
+test "where the queue plays from, and its shuffle and repeat, are kept" {
+    let state = playing_queue()
+    state.playback_mode = .SlicesOnly
+    state.queue_origin = .Some(.Search { query: "chorus", count: .Some(3) })
+    state.is_shuffle = true
+    state.is_loop_queue = true
+    let .Some(back) = restored(state, library_songs(), [chorus_b()]) else { assert false; return }
+    assert back.playback_mode == .SlicesOnly
+    assert back.queue_origin == .Some(.Search { query: "chorus", count: .Some(3) })
+    assert back.is_shuffle
+    assert back.is_loop_queue
+    assert !back.is_loop_track
+}
+
+test "a playlist's queue comes back with its order before shuffling" {
+    let state = playing_queue()
+    state.active_playlist_playing_id = .Some("pl_1")
+    state.is_shuffle = true
+    state.active_playlist_original_queue = [whole("q3", "trk_c"), whole("q1", "trk_a")]
+    let .Some(back) = restored(state, library_songs(), [chorus_b()]) else { assert false; return }
+    assert back.active_playlist_playing_id == .Some("pl_1")
+    assert item_ids(back.active_playlist_original_queue) == ["q3", "q1"]
+}
+
+test "songs queued with Play Next keep where they came from" {
+    let state = playing_queue()
+    let source = QueueSource { source: .Playlist { id: "pl_2" }, via_home: false }
+    let next = queued("q4", "trk_b", chorus_b())
+    next.user_queued = true
+    next.source = .Some(source)
+    state.queue.push(next)
+    let .Some(back) = restored(state, library_songs(), [chorus_b()]) else { assert false; return }
+    assert back.queue[3].user_queued
+    assert back.queue[3].source == .Some(QueueSource { source: .Playlist { id: "pl_2" }, via_home: false })
+}
+
+test "a source is dropped from a song the listener didn't queue" {
+    let state = playing_queue()
+    state.queue[0].source = .Some(QueueSource { source: .Mixed, via_home: false })
+    let .Some(back) = restored(state, library_songs(), [chorus_b()]) else { assert false; return }
+    assert back.queue[0].source is .None
+}
+
+test "songs deleted since are left out, and the next one starts when the current one is gone" {
+    let .Some(back) = restored(playing_queue(), [a_track("trk_a"), a_track("trk_c")], []) else { assert false; return }
+    assert item_ids(back.queue) == ["q1", "q3"]
+    assert back.queue_index == .Some(1)
+    assert back.current_time == 0.0
+}
+
+test "the current song stays current when a song before it is gone" {
+    let .Some(back) = restored(playing_queue(), [a_track("trk_b"), a_track("trk_c")], [chorus_b()]) else { assert false; return }
+    assert back.queue_index == .Some(0)
+    assert back.queue[0].segment.id == "seg_b_chorus"
+    assert back.current_time == 72.5
+}
+
+test "the last song left is current when the current one and all after it are gone" {
+    let state = playing_queue()
+    state.queue = [whole("q0", "trk_c"), whole("q1", "trk_a"), queued("q2", "trk_b", chorus_b())]
+    state.queue_index = .Some(2)
+    let .Some(back) = restored(state, library_songs(), []) else { assert false; return }
+    assert item_ids(back.queue) == ["q0", "q1"]
+    assert back.queue_index == .Some(1)
+    assert back.current_time == 0.0
+}
+
+test "songs that can't play any more are left out" {
+    let failed = api.Track { status: .Error, ..a_track("trk_a") }
+    let empty = api.Track { duration: 0.0, ..a_track("trk_c") }
+    let .Some(back) = restored(playing_queue(), [failed, a_track("trk_b"), empty], [chorus_b()]) else { assert false; return }
+    assert item_ids(back.queue) == ["q2"]
+}
+
+test "a slice left at its very end starts over" {
+    let state = playing_queue()
+    state.current_time = chorus_b().end_time
+    let .Some(back) = restored(state, library_songs(), [chorus_b()]) else { assert false; return }
+    assert back.current_time == chorus_b().start_time
+}
+
+test "a queue started from Home still is after a restart" {
+    let origins: [QueueOrigin; 2] = [.Playlist { from_home: true }, .System { from_home: true }]
+    for origin in origins {
+        let state = playing_queue()
+        state.queue_origin = .Some(origin.clone())
+        let .Some(back) = restored(state, library_songs(), [chorus_b()]) else { assert false; return }
+        assert back.queue_origin == .Some(origin.clone())
+    }
+}
+
+test "a slice comes back as it is now, from its start when the time left falls outside it" {
+    let trimmed = api.Segment { start_time: 80.0, end_time: 100.0, ..chorus_b() }
+    let .Some(back) = restored(playing_queue(), library_songs(), [trimmed]) else { assert false; return }
+    assert back.queue[1].segment.start_time == 80.0
+    assert back.current_time == 80.0
+}
+
+test "nothing comes back when no song of the queue is left, or the save can't be read" {
+    assert restored(playing_queue(), [], []) is .None
+    assert load_saved_queue("{not json", library_songs(), [], "Full Track") is .None
+    assert load_saved_queue("{\"queue\":{}}", library_songs(), [], "Full Track") is .None
+}
+
+test "what the old app saved is read" {
+    // `JSON.stringify` of the old client's state: unset keys are absent, no origin is `null`
+    let saved = "{\"playbackMode\":\"original_only\",\"queueOrigin\":{\"type\":\"home\",\"shelf\":\"heavy_rotation\",\"mode\":\"original_only\",\"fromHome\":true},\"activePlaylistPlayingId\":null,\"isShuffle\":false,\"isLoopQueue\":false,\"isLoopTrack\":true,\"queue\":[{\"trackId\":\"trk_a\",\"segmentId\":\"fallback_trk_a\"},{\"id\":\"q2\",\"trackId\":\"trk_b\",\"segmentId\":\"seg_b_chorus\",\"userQueued\":true,\"source\":{\"source_type\":\"home\",\"playlist_id\":null,\"via_home\":true}}],\"activePlaylistOriginalQueue\":[],\"queueIndex\":-1,\"currentTime\":12}"
+    let .Some(back) = load_saved_queue(saved, library_songs(), [chorus_b()], "Full Track") else { assert false; return }
+    assert back.playback_mode == .OriginalOnly
+    assert back.queue_origin == .Some(.Home { shelf: .HeavyRotation })
+    assert back.is_loop_track
+    assert back.queue[0].queue_item_id == .None
+    assert back.queue[0].segment.name == "Full Track"
+    assert back.queue[1].source == .Some(QueueSource { source: .Home, via_home: true })
+    assert back.queue_index == .None
+    assert back.current_time == 0.0
+}

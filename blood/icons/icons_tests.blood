@@ -1,0 +1,19 @@
+namespace icons
+
+priv fn segments(shape: Shape) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    for k in 0..shape.len { out.push(shape.segment(k)) }
+    out
+}
+
+test "an icon gives its shapes in drawing order" {
+    assert Icon.X.shape_count() == 2
+    assert segments(Icon.X.shape(0)) == [Segment.Move { x: 18.0, y: 6.0 }, Segment.Line { x: 6.0, y: 18.0 }]
+    assert segments(Icon.X.shape(1)) == [Segment.Move { x: 6.0, y: 6.0 }, Segment.Line { x: 18.0, y: 18.0 }]
+}
+
+test "a rounded rectangle is one closed outline that starts after its corner" {
+    let outline = segments(Icon.Square.shape(0))
+    assert outline[0] == Segment.Move { x: 5.0, y: 3.0 }
+    assert outline[outline.len() - 1] == Segment.Close
+}

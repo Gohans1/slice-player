@@ -1,0 +1,92 @@
+/// The bodies the HTTP API puts around the library's types. The old server wrote some of them with
+/// their keys in alphabetical order; each type says when that applies.
+namespace api
+
+/// `value` with the keys of every object in alphabetical order. Of a key that's there twice, the
+/// last one counts.
+pub fn sorted_keys(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Object { keys, values } => {
+            let members: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+            for i in 0..keys.len() { members.insert(keys.get(i).clone(), sorted_keys(values.get(i))) }
+            let object = std.json.object()
+            members.for_each { key, member => object.push(key, member) }
+            object.finish()
+        }
+        .List { items } => {
+            let sorted: buf<std.json.Value> = std.buf.new()
+            for i in 0..items.len() { sorted.push(sorted_keys(items.get(i))) }
+            .List { items: sorted }
+        }
+        _ => value.clone(),
+    }
+}
+
+/// `std.json.encode` with the keys of every object in alphabetical order.
+pub fn encode_sorted<T: std.Json>(x: T) -> str {
+    let text = std.json.encode(x)
+    // Only nesting beyond what the reader takes ends up here, and order carries no meaning.
+    let value = std.json.Value.parse(text) catch { std.json.Bad { .. } => return text }
+    sorted_keys(value).encode()
+}
+
+/// `GET /api/playlists/:id`, sorted.
+@derive(Eq, Show, std.Json)
+pub struct PlaylistDetail {
+    @std.Json(flatten: true) pub playlist: Playlist,
+    pub items: Vec<PlaylistItemWithDetails>,
+}
+
+/// `POST /api/playlists/:id/items/batch`, sorted.
+@derive(Eq, Show, std.Json)
+pub struct ItemsAdded {
+    pub success: bool,
+    pub count: u64,
+    pub items: Vec<PlaylistItemWithDetails>,
+}
+
+/// What the ingest routes answer, sorted for local files and uploads.
+@derive(Eq, Show, std.Json)
+pub struct IngestResult {
+    pub success: bool,
+    @std.Json(omit_empty: true) pub message: Option<str>,
+    @std.Json(omit_empty: true) pub tracks: Option<Vec<Track>>,
+}
+
+/// `POST /api/library/import`. The manifest is in the order of `sorted_keys`.
+@derive(Eq, std.Json)
+pub struct ImportResult {
+    pub success: bool,
+    @std.Json(omit_empty: true) pub manifest: Option<std.json.Value>,
+    pub message: str,
+}
+
+/// Requests that have nothing to say but that they worked.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Done { pub success: bool }
+
+/// `POST /api/tracks/batch-delete`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct TracksDeleted {
+    pub count: i64,
+    pub success: bool,
+}
+
+/// `POST /api/segments/batch-delete` and `POST /api/playlists/:id/items/batch-delete`.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct EntriesDeleted {
+    pub deleted_count: i64,
+    pub success: bool,
+}
+
+/// `POST /api/tracks/retry-all`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct TracksRequeued {
+    pub requeued: u64,
+    pub success: bool,
+}
+
+/// Every refused request, next to its HTTP status.
+@derive(Eq, Show, std.Json)
+pub struct Refusal { pub error: str }

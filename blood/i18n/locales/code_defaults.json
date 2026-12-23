@@ -1,0 +1,11 @@
+{
+  "logs": {
+    "filterLabel": "Filter logs"
+  },
+  "common": {
+    "loading": "Loading…"
+  },
+  "player": {
+    "jumpToTrack": "Click to jump to active track in view"
+  }
+}

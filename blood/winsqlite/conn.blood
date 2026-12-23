@@ -1,0 +1,220 @@
+/// One SQLite connection with its prepared-statement cache: open, run, close.
+namespace winsqlite
+
+/// Why a file-level operation failed: the category `sql.Error` gives queries, plus SQLite's own
+/// message (`"file is not a database"`), which is what people are shown.
+@derive(Eq, Show)
+pub struct Failure {
+    pub kind: sql.Error,
+    pub message: str,
+}
+
+/// How `Open` and `Sqlite.reopen` open the file.
+@derive(Copy, Eq, Show)
+pub enum OpenMode {
+    /// Read and write, creating the file if it's missing.
+    ReadWriteCreate,
+    ReadOnly,
+}
+
+priv struct CachedStmt {
+    priv id: u64,
+    priv query: str,
+    priv handle: std.ffi.MutPtr<RawStmt>,
+}
+
+/// `cache` is ordered from least to most recently used.
+priv linear struct Conn {
+    priv db: std.ffi.MutPtr<RawDb>,
+    priv cache: Vec<CachedStmt>,
+    priv cache_cap: u64,
+}
+
+priv struct ConnOptions {
+    priv mode: OpenMode,
+    priv setup: str,
+    priv busy_ms: u64,
+    priv cache_cap: u64,
+}
+
+priv fn usage(message: str) -> Failure { Failure { kind: .Usage, message: message.clone() } }
+
+priv fn error_kind(code: i32, offset: i32) -> sql.Error {
+    match code & 0xff {
+        1 => .Syntax { at: if offset > 0 { offset.to_u64() } else { 0 } },
+        5 | 6 => .Busy,
+        3 | 8 | 10 | 14 | 23 => .Connection,
+        18 | 21 | 25 => .Usage,
+        19 => match code {
+            1555 | 2067 | 2579 => .UniqueViolation,
+            787 => .ForeignKeyViolation,
+            _ => .Constraint,
+        },
+        20 => .Decode,
+        _ => .Internal,
+    }
+}
+
+/// The failure `code` describes. Call it before anything else touches the connection: the message
+/// and offset belong to the most recent call.
+priv fn failure(db: std.ffi.MutPtr<RawDb>, code: i32) -> Failure needs { Lib } {
+    let message: str = match Lib.errmsg(db) {
+        .Some(text) => text.to_str() catch { std.Malformed { .. } => "SQLite error $code" },
+        .None => "SQLite error $code",
+    }
+    Failure { kind: error_kind(code, Lib.error_offset(db)), message }
+}
+
+priv fn check(db: std.ffi.MutPtr<RawDb>, code: i32) needs { Lib } fails { Failure } {
+    if code != OK { fail failure(db, code) }
+}
+
+/// `text` as C reads it. SQL and paths can't hold a NUL byte.
+priv fn c_text(text: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Failure } {
+    std.ffi.CStr.from_str(text) catch { _ => fail usage("NUL byte in a path or query") }
+}
+
+priv fn conn_open(path: str, options: ConnOptions) -> Conn needs { Lib } fails { Failure } {
+    let access: i32 = match options.mode {
+        .ReadWriteCreate => OPEN_READWRITE | OPEN_CREATE,
+        .ReadOnly => OPEN_READONLY,
+    }
+    let opened: Option<std.ffi.MutPtr<RawDb>> = .None
+    let code: i32 = provide { std.mem.Arena } { Lib.open_v2(c_text(path)?, mut opened, access | OPEN_NOMUTEX, .None) }
+    let .Some(db) = opened else { fail Failure { kind: .Internal, message: "out of memory" } }
+    errdefer { let _ = Lib.close_v2(db) }
+    check(db, code)?
+    check(db, Lib.extended_result_codes(db, 1))?
+    check(db, Lib.busy_timeout(db, std.num.min(options.busy_ms, std.i32.MAX.to_u64()).to_i32()))?
+    let persist_wal: i32 = 0
+    let _ = Lib.file_control(db, c"main", FCNTL_PERSIST_WAL, mut persist_wal)
+    exec_raw(db, options.setup)?
+    Conn { db, cache: [], cache_cap: options.cache_cap }
+}
+
+/// Finalizes the cached statements and closes. SQLite rolls back an open transaction by itself.
+priv fn conn_close(move conn: Conn) needs { Lib } {
+    let Conn { db, cache, .. } = move conn
+    for st in cache { let _ = Lib.finalize(st.handle) }
+    let _ = Lib.close_v2(db)
+}
+
+priv fn in_transaction(conn: Conn) -> bool needs { Lib } { Lib.get_autocommit(conn.db) == 0 }
+
+priv fn exec_raw(db: std.ffi.MutPtr<RawDb>, script: str) needs { Lib } fails { Failure } {
+    let code: i32 = provide { std.mem.Arena } { Lib.exec(db, c_text(script)?, .None, .None, .None) }
+    check(db, code)?
+}
+
+/// Runs every statement in `script`, discarding rows.
+priv fn conn_exec(mut conn: Conn, script: str) needs { Lib } fails { Failure } {
+    exec_raw(conn.db, script)?
+}
+
+priv fn prepare(db: std.ffi.MutPtr<RawDb>, query: str) -> std.ffi.MutPtr<RawStmt> needs { Lib } fails { Failure } {
+    let prepared: Option<std.ffi.MutPtr<RawStmt>> = .None
+    let (code, used): (i32, u64) = provide { std.mem.Arena } {
+        let text = c_text(query)?
+        let tail: Option<std.ffi.Ptr<u8>> = .None
+        let code = Lib.prepare_v3(db, text, (query.len() + 1).to_i32(), 0, mut prepared, mut tail)
+        (code, if tail is .Some(rest) { rest.raw() - text.as_ptr() } else { query.len() })
+    }
+    check(db, code)?
+    let .Some(st) = prepared else { fail usage("the query is empty") }
+    if used < query.len() && !query[used..query.len()].trim().is_empty() {
+        let _ = Lib.finalize(st)
+        fail usage("a query is one statement; use exec_script for several")
+    }
+    st
+}
+
+/// The cached statement for `(id, query)`, taken out of the cache while it runs, or a fresh one.
+priv fn stmt_take(mut conn: Conn, id: u64, query: str) -> std.ffi.MutPtr<RawStmt> needs { Lib } fails { Failure } {
+    if id != 0 {
+        let hit = conn.cache.find_index { c => c.id == id && c.query == query }
+        if hit is .Some(i) { if (try conn.cache.remove(i)) is .Ok(found) { return found.handle } }
+    }
+    prepare(conn.db, query)?
+}
+
+/// Puts a finished statement back as the most recently used one, evicting the oldest when full.
+priv fn stmt_give(mut conn: Conn, id: u64, query: str, handle: std.ffi.MutPtr<RawStmt>) needs { Lib } {
+    if id == 0 || conn.cache_cap == 0 {
+        let _ = Lib.finalize(handle)
+        return
+    }
+    let _ = Lib.reset(handle)
+    let _ = Lib.clear_bindings(handle)
+    if conn.cache.len() >= conn.cache_cap {
+        if (try conn.cache.remove(0)) is .Ok(oldest) { let _ = Lib.finalize(oldest.handle) }
+    }
+    conn.cache.push(CachedStmt { id, query: query.clone(), handle })
+}
+
+priv fn bind(db: std.ffi.MutPtr<RawDb>, st: std.ffi.MutPtr<RawStmt>, i: i32, v: sql.Val) needs { Lib } fails { Failure } {
+    let code: i32 = match v {
+        .Null => Lib.bind_null(st, i),
+        .Bool(b) => Lib.bind_int64(st, i, if b { 1 } else { 0 }),
+        .Int(n) => Lib.bind_int64(st, i, n),
+        .Real(x) => Lib.bind_double(st, i, x),
+        // An empty slice may carry a null pointer, which SQLite would bind as NULL.
+        .Text(s) => if s.is_empty() { Lib.bind_text(st, i, c"", 0, TRANSIENT) } else { Lib.bind_text64(st, i, s, TRANSIENT, ENCODING_UTF8) },
+        .Bytes(b) => if b.is_empty() { Lib.bind_zeroblob(st, i, 0) } else { Lib.bind_blob64(st, i, b, TRANSIENT) },
+        .Ext { .. } => fail usage("SQLite has no extension values"),
+    }
+    check(db, code)?
+}
+
+priv fn column(st: std.ffi.MutPtr<RawStmt>, i: i32) -> sql.Val needs { Lib } fails { Failure } {
+    let kind: i32 = Lib.column_type(st, i)
+    if kind == TYPE_INTEGER { return .Int(Lib.column_int64(st, i)) }
+    if kind == TYPE_FLOAT { return .Real(Lib.column_double(st, i)) }
+    if kind == TYPE_BLOB { return .Bytes(column_copy(st, i, Lib.column_blob(st, i))) }
+    if kind == TYPE_TEXT {
+        let bytes = column_copy(st, i, Lib.column_text(st, i))
+        return .Text(Vec.into_str(move bytes) catch { _ => fail Failure { kind: .Decode, message: "a text value isn't valid UTF-8" } })
+    }
+    .Null
+}
+
+priv fn column_names(st: std.ffi.MutPtr<RawStmt>, n: i32) -> Vec<str> needs { Lib } fails { Failure } {
+    let out: Vec<str> = []
+    for i in 0..n {
+        let .Some(name) = Lib.column_name(st, i) else { fail Failure { kind: .Internal, message: "out of memory" } }
+        out.push(name.to_str() catch { _ => fail Failure { kind: .Decode, message: "a column name isn't valid UTF-8" } })
+    }
+    out
+}
+
+priv fn drain(db: std.ffi.MutPtr<RawDb>, st: std.ffi.MutPtr<RawStmt>, params: [sql.Val], keep: bool) -> sql.Rows needs { Lib } fails { Failure } {
+    let wanted: u64 = Lib.bind_parameter_count(st).to_u64()
+    if wanted != params.len() { fail usage("the query takes $wanted values, not ${params.len()}") }
+    for i in 0..params.len() { bind(db, st, (i + 1).to_i32(), params[i])? }
+    let items: Vec<sql.Record> = []
+    let code: i32 = Lib.step(st)
+    // The first step may recompile the statement after a schema change, so columns are read after it.
+    let n: i32 = Lib.column_count(st)
+    let columns: Vec<str> = if keep { column_names(st, n)? } else { [] }
+    while code == ROW {
+        if keep {
+            let vals: Vec<sql.Val> = Vec.with_capacity(n.to_u64())
+            for i in 0..n { vals.push(column(st, i)?) }
+            items.push(sql.Record { vals })
+        }
+        code = Lib.step(st)
+    }
+    if code != DONE { fail failure(db, code) }
+    sql.Rows { columns, items }
+}
+
+/// Runs one statement to completion. A statement that failed is finalized, never cached again.
+priv fn conn_run(mut conn: Conn, kind: sql.BatchKind, query: str, params: [sql.Val], id: u64) -> sql.BatchOut needs { Lib } fails { Failure } {
+    let st = stmt_take(mut conn, id, query)?
+    let rows = drain(conn.db, st, params, !(kind is .Exec)) catch { e => { let _ = Lib.finalize(st); fail e } }
+    let changes: i64 = Lib.changes64(conn.db)
+    stmt_give(mut conn, id, query, st)
+    match kind {
+        .Exec => .Exec { changes },
+        .Query | .Returning => .Rows { rows },
+    }
+}

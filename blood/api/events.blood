@@ -1,0 +1,70 @@
+/// What the engine announces while it works. Whoever starts the engine provides the `Events` layer
+/// that carries these to the interface.
+namespace api
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum LogLevel { Info, Warn, Error, Success }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum LogCategory { Download, Playback, System }
+
+@derive(Eq, std.Json)
+pub struct LogEntry {
+    pub id: str,
+    /// Unix milliseconds.
+    pub timestamp: i64,
+    pub level: LogLevel,
+    pub category: LogCategory,
+    pub message: str,
+    /// Structured context, already stripped of private paths and in the order of `sorted_keys`.
+    @std.Json(omit_empty: true) pub details: Option<std.json.Value>,
+}
+
+/// What an edit made by the user touched. A volume change doesn't alter what the library lists.
+@derive(Copy, Eq, Show)
+pub enum TrackEdit { Volume, General }
+
+/// A segment and the track it belonged to, which can no longer be looked up once it's deleted.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SegmentRef {
+    pub segment_id: str,
+    pub track_id: str,
+}
+
+@derive(Eq)
+pub enum Event {
+    TrackCreated { track_id: str },
+    /// The track or its segments changed; reload them.
+    TrackUpdated { track_id: str },
+    /// The user edited the track, and this is what it is now.
+    TrackEdited { track: Track, edit: TrackEdit },
+    /// Loudness was measured for one or more tracks.
+    LoudnessMeasured,
+    TrackDeleted { track_id: str },
+    TracksDeleted { track_ids: Vec<str> },
+    SegmentUpdated { segment: SegmentRef },
+    SegmentDeleted { segment: SegmentRef },
+    /// These went with their tracks.
+    SegmentsDeleted { segments: Vec<SegmentRef> },
+    /// The user deleted a selection of segments: the ids they asked for, and those of them that
+    /// were still there.
+    SelectionDeleted { segment_ids: Vec<str>, segments: Vec<SegmentRef> },
+    PlaylistCreated { playlist: Playlist },
+    PlaylistUpdated { playlist: Playlist },
+    PlaylistDeleted { playlist_id: str },
+    /// `None` when any playlist may be affected, such as after deleting tracks.
+    PlaylistItemsChanged { playlist_id: Option<str> },
+    AppLog { entry: LogEntry },
+    LogsCleared,
+    /// A backup replaced the whole library at this time, in Unix milliseconds.
+    LibraryRestored { timestamp: i64 },
+}
+
+/// The one way out for engine news. It's `shareable` because downloads, measuring and imports emit
+/// from their own threads.
+pub shareable service Events {
+    fn emit(event: Event)
+}

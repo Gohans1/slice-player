@@ -1,0 +1,41 @@
+/// Requests the library turns down, and the texts the app shows for them.
+namespace store
+
+@derive(Eq, Show)
+pub enum Error {
+    EmptyPlaylistName,
+    PlaylistNotFound { id: str },
+    ParentNotFound { id: str },
+    ParentIsMix,
+    ParentIsNested,
+    TooFewMixSources,
+    MixIncludesItself,
+    MixSourceIsMix,
+    NotAMix,
+    MixHoldsNoItems,
+    TrackNotInPlaylist,
+    TrackNotFound { id: str },
+    /// No such segment, or it's a segment of another track.
+    SegmentNotFound { id: str, track_id: str },
+    /// The system gave no random bytes to make an id from.
+    NoRandomness,
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .EmptyPlaylistName => "Playlist name cannot be empty",
+        .PlaylistNotFound(id) => "Playlist $id not found",
+        .ParentNotFound(id) => "Parent playlist \"$id\" not found",
+        .ParentIsMix => "A mix playlist cannot be a parent playlist",
+        .ParentIsNested => "Invalid parent_id: cannot nest beyond 1 level",
+        .TooFewMixSources => "A mix playlist needs at least 2 different source playlists",
+        .MixIncludesItself => "A mix playlist cannot include itself",
+        .MixSourceIsMix => "A mix playlist cannot use another mix as a source",
+        .NotAMix => "Playlist is not a mix playlist",
+        .MixHoldsNoItems => "Cannot add items to a mix playlist",
+        .TrackNotInPlaylist => "Track is not in this playlist",
+        .TrackNotFound(id) => "Track $id not found",
+        .SegmentNotFound { id, track_id } => "Segment $id not found or does not belong to track $track_id",
+        .NoRandomness => "Could not generate an id",
+    }
+}

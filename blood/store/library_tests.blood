@@ -1,0 +1,140 @@
+namespace store
+
+test "a new library gets the current schema, and opening it again changes nothing" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        migrate()?
+        migrate()?
+        assert user_version()? == SCHEMA_VERSION
+        assert schema_names("table")? == ["playlist_items", "playlist_sources", "playlists", "plays", "segments", "tracks"]
+        assert schema_names("index")?.len() == 15
+    }
+}
+
+priv fn schema_names(kind: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    sql.column<str>(sql"SELECT name FROM sqlite_master WHERE type = $kind AND name NOT LIKE 'sqlite_%' ORDER BY name")?
+}
+
+priv fn column_names(table: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    sql.column<str>(sql"SELECT name FROM pragma_table_info($table)")?
+}
+
+/// The last release before versions (git 30acfe7^): volume defaulted to 0.8, no playlists, no
+/// loudness.
+priv const UNVERSIONED_SCHEMA: str = """
+    CREATE TABLE tracks (
+      id TEXT PRIMARY KEY,
+      source_type TEXT NOT NULL CHECK(source_type IN ('youtube', 'local')),
+      source_uri TEXT NOT NULL,
+      title TEXT NOT NULL,
+      artist TEXT DEFAULT '',
+      duration REAL NOT NULL,
+      thumbnail_url TEXT DEFAULT '',
+      file_path TEXT,
+      peaks_json TEXT,
+      status TEXT DEFAULT 'ready' CHECK(status IN ('queued', 'downloading', 'ready', 'error')),
+      error_message TEXT,
+      volume REAL NOT NULL DEFAULT 0.8 CHECK(volume >= 0 AND volume <= 1),
+      created_at INTEGER DEFAULT (unixepoch())
+    );
+    CREATE TABLE segments (
+      id TEXT PRIMARY KEY,
+      track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      start_time REAL NOT NULL,
+      end_time REAL NOT NULL,
+      color TEXT DEFAULT '#4385BE',
+      sort_order INTEGER DEFAULT 0,
+      created_at INTEGER DEFAULT (unixepoch()),
+      CONSTRAINT chk_time CHECK (end_time > start_time)
+    );
+    CREATE INDEX idx_segments_track ON segments(track_id);
+    """
+
+test "an unversioned library is upgraded without losing rows, and survives being reopened" {
+    provide { std.sys.Host, winsqlite.Lib } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer { let _ = (try std.r#test.TempDir.close(move dir)).ok() }
+        let path: str = dir.join("nested/legacy.db")?
+        create_parent_dir(path)?
+        provide { winsqlite.Open(path, .{}) } {
+            sql.exec_script(UNVERSIONED_SCHEMA)?
+            sql.exec_script("""
+                INSERT INTO tracks (id, source_type, source_uri, title, duration, thumbnail_url, file_path, peaks_json, status)
+                  VALUES ('yt_dQw4w9WgXcQ', 'youtube', 'https://youtube.com/watch?v=dQw4w9WgXcQ', 'Untouched volume', 212,
+                          'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg?sqp=-oaymwEcCNACELwBSFXyq4qpAw4IARUAAIhCGAFwAcABBg==',
+                          '/old/home/data/cache/audio/yt_dQw4w9WgXcQ.opus', '[0.1,0.2]', 'ready');
+                INSERT INTO tracks (id, source_type, source_uri, title, duration, volume, status, error_message)
+                  VALUES ('loc_custom', 'local', 'C:/Music/a.flac', 'Custom volume', 100, 0.9, 'error', 'boom');
+                INSERT INTO segments (id, track_id, name, start_time, end_time) VALUES ('seg_1', 'yt_dQw4w9WgXcQ', 'Hook', 10, 20);
+                """)?
+            assert user_version()? == 0
+
+            migrate()?
+
+            assert user_version()? == 11
+            let .Some(untouched) = get_track("yt_dQw4w9WgXcQ")? else { fail sql.Error.NotFound }
+            assert untouched.volume == 0.5
+            assert untouched.thumbnail_url == "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg"
+            assert untouched.peaks_json == .Some("[0.1,0.2]")
+            assert untouched.loudness == .None
+            let .Some(custom) = get_track("loc_custom")? else { fail sql.Error.NotFound }
+            assert custom.volume == 0.9
+            assert custom.status == .Error
+            assert custom.error_message == .Some("boom")
+            assert list_segments_by_track("yt_dQw4w9WgXcQ")?.len() == 1
+            assert schema_names("table")? == ["playlist_items", "playlist_sources", "playlists", "plays", "segments", "tracks"]
+            assert schema_names("index")?.len() == 15
+            let playlist_columns = column_names("playlists")?
+            for name in ["is_custom_ordered", "cover_track_id", "is_mix", "parent_id"] { assert playlist_columns.contains(name) }
+
+            let playlist = create_playlist("After upgrade", .None, .None)?
+            let _ = add_playlist_item(playlist.id, "yt_dQw4w9WgXcQ", .Some("seg_1"))?
+
+            reopen(path)?
+            assert user_version()? == 11
+            assert list_tracks()?.len() == 2
+            assert (get_track("loc_custom")? is .Some(track) && track.volume == 0.9)
+            assert get_playlist_items(playlist.id)?.len() == 1
+        }
+    }
+}
+
+test "the first release's tracks, which had no volume, get the default" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        sql.exec_script(UNVERSIONED_SCHEMA.replace("volume REAL NOT NULL DEFAULT 0.8 CHECK(volume >= 0 AND volume <= 1),", ""))?
+        sql.exec_script("INSERT INTO tracks (id, source_type, source_uri, title, duration) VALUES ('loc_old', 'local', '/a.mp3', 'Old', 60)")?
+        migrate()?
+        assert user_version()? == 11
+        assert (get_track("loc_old")? is .Some(track) && track.volume == 0.5)
+        assert winsqlite.Sqlite.integrity_check()? == ["ok"]
+    }
+}
+
+test "a library without the index that keeps playlist items unique gets it back" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        migrate()?
+        sql.exec_script("DROP INDEX idx_playlist_items_unique")?
+        migrate()?
+        assert schema_names("index")?.contains("idx_playlist_items_unique")
+    }
+}
+
+test "file names are found in paths from any system" {
+    assert get_cross_platform_basename("C:\\Users\\admin\\song.mp3") == "song.mp3"
+    assert get_cross_platform_basename("/home/user/music/song.opus") == "song.opus"
+    assert get_cross_platform_basename("C:/Users/admin\\mixed/path\\song.wav") == "song.wav"
+    assert get_cross_platform_basename("direct_song.flac") == "direct_song.flac"
+    assert get_cross_platform_basename("") == ""
+}
+
+@target(os: "windows")
+test "paths are stored absolute, folded and with backslashes" {
+    provide { std.sys.Host } {
+        assert resolve_abs_path("C:/Music/./a/../Nhạc.mp3")? == "C:\\Music\\Nhạc.mp3"
+        assert resolve_abs_path(r"\\?\C:\Music\a.mp3")? == r"C:\Music\a.mp3"
+        assert resolve_abs_path(r"C:\..\..\a.mp3")? == r"C:\a.mp3"
+        let relative = resolve_abs_path("./data/cache/audio")?
+        assert std.path.is_abs_in(.Windows, relative)
+        assert relative.ends_with(r"\data\cache\audio")
+    }
+}

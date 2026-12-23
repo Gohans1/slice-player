@@ -1,0 +1,48 @@
+namespace text
+
+priv fn listed(id: str, created_at: i64, status: api.TrackStatus) -> api.Track {
+    api.Track { status, created_at: .Some(created_at), ..a_track(id) }
+}
+
+priv fn songs() -> Vec<api.Track> {
+    [listed("old", 1, .Ready), listed("new", 3, .Ready), listed("failed", 4, .Error), listed("mid", 2, .Ready)]
+}
+
+priv fn home_playlists() -> Vec<api.Playlist> {
+    [a_playlist("road"), a_playlist("gym")]
+}
+
+priv fn no_history() -> api.HomeSummary {
+    api.HomeSummary { recently_played: [], heavy_rotation: [], top_playlists: [] }
+}
+
+test "the shelves are filled from history, leaving out what has gone from the library" {
+    let summary = api.HomeSummary {
+        recently_played: [.Playlist { id: "gone" }, .OriginalOnly, .Playlist { id: "gym" }],
+        heavy_rotation: [
+            api.HeavyRotationItem { track_id: "mid", plays: 4 },
+            api.HeavyRotationItem { track_id: "deleted", plays: 3 },
+            api.HeavyRotationItem { track_id: "old", plays: 1 },
+        ],
+        top_playlists: [api.TopPlaylistItem { playlist_id: "road", plays: 5 }, api.TopPlaylistItem { playlist_id: "gone", plays: 2 }],
+    }
+    let shelves = home_shelves_of(.Some(summary), songs(), home_playlists())
+    assert shelves.recently_played == [.Page { mode: .OriginalOnly }, .Playlist { playlist: 1 }]
+    assert shelves.heavy_rotation == [HeavyTrack { track: 3, plays: 4 }, HeavyTrack { track: 0, plays: 1 }]
+    assert shelves.top_playlists == [0]
+}
+
+test "Recently Added lists the newest playable songs first, 25 at most" {
+    assert home_shelves_of(.Some(no_history()), songs(), home_playlists()).recently_added == [1, 3, 0]
+    let many: Vec<api.Track> = []
+    for i in 0..30i64 { many.push(listed("t$i", i, .Ready)) }
+    assert home_shelves_of(.Some(no_history()), many, []).recently_added.len() == 25
+}
+
+test "there is no history to show before Home has loaded it" {
+    let shelves = home_shelves_of(.None, songs(), home_playlists())
+    assert shelves.recently_played.len() == 0
+    assert shelves.heavy_rotation.len() == 0
+    assert shelves.top_playlists.len() == 0
+    assert shelves.recently_added.len() == 3
+}

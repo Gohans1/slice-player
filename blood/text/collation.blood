@@ -1,0 +1,229 @@
+/// `a.localeCompare(b)` as the browser orders titles: the Unicode Collation Algorithm
+/// (UTS #10) over the CLDR root order, with its Vietnamese tailoring.
+namespace text
+
+/// The orderings the interface can meet. Every locale but Vietnamese takes the root order,
+/// which is what English uses.
+@derive(Copy, Eq, Show)
+pub enum Collation { Root, Vietnamese }
+
+/// The ordering `Intl.Collator` picks for a locale such as `en-US` or `vi`.
+pub fn Collation.of(locale: str) -> Collation {
+    if locale == "vi" || locale.starts_with("vi-") { .Vietnamese } else { .Root }
+}
+
+/// Where `(first, second)` is, or would go, in the Vietnamese tailoring.
+priv fn vietnamese_position(first: u32, second: u32) -> u64 {
+    let low: u64 = 0
+    let high = VIETNAMESE_VALUES.len()
+    while low < high {
+        let middle = (low + high) / 2
+        let a = VIETNAMESE_KEYS[middle * 2]
+        let b = VIETNAMESE_KEYS[middle * 2 + 1]
+        if a < first || (a == first && b < second) { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// The value of the Vietnamese tailoring's entry for `(first, second)`, `second` 0 for one code
+/// point.
+priv fn vietnamese_entry(first: u32, second: u32) -> Option<u32> {
+    let at = vietnamese_position(first, second)
+    if at < VIETNAMESE_VALUES.len() && VIETNAMESE_KEYS[at * 2] == first && VIETNAMESE_KEYS[at * 2 + 1] == second {
+        .Some(VIETNAMESE_VALUES[at])
+    } else {
+        .None
+    }
+}
+
+/// Where `(first, second, third)` is, or would go, among the root contractions.
+priv fn contraction_position(first: u32, second: u32, third: u32) -> u64 {
+    let low: u64 = 0
+    let high = CONTRACTION_VALUES.len()
+    while low < high {
+        let middle = (low + high) / 2
+        let a = CONTRACTION_KEYS[middle * 3]
+        let b = CONTRACTION_KEYS[middle * 3 + 1]
+        let c = CONTRACTION_KEYS[middle * 3 + 2]
+        if a < first || (a == first && (b < second || (b == second && c < third))) {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
+}
+
+/// The value of the root contraction `(first, second, third)`, `third` 0 for a pair.
+priv fn contraction_entry(first: u32, second: u32, third: u32) -> Option<u32> {
+    let at = contraction_position(first, second, third)
+    if at < CONTRACTION_VALUES.len() && CONTRACTION_KEYS[at * 3] == first
+        && CONTRACTION_KEYS[at * 3 + 1] == second && CONTRACTION_KEYS[at * 3 + 2] == third {
+        .Some(CONTRACTION_VALUES[at])
+    } else {
+        .None
+    }
+}
+
+/// Whether any entry of two or more code points begins with `first`.
+priv fn starts_contraction(collation: Collation, first: u32) -> bool {
+    if collation == .Vietnamese {
+        // The tailoring also lists single code points, under a second of 0
+        let at = vietnamese_position(first, 1)
+        if at < VIETNAMESE_VALUES.len() && VIETNAMESE_KEYS[at * 2] == first { return true }
+    }
+    let at = contraction_position(first, 0, 0)
+    at < CONTRACTION_VALUES.len() && CONTRACTION_KEYS[at * 3] == first
+}
+
+priv fn single_entry(collation: Collation, c: u32) -> Option<u32> {
+    if collation == .Vietnamese {
+        if vietnamese_entry(c, 0) is .Some(value) { return .Some(value) }
+    }
+    let at = COLLATION_KEYS.partition_point { key => key < c }
+    if at < COLLATION_KEYS.len() && COLLATION_KEYS[at] == c { .Some(COLLATION_VALUES[at]) } else { .None }
+}
+
+/// The entry for two or three code points, `third` 0 for two. 0 itself never joins one.
+priv fn joined_entry(collation: Collation, first: u32, second: u32, third: u32) -> Option<u32> {
+    if second == 0 { return .None }
+    if collation == .Vietnamese && third == 0 {
+        if vietnamese_entry(first, second) is .Some(value) { return .Some(value) }
+    }
+    contraction_entry(first, second, third)
+}
+
+priv fn push_entry(mut out: Vec<u32>, value: u32) {
+    let start = (value / 32).to_u64()
+    for i in start..start + (value % 32).to_u64() { out.push(COLLATION_ELEMENTS[i]) }
+}
+
+/// The two collation elements UTS #10 derives for a code point the table doesn't list.
+priv fn push_implicit(mut out: Vec<u32>, c: u32) {
+    let first: u32 = 0
+    let second: u32 = 0
+    if in_ranges(TANGUT_STARTS, TANGUT_ENDS, c) {
+        first = 0xFB00
+        second = (c - 0x17000) | 0x8000
+    } else if in_ranges(TANGUT_COMPONENT_STARTS, TANGUT_COMPONENT_ENDS, c) {
+        first = 0xFB01
+        second = (c - 0x18800) | 0x8000
+    } else if in_ranges(NUSHU_STARTS, NUSHU_ENDS, c) {
+        first = 0xFB02
+        second = (c - 0x1B170) | 0x8000
+    } else if in_ranges(KHITAN_STARTS, KHITAN_ENDS, c) {
+        first = 0xFB03
+        second = (c - 0x18B00) | 0x8000
+    } else {
+        let base: u32 = if in_ranges(CORE_HAN_STARTS, CORE_HAN_ENDS, c) {
+            0xFB40
+        } else if in_ranges(OTHER_HAN_STARTS, OTHER_HAN_ENDS, c) {
+            0xFB80
+        } else {
+            0xFBC0
+        }
+        first = base + (c >> 15)
+        second = (c & 0x7FFF) | 0x8000
+    }
+    // A primary sits above the 14 bits of the lower levels, spaced by 4 as the tables are
+    out.push(first * 4 * 16384 + IMPLICIT_COMMON)
+    out.push(second * 4 * 16384)
+}
+
+priv fn collation_elements(s: str, collation: Collation) -> Vec<u32> {
+    let text = nfd(s)
+    let count = text.points.len()
+    // Marks a discontiguous contraction already took
+    let taken = Vec.filled<bool>(count, false)
+    let out = Vec.with_capacity<u32>(count)
+    let i: u64 = 0
+    while i < count {
+        if taken[i] {
+            i += 1
+        } else {
+            let first = text.points[i]
+            let second: u32 = 0
+            let length: u64 = 1
+            let entry = single_entry(collation, first)
+            // Most code points begin no contraction: looking ahead from each would cost a long
+            // run of marks its length squared
+            if starts_contraction(collation, first) {
+                // The longest contiguous match
+                if i + 2 < count && !taken[i + 1] && !taken[i + 2] && text.points[i + 2] != 0 {
+                    if joined_entry(collation, first, text.points[i + 1], text.points[i + 2]) is .Some(value) {
+                        entry = .Some(value)
+                        second = text.points[i + 1]
+                        length = 3
+                    }
+                }
+                if length == 1 && i + 1 < count && !taken[i + 1] {
+                    if joined_entry(collation, first, text.points[i + 1], 0) is .Some(value) {
+                        entry = .Some(value)
+                        second = text.points[i + 1]
+                        length = 2
+                    }
+                }
+                // Then any later mark no skipped mark blocks
+                let joined = length
+                let skipped_class: u8 = 0
+                let j = i + length
+                while j < count && joined < 3 && text.classes[j] != 0 {
+                    let class = text.classes[j]
+                    let longer: Option<u32> = if taken[j] || class <= skipped_class {
+                        .None
+                    } else if joined == 1 {
+                        joined_entry(collation, first, text.points[j], 0)
+                    } else {
+                        joined_entry(collation, first, second, text.points[j])
+                    }
+                    match longer {
+                        .Some(value) => {
+                            entry = .Some(value)
+                            if joined == 1 { second = text.points[j] }
+                            joined += 1
+                            taken[j] = true
+                        }
+                        .None => { skipped_class = class }
+                    }
+                    j += 1
+                }
+            }
+            match entry {
+                .Some(value) => push_entry(mut out, value),
+                .None => push_implicit(mut out, first),
+            }
+            i += length
+        }
+    }
+    out
+}
+
+/// Compares the nonzero weights of one level, the shorter sequence first.
+priv fn compare_level(a: [u32], b: [u32], shift: u32, mask: u32) -> Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    loop {
+        while i < a.len() && ((a[i] >> shift) & mask) == 0 { i += 1 }
+        while j < b.len() && ((b[j] >> shift) & mask) == 0 { j += 1 }
+        let x: u32 = if i < a.len() { (a[i] >> shift) & mask } else { 0 }
+        let y: u32 = if j < b.len() { (b[j] >> shift) & mask } else { 0 }
+        if x != y { return x.cmp(y) }
+        if i >= a.len() { return .Equal }
+        i += 1
+        j += 1
+    }
+}
+
+/// Orders two strings by their collation elements. Sorting many strings builds each one's
+/// elements once and compares those.
+priv fn compare_elements(left: [u32], right: [u32]) -> Ordering {
+    compare_level(left, right, 14, 0x3FFFF)
+        .then_with { => compare_level(left, right, 5, 0x1FF) }
+        .then_with { => compare_level(left, right, 0, 0x1F) }
+}
+
+/// `a.localeCompare(b)` under `collation`.
+pub fn locale_compare(collation: Collation, a: str, b: str) -> Ordering {
+    if a == b { return .Equal }
+    compare_elements(collation_elements(a, collation), collation_elements(b, collation))
+}

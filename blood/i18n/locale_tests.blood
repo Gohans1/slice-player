@@ -1,0 +1,52 @@
+namespace i18n
+
+priv fn detected(stored: Option<str>, languages: [str]) -> str { detect(stored, languages).code }
+
+test "the saved choice wins over the system's languages" {
+    assert detected(.Some("vi"), ["en-US"]) == "vi"
+    assert detected(.Some("en-GB"), ["vi-VN"]) == "en-GB"
+    assert detected(.Some("fr"), ["vi-VN"]) == "vi-VN"
+    assert detected(.Some(""), ["vi-VN"]) == "vi-VN"
+}
+
+test "the first preferred language the interface is written in wins, else English" {
+    assert detected(.None, ["fr-FR", "vi-VN", "en"]) == "vi-VN"
+    assert detected(.None, ["zh-Hans-CN", "en-latn-de"]) == "en-Latn-DE"
+    assert detected(.None, ["VI-vn"]) == "vi-VN"
+    assert detected(.None, ["VI", "en"]) == "en"
+    assert detected(.None, ["fr-FR"]) == "en"
+    let none: Vec<str> = []
+    assert detected(.None, none) == "en"
+}
+
+test "the detected tag sets both the language and the number style" {
+    let language = detect(.None, ["en-CH"])
+    assert language.locale.lang == .En
+    assert format_number(language.locale, 1234567) == "1'234'567"
+}
+
+test "numbers are grouped as the region groups them" {
+    assert format_number(Locale.of("en"), 0) == "0"
+    assert format_number(Locale.of("en"), 999) == "999"
+    assert format_number(Locale.of("en-US"), 1234567) == "1,234,567"
+    assert format_number(Locale.of("vi"), 1000) == "1.000"
+    assert format_number(Locale.of("en-DE"), 1234567) == "1.234.567"
+    assert format_number(Locale.of("en-FR"), 1234567) == "1\u{202f}234\u{202f}567"
+    assert format_number(Locale.of("en-ZA"), 1234567) == "1\u{a0}234\u{a0}567"
+    assert format_number(Locale.of("en-IN"), 123456789) == "12,34,56,789"
+}
+
+test "a tag that names a script writes like plain English" {
+    assert format_number(Locale.of("en-Latn-IN"), 1234567) == "1,234,567"
+    assert format_list(Locale.of("en-Latn-GB"), ["a", "b", "c"]) == "a, b, and c"
+}
+
+test "lists are joined as a sentence names them" {
+    assert format_list(Locale.of("en-US"), ["a", "b", "c"]) == "a, b, and c"
+    assert format_list(Locale.of("en-GB"), ["a", "b", "c"]) == "a, b and c"
+    assert format_list(Locale.of("en-US"), ["a", "b"]) == "a and b"
+    assert format_list(Locale.of("vi"), ["a", "b", "c"]) == "a, b và c"
+    assert format_list(Locale.of("vi"), ["a"]) == "a"
+    let none: Vec<str> = []
+    assert format_list(Locale.of("en"), none) == ""
+}

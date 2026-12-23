@@ -1,0 +1,149 @@
+namespace text
+
+priv fn song(id: str, title: str, artist: str) -> api.Track {
+    api.Track { title: title.clone(), artist: artist.clone(), ..a_track(id) }
+}
+
+/// The ids of the tracks `query` finds, best first.
+priv fn found_ids(tracks: [api.Track], query: str) -> Vec<str> {
+    let cache = SearchCache.new()
+    let ids: Vec<str> = []
+    for i in filter_tracks(mut cache, tracks, query) { ids.push(tracks[i].id.clone()) }
+    ids
+}
+
+priv fn library() -> Vec<api.Track> {
+    [
+        song("1", "Em Của Ngày Hôm Qua", "Sơn Tùng M-TP"),
+        song("2", "Cơn Mưa Ngang Qua", "Sơn Tùng M-TP"),
+        song("3", "Nấu Ăn Cho Em", "Đen Vâu"),
+        song("4", "Tháng Tư Là Lời Nói Dối Của Em", "Hà Anh Tuấn"),
+        song("5", "Waiting For You", "MONO"),
+        song("6", "Track Without Artist", ""),
+    ]
+}
+
+priv fn spellings() -> Vec<api.Track> {
+    [
+        song("e1", "Cao Ốc 20", "B ray"),
+        song("e2", "Xin Đừng Nhấc Máy", "B-Ray"),
+        song("e3", "Do For Love", "BRay"),
+        song("e4", "Cơn Mưa Ngang Qua", "Sơn Tùng M-TP"),
+        song("e5", "Don't Côi", "RPT MCK"),
+        song("e6", "Hồng Nhan", "K-ICM"),
+        song("e7", "Chilling In Hanoi", "Lo-fi Beats"),
+        song("e8", "Praise the Lord", "A$$AP Rocky"),
+        song("e9", "Hit Here", "Unknown"),
+        song("e10", "Don’t Stop", "Various Artists"),
+        song("e11", "Bài Ca Hy Vọng", "Ｂ　Ｒａｙ"),
+        song("e12", "Ray of Light", "Madonna"),
+    ]
+}
+
+test "normalize_vi drops Vietnamese accents and lowercases" {
+    assert normalize_vi("") == ""
+    assert normalize_vi("Sơn Tùng M-TP") == "son tung m-tp"
+    assert normalize_vi("Hà Anh Tuấn") == "ha anh tuan"
+    assert normalize_vi("Đen Vâu") == "den vau"
+    assert normalize_vi("ĐƯỜNG ĐUA") == "duong dua"
+    assert normalize_vi("Nơi Này Có Anh") == "noi nay co anh"
+}
+
+test "lowercasing follows toLowerCase for İ and the final sigma" {
+    assert to_lower_case("İ") == "i\u{307}"
+    assert to_lower_case("ΟΔΟΣ ΣΟΦΙΑ.") == "οδος σοφια."
+}
+
+test "a blank query keeps every track in order" {
+    assert found_ids(library(), "") == ["1", "2", "3", "4", "5", "6"]
+    assert found_ids(library(), "   ") == ["1", "2", "3", "4", "5", "6"]
+    assert found_ids([], "anything") == []
+}
+
+test "tracks are found with or without accents" {
+    assert found_ids(library(), "son tung") == ["1", "2"]
+    assert found_ids(library(), "Hôm Qua") == ["1"]
+    assert found_ids(library(), "den vau") == ["3"]
+    assert found_ids(library(), "nau an") == ["3"]
+}
+
+test "words match in any order and across title and artist" {
+    assert found_ids(library(), "hom qua em") == ["1"]
+    assert found_ids(library(), "ha anh tuan loi noi doi") == ["4"]
+    assert found_ids(library(), "without artist") == ["6"]
+    assert found_ids(library(), "random unknown xyz song") == []
+}
+
+test "punctuation around words is ignored, and punctuation alone matches nothing else" {
+    assert found_ids(library(), "Sơn Tùng,").len() == 2
+    assert found_ids(library(), "[waiting]") == ["5"]
+    assert found_ids(library(), "(Em)?").len() == 3
+    assert found_ids(library(), "???") == []
+}
+
+test "names match however they are spaced or hyphenated" {
+    let bray = found_ids(spellings(), "bray")
+    assert bray.contains("e1") && bray.contains("e2") && bray.contains("e3") && bray.contains("e11")
+    assert found_ids(spellings(), "mtp").contains("e4")
+    assert found_ids(spellings(), "son tung mtp").contains("e4")
+    assert found_ids(spellings(), "dont coi").contains("e5")
+    assert found_ids(spellings(), "dont stop").contains("e10")
+    assert found_ids(spellings(), "kicm").contains("e6")
+    assert found_ids(spellings(), "lofi").contains("e7")
+    assert found_ids(spellings(), "asap").contains("e8")
+}
+
+test "a match never starts inside a word across a space" {
+    assert !found_ids(spellings(), "the").contains("e9")
+}
+
+test "the artist a query spells ranks above looser matches" {
+    let best = found_ids(spellings(), "b ray")[0].clone()
+    let expected: Vec<str> = ["e1", "e2", "e3", "e11"]
+    assert expected.contains(best)
+}
+
+priv struct Clip {
+    name: str,
+    song: str,
+    artist: str,
+    created_at: i64,
+}
+
+priv fn clip_fields(clip: Clip) -> SearchableFields {
+    SearchableFields { title: clip.name.clone(), artist: clip.artist.clone(), segment_name: clip.song.clone(), created_at: clip.created_at }
+}
+
+test "search_items ranks over the fields its closure reads" {
+    let clips: Vec<Clip> = [
+        Clip { name: "Intro Drop", song: "Waiting For You", artist: "MONO", created_at: 100 },
+        Clip { name: "Chorus Peak", song: "Em Của Ngày Hôm Qua", artist: "Sơn Tùng M-TP", created_at: 200 },
+        Clip { name: "Guitar Solo", song: "Xin Đừng Nhấc Máy", artist: "B Ray", created_at: 300 },
+    ]
+    let cache = SearchCache.new()
+    assert search_items(mut cache, clips, "intro drop", { clip => clip_fields(clip) }) == [0]
+    assert search_items(mut cache, clips, "bray", { clip => clip_fields(clip) }) == [2]
+}
+
+priv fn dated(id: str, title: str, artist: str, created_at: i64) -> api.Track {
+    api.Track { created_at: .Some(created_at), ..song(id, title, artist) }
+}
+
+test "search_items puts the newer of two equal matches first" {
+    assert found_ids([dated("older", "Mưa", "", 1), dated("newer", "Mưa", "", 2)], "mua") == ["newer", "older"]
+}
+
+test "a word found only across two words counts where it later starts one" {
+    assert found_ids([song("1", "Lab Ray B-Ray", "")], "bray") == ["1"]
+}
+
+test "a title the query spells or starts ranks higher, an exact one above an exact artist" {
+    let tracks = [
+        dated("compact_start", "Bray Time", "", 3),
+        dated("start", "B Ray Live", "", 2),
+        dated("title", "B-Ray", "", 1),
+        dated("artist", "Song", "B Ray", 4),
+        dated("inside", "Xyz B Ray", "", 5),
+    ]
+    assert found_ids(tracks, "b ray") == ["title", "artist", "start", "compact_start", "inside"]
+}

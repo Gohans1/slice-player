@@ -1,0 +1,162 @@
+/// The orders the library's lists can take. Sorting answers positions into the list given;
+/// ties keep the list's order. Titles compare by `locale_compare`.
+namespace text
+
+@derive(Copy, Eq, Show)
+pub enum PlaylistSortMode { Manual, Newest, Oldest, Random }
+
+pub enum MixedKind {
+    Track,
+    Slice { segment: api.Segment },
+}
+
+/// A row of the Mix page: a whole track or one of its slices.
+pub struct MixedItem {
+    pub id: str,
+    pub track: api.Track,
+    pub kind: MixedKind,
+    pub created_at: Option<i64> = .None,
+}
+
+pub struct SliceItem {
+    pub id: str,
+    pub segment: api.Segment,
+    pub track: api.Track,
+}
+
+/// `ids` shuffled.
+pub fn get_shuffled_entity_ids(ids: [str], mut rng: std.rand.Rng) -> Vec<str> {
+    let shuffled = Vec.with_capacity<str>(ids.len())
+    for id in ids { shuffled.push(id.clone()) }
+    rng.shuffle(mut shuffled)
+    shuffled
+}
+
+priv fn positions(count: u64) -> Vec<u64> {
+    let order = Vec.with_capacity<u64>(count)
+    for i in 0..count { order.push(i) }
+    order
+}
+
+/// The `Random` order: by place in `random_order`, those not in it last and among themselves
+/// by `ties`. Without a random order the list is reversed.
+priv fn random_positions(ids: [str], random_order: [str], ties: (u64, u64) -> Ordering) -> Vec<u64> {
+    let order = positions(ids.len())
+    if random_order.len() == 0 {
+        order.reverse()
+    } else {
+        let places = std.Map.new<str, u64>()
+        for i in 0..random_order.len() { places.insert(random_order[i].clone(), i) }
+        let ranks = Vec.with_capacity<u64>(ids.len())
+        for id in ids { ranks.push(places.get(id) ?? std.u64.MAX) }
+        order.sort_by { a, b => ranks[a].cmp(ranks[b]).then_with { => ties(a, b) } }
+    }
+    order
+}
+
+/// Newer `added_at` first. Items added in one batch share it, so their tracks' age and then the
+/// database's order decide.
+priv fn compare_added(a: api.PlaylistItemWithDetails, b: api.PlaylistItemWithDetails) -> Ordering {
+    b.added_at.cmp(a.added_at)
+        .then((b.track.created_at ?? 0).cmp(a.track.created_at ?? 0))
+}
+
+/// A playlist's items in `mode`. A playlist never reordered by hand shows newest first in
+/// `Manual`.
+pub fn get_sorted_playlist_items(
+    items: [api.PlaylistItemWithDetails],
+    mode: PlaylistSortMode,
+    random_order: [str],
+    is_custom_ordered: bool,
+    collation: Collation,
+) -> Vec<u64> {
+    if mode == .Random {
+        let ids = Vec.with_capacity<str>(items.len())
+        for item in items { ids.push(item.id.clone()) }
+        return random_positions(ids, random_order, { a, b => items[a].sort_order.cmp(items[b].sort_order) })
+    }
+    let order = positions(items.len())
+    if mode == .Newest || (mode == .Manual && !is_custom_ordered) {
+        order.sort_by { a, b =>
+            compare_added(items[a], items[b])
+                .then(items[a].sort_order.cmp(items[b].sort_order))
+                .then_with { => locale_compare(collation, items[a].id, items[b].id) }
+        }
+    } else if mode == .Oldest {
+        order.sort_by { a, b =>
+            compare_added(items[b], items[a])
+                .then(items[a].sort_order.cmp(items[b].sort_order))
+                .then_with { => locale_compare(collation, items[b].id, items[a].id) }
+        }
+    } else {
+        order.sort_by { a, b => items[a].sort_order.cmp(items[b].sort_order) }
+    }
+    order
+}
+
+/// The order of the library pages: newest (which `Manual` is) or oldest first with equals by
+/// title, or the random order with strays newest first.
+priv fn by_age(ids: [str], ages: [i64], titles: [str], mode: PlaylistSortMode, random_order: [str], collation: Collation) -> Vec<u64> {
+    if mode == .Random {
+        return random_positions(ids, random_order, { a, b => ages[b].cmp(ages[a]) })
+    }
+    // Only titles of one age are compared, and a library imported at once has thousands of them:
+    // those are prepared once, the rest never
+    let of_age = std.Map.new<i64, u64>()
+    for age in ages { of_age.insert(age, (of_age.lookup(age) ?? 0) + 1) }
+    let keys = Vec.with_capacity<Vec<u32>>(titles.len())
+    for i in 0..titles.len() {
+        let key: Vec<u32> = if (of_age.lookup(ages[i]) ?? 0) > 1 { collation_elements(titles[i], collation) } else { [] }
+        keys.push(key)
+    }
+    let order = positions(ids.len())
+    if mode == .Oldest {
+        order.sort_by { a, b => ages[a].cmp(ages[b]).then_with { => compare_elements(keys[a], keys[b]) } }
+    } else {
+        order.sort_by { a, b => ages[b].cmp(ages[a]).then_with { => compare_elements(keys[a], keys[b]) } }
+    }
+    order
+}
+
+/// The Mix page's rows in `mode`: by age, equals by the title of the track or slice.
+pub fn get_sorted_mixed_items(items: [MixedItem], mode: PlaylistSortMode, random_order: [str], collation: Collation) -> Vec<u64> {
+    let ids = Vec.with_capacity<str>(items.len())
+    let ages = Vec.with_capacity<i64>(items.len())
+    let titles = Vec.with_capacity<str>(items.len())
+    for item in items {
+        ids.push(item.id.clone())
+        ages.push(item.created_at ?? 0)
+        titles.push(match item.kind {
+            .Track => item.track.title.clone(),
+            .Slice { segment } => segment.name.clone(),
+        })
+    }
+    by_age(ids, ages, titles, mode, random_order, collation)
+}
+
+/// The Slices page's rows in `mode`: by the slice's age, or its track's, equals by name.
+pub fn get_sorted_slice_items(items: [SliceItem], mode: PlaylistSortMode, random_order: [str], collation: Collation) -> Vec<u64> {
+    let ids = Vec.with_capacity<str>(items.len())
+    let ages = Vec.with_capacity<i64>(items.len())
+    let titles = Vec.with_capacity<str>(items.len())
+    for item in items {
+        ids.push(item.id.clone())
+        let own = item.segment.created_at ?? 0
+        ages.push(if own != 0 { own } else { item.track.created_at ?? 0 })
+        titles.push(item.segment.name.clone())
+    }
+    by_age(ids, ages, titles, mode, random_order, collation)
+}
+
+/// The Tracks page's rows in `mode`: by age, equals by title.
+pub fn get_sorted_tracks(tracks: [api.Track], mode: PlaylistSortMode, random_order: [str], collation: Collation) -> Vec<u64> {
+    let ids = Vec.with_capacity<str>(tracks.len())
+    let ages = Vec.with_capacity<i64>(tracks.len())
+    let titles = Vec.with_capacity<str>(tracks.len())
+    for track in tracks {
+        ids.push(track.id.clone())
+        ages.push(track.created_at ?? 0)
+        titles.push(track.title.clone())
+    }
+    by_age(ids, ages, titles, mode, random_order, collation)
+}

@@ -1,0 +1,75 @@
+/// The history of plays, and what the Home page makes of it.
+namespace store
+
+priv const HEAVY_ROTATION_SECONDS: i64 = 30 * 24 * 60 * 60
+priv const HEAVY_ROTATION_SIZE: i64 = 25
+priv const SHELF_SIZE: i64 = 12
+
+/// Remembers a play. `false`, and nothing is written, if the track is gone. A segment or playlist
+/// that's gone is left out of the record.
+pub fn record_play(play: api.PlayRecord) -> bool needs { sql.Db } fails { sql.Error } {
+    let playlist_id = play.source.playlist_id()
+    sql"""
+        INSERT INTO plays (track_id, segment_id, source_type, playlist_id, via_home)
+        SELECT t.id,
+          (SELECT s.id FROM segments s WHERE s.id = ${play.segment_id} AND s.track_id = t.id),
+          ${play.source.source_type()},
+          (SELECT p.id FROM playlists p WHERE p.id = $playlist_id),
+          ${play.via_home}
+        FROM tracks t WHERE t.id = ${play.track_id}
+        """.exec()? == 1
+}
+
+@derive(sql.Row)
+priv struct SourceRow {
+    priv source_type: str,
+    priv playlist_id: Option<str>,
+}
+
+priv fn source_of(move row: SourceRow) -> api.PlaySource fails { sql.Error } {
+    let .Some(source) = api.PlaySource.from_parts(row.source_type, row.playlist_id) else { fail sql.Error.Decode }
+    source
+}
+
+/// How often `id` was played.
+@derive(sql.Row)
+priv struct CountRow {
+    priv id: str,
+    priv plays: i64,
+}
+
+/// What Home shows as of `now`, in Unix seconds.
+pub fn get_home_summary(now: i64) -> api.HomeSummary needs { sql.Db } fails { sql.Error } {
+    let since = now - HEAVY_ROTATION_SECONDS
+    sql.tx { tx =>
+        let sources = tx.query_as<SourceRow>(sql"""
+            SELECT source_type, playlist_id FROM plays
+            WHERE source_type != 'home' AND (source_type != 'playlist' OR playlist_id IS NOT NULL)
+            GROUP BY source_type, playlist_id
+            ORDER BY MAX(played_at) DESC, MAX(id) DESC
+            LIMIT $SHELF_SIZE
+            """)?
+        let songs = tx.query_as<CountRow>(sql"""
+            SELECT p.track_id AS id, COUNT(*) AS plays FROM plays p
+            JOIN tracks t ON t.id = p.track_id AND t.status = 'ready'
+            WHERE p.played_at >= $since
+            GROUP BY p.track_id
+            ORDER BY plays DESC, MAX(p.played_at) DESC, MAX(p.id) DESC
+            LIMIT $HEAVY_ROTATION_SIZE
+            """)?
+        let playlists = tx.query_as<CountRow>(sql"""
+            SELECT playlist_id AS id, COUNT(*) AS plays FROM plays
+            WHERE source_type = 'playlist' AND playlist_id IS NOT NULL AND played_at >= $since
+            GROUP BY playlist_id
+            ORDER BY plays DESC, MAX(plays.played_at) DESC, MAX(plays.id) DESC
+            LIMIT $SHELF_SIZE
+            """)?
+        let recently_played: Vec<api.PlaySource> = []
+        for row in move sources { recently_played.push(source_of(move row)?) }
+        api.HomeSummary {
+            recently_played,
+            heavy_rotation: [api.HeavyRotationItem { track_id: row.id.clone(), plays: row.plays } for row in songs],
+            top_playlists: [api.TopPlaylistItem { playlist_id: row.id.clone(), plays: row.plays } for row in playlists],
+        }
+    }?
+}

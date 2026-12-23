@@ -1,0 +1,15 @@
+/// `sql.Db` adapter over the SQLite that ships with Windows (`winsqlite3.dll`), plus the
+/// file-level operations a desktop library needs (`namespace winsqlite`).
+///
+/// Trust boundary: the package links the system library and reads the memory it returns. Consumers
+/// opt in with `Dep { name: "winsqlite", allow_ffi: true, caps: [.Clock] }` and provide `winsqlite.Lib` at a root.
+Package {
+    name: "winsqlite"
+    caps: [.Clock]
+    test_caps: [.Env, .Fs, .Scheduler]
+    deps: [Dep { name: "sql", source: .Blood, caps: [.Clock] }]
+    ffi: Ffi {
+        symbols: ["sqlite3_*", "memcpy"]
+        windows: Link { libs: ["winsqlite3"] }
+    }
+}

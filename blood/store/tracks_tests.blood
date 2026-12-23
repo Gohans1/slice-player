@@ -1,0 +1,162 @@
+namespace store
+
+priv fn some_track(id: str) -> api.NewTrack {
+    api.NewTrack { id: id.clone(), source_type: .Local, source_uri: "local://$id", title: "Song $id", duration: 120.0, thumbnail_url: "https://img/$id.jpg" }
+}
+
+test "a track is read back as it was created" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        migrate()?
+        let created = create_track(api.NewTrack {
+            id: "track-1",
+            source_type: .Youtube,
+            source_uri: "https://youtube.com/watch?v=123",
+            title: "Test Track",
+            artist: "Test Artist",
+            duration: 180.0,
+            thumbnail_url: "https://img.youtube.com/vi/123/0.jpg",
+            file_path: .Some("./data/cache/audio/123.m4a"),
+            peaks_json: .Some("[0.1,0.5,0.9]"),
+        })?
+        assert created.title == "Test Track"
+        assert created.duration == 180.0
+        assert created.status == .Ready
+        assert created.volume == 0.5
+        assert get_track("track-1")? == .Some(created)
+        assert get_track("nope")? == .None
+    }
+}
+
+test "creating a track again only changes its title and artist" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        migrate()?
+        let _ = create_track(api.NewTrack { file_path: .Some("a.opus"), ..some_track("t") })?
+        let again = create_track(api.NewTrack { title: "New", artist: "Someone", duration: 5.0, status: .Queued, ..some_track("t") })?
+        assert again.title == "New"
+        assert again.artist == "Someone"
+        assert again.duration == 120.0
+        assert again.status == .Ready
+        assert again.file_path == .Some("a.opus")
+    }
+}
+
+test "volume is kept between 0 and 1 and ignored when it isn't a number" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        migrate()?
+        assert create_track(api.NewTrack { volume: .Some(0.45), ..some_track("t") })?.volume == 0.45
+        let cases: Vec<(f64, f64)> = [(0.25, 0.25), (1.5, 1.0), (-0.5, 0.0), (std.f64.NAN, 0.0)]
+        for (wanted, stored) in cases {
+            assert (update_track("t", .{ volume: .Some(wanted) })? is .Some(track) && track.volume == stored)
+        }
+    }
+    for volume in [0.0f64, 0.5, 1.0] { assert validate_volume(volume) }
+    for volume in [-0.1f64, 1.01, std.f64.NAN, std.f64.INFINITY] { assert !validate_volume(volume) }
+}
+
+test "a new file path clears the measured loudness unless it brings its own" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        migrate()?
+        let _ = create_track(some_track("t"))?
+        set_track_loudness("t", -14.2, -1.1)?
+        let .Some(measured) = update_track("t", .{ title: .Some("Renamed") })? else { fail sql.Error.NotFound }
+        assert measured.loudness == .Some(-14.2)
+        assert measured.true_peak == .Some(-1.1)
+
+        let .Some(moved) = update_track("t", .{ file_path: .Set("/tmp/new.opus") })? else { fail sql.Error.NotFound }
+        assert moved.file_path == .Some("/tmp/new.opus")
+        assert moved.loudness == .None
+        assert moved.true_peak == .None
+
+        let .Some(ingested) = update_track("t", .{ file_path: .Set("/tmp/newer.opus"), loudness: .Set(-12.5), true_peak: .Set(-0.4) })? else { fail sql.Error.NotFound }
+        assert ingested.loudness == .Some(-12.5)
+        assert ingested.true_peak == .Some(-0.4)
+
+        let .Some(cleared) = update_track("t", .{ file_path: .Clear })? else { fail sql.Error.NotFound }
+        assert cleared.file_path == .None
+        assert cleared.title == "Renamed"
+        assert update_track("gone", .{ title: .Some("x") })? == .None
+    }
+}
+
+test "lists leave out peaks and count segments" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        migrate()?
+        let _ = create_track(api.NewTrack { peaks_json: .Some("[1]"), ..some_track("t") })?
+        let _ = create_segment(api.NewSegment { id: "s", track_id: "t", name: "Hook", start_time: 1.0, end_time: 2.0 })?
+        let listed = list_tracks()?
+        assert listed.len() == 1
+        assert listed[0].peaks_json == .None
+        assert listed[0].segment_count == .Some(1)
+    }
+}
+
+test "the library lists tracks and segments newest first" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        migrate()?
+        for id in ["middle", "newest", "oldest"] {
+            let _ = create_track(some_track(id))?
+            let _ = create_segment(api.NewSegment { id: id.clone(), track_id: id.clone(), name: id.clone(), start_time: 1.0, end_time: 2.0 })?
+        }
+        for table in ["tracks", "segments"] {
+            sql.exec_script("UPDATE $table SET created_at = CASE id WHEN 'newest' THEN 3 WHEN 'middle' THEN 2 ELSE 1 END")?
+        }
+        assert [track.id.clone() for track in list_tracks()?] == ["newest", "middle", "oldest"]
+        assert [segment.id.clone() for segment in list_all_segments()?] == ["newest", "middle", "oldest"]
+    }
+}
+
+test "files are looked up by the tracks that play them" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        migrate()?
+        let _ = create_track(api.NewTrack { file_path: .Some("shared.mp3"), ..some_track("a") })?
+        let _ = create_track(api.NewTrack { file_path: .Some("shared.mp3"), source_type: .Youtube, ..some_track("b") })?
+        let _ = create_track(some_track("c"))?
+        assert find_local_track_id_by_file_path("shared.mp3")? == .Some("a")
+        sql.exec_script("UPDATE tracks SET created_at = CASE id WHEN 'b' THEN 2 ELSE 1 END")?
+        assert [track.id.clone() for track in list_tracks_to_measure()?] == ["b", "a"]
+        assert get_tracks_batch(["c", "gone"])? == [TrackFile { id: "c", file_path: .None }]
+
+        assert delete_track("a")?
+        assert !delete_track("a")?
+        assert find_local_track_id_by_file_path("shared.mp3")? == .None
+        let used = file_paths_in_use(["shared.mp3", "other.mp3"])?
+        assert used.len() == 1 && used.contains("shared.mp3")
+        assert delete_tracks_batch(["b", "c", "gone"])? == 2
+        assert list_tracks()?.is_empty()
+    }
+}
+
+test "segments are listed in order, changed and deleted with their track" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        migrate()?
+        let _ = create_track(some_track("t"))?
+        let solo = create_segment(api.NewSegment { id: "solo", track_id: "t", name: "Guitar Solo", start_time: 60.0, end_time: 90.0, color: "#879A39" })?
+        let intro = create_segment(api.NewSegment { id: "intro", track_id: "t", name: "Intro Hook", start_time: 15.5, end_time: 30.0 })?
+        assert intro.color == "#4385BE"
+        assert list_segments_by_track("t")? == [intro.clone(), solo]
+
+        let .Some(updated) = update_segment("intro", .{ name: .Some("Hook"), end_time: .Some(32.5) })? else { fail sql.Error.NotFound }
+        assert updated == api.Segment { name: "Hook", end_time: 32.5, ..intro }
+        assert (try update_segment("intro", .{ end_time: .Some(1.0) })) is .Err(.Constraint)
+        assert update_segment("gone", .{ name: .Some("x") })? == .None
+
+        assert delete_track("t")?
+        assert get_segment("intro")? == .None
+        assert list_all_segments()?.is_empty()
+    }
+}
+
+test "segments are fitted to audio that turned out shorter" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        migrate()?
+        let _ = create_track(some_track("t"))?
+        let spans: Vec<(str, f64, f64)> = [("kept", 0.0, 50.0), ("cut", 50.0, 110.0), ("tiny", 99.6, 110.0), ("beyond", 105.0, 110.0)]
+        for (id, start_time, end_time) in spans {
+            let _ = create_segment(api.NewSegment { id: id.clone(), track_id: "t", name: id.clone(), start_time, end_time })?
+        }
+        let changed = reconcile_track_segments("t", 100.0)?
+        assert changed.clamped == ["cut"]
+        assert changed.pruned.len() == 2 && changed.pruned.contains("tiny") && changed.pruned.contains("beyond")
+        assert [segment.end_time for segment in list_segments_by_track("t")?] == [50.0, 100.0]
+    }
+}

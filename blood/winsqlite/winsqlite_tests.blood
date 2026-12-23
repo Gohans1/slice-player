@@ -1,0 +1,162 @@
+namespace winsqlite
+
+@derive(sql.Row, Eq, Show)
+priv struct Item {
+    priv id: i64,
+    priv name: str,
+    priv weight: Option<f64>,
+    priv data: Vec<u8>,
+}
+
+test "values of every type survive a round trip" {
+    provide { std.sys.Clock.Live, Lib, Open(":memory:", .{}) } {
+        sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL, weight REAL, data BLOB NOT NULL)")?
+        let want: Vec<Item> = [
+            Item { id: 1, name: "Bài hát 🎵", weight: .Some(0.8), data: [0, 255, 7] },
+            Item { id: -9_007_199_254_740_993, name: "", weight: .None, data: [] },
+        ]
+        for item in want {
+            assert sql"INSERT INTO items VALUES (${item.id}, ${item.name}, ${item.weight}, ${item.data})".exec()? == 1
+        }
+        assert sql"SELECT * FROM items ORDER BY id DESC".query_as<Item>()? == want
+    }
+}
+
+test "a failed statement reports SQLite's own message and leaves the connection usable" {
+    provide { std.sys.Clock.Live, Lib, Open(":memory:", .{}) } {
+        provide { Session } {
+            sql.exec_script("CREATE TABLE owners(id TEXT PRIMARY KEY); CREATE TABLE pets(owner TEXT NOT NULL REFERENCES owners(id), age INTEGER CHECK (age > 0))")?
+            assert sql"INSERT INTO owners VALUES (${"ann"})".exec()? == 1
+            assert LastError.last_error() == ""
+
+            assert (try sql"INSERT INTO owners VALUES (${"ann"})".exec()) is .Err(.UniqueViolation)
+            assert LastError.last_error() == "UNIQUE constraint failed: owners.id"
+            assert (try sql"INSERT INTO pets VALUES (${"bob"}, 1)".exec()) is .Err(.ForeignKeyViolation)
+            assert (try sql"INSERT INTO pets VALUES (${"ann"}, 0)".exec()) is .Err(.Constraint)
+            assert (try sql"SELECT nope FROM owners".scalar<i64>()) is .Err(.Syntax { at: 7 })
+            assert LastError.last_error() == "no such column: nope"
+            assert (try sql.exec("DELETE FROM owners WHERE id = ?", [])) is .Err(.Usage)
+            assert (try sql.exec("DELETE FROM owners; DELETE FROM pets", [])) is .Err(.Usage)
+
+            assert sql"INSERT INTO owners VALUES (${"bob"})".exec()? == 1
+            assert sql"SELECT count(*) FROM owners".scalar<i64>()? == 2
+        }
+    }
+}
+
+priv fn columns_of(query: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(.Auto, .Query, query, [], 7)? {
+        .Rows { rows } => rows.columns,
+        .Exec { .. } => [],
+    }
+}
+
+test "a cached query sees columns added after it was prepared" {
+    provide { std.sys.Clock.Live, Lib, Open(":memory:", .{ stmt_cache: .Lru { cap: 1 } }) } {
+        sql.exec_script("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (1)")?
+        for _ in 0..2 { assert columns_of("SELECT * FROM t")? == ["a"] }
+        sql.exec_script("ALTER TABLE t ADD COLUMN b TEXT")?
+        assert columns_of("SELECT * FROM t")? == ["a", "b"]
+    }
+}
+
+priv fn add(n: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let total = tx.scalar<i64>(sql"SELECT total FROM counter")?
+        tx.exec(sql"UPDATE counter SET total = ${total + n}")?
+    })?
+}
+
+priv fn add_often(n: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    for _ in 0..100 { add(n)? }
+    n * 100
+}
+
+test "a transaction commits as a whole, rolls back on failure and can't be nested" {
+    provide { std.sys.Clock.Live, Lib, Open(":memory:", .{ wait_ms: 20 }) } {
+        sql.exec_script("CREATE TABLE counter(total INTEGER NOT NULL CHECK (total < 10)); INSERT INTO counter VALUES (0)")?
+        add(4)?
+        assert (try add(6)) is .Err(.Constraint)
+        assert sql"SELECT total FROM counter".scalar<i64>()? == 4
+
+        let undone: Result<i64, sql.Error> = try sql.tx_write(|mut tx: sql.Tx| -> i64 {
+            let _ = tx.exec(sql"UPDATE counter SET total = 9")?
+            assert (try add(1)) is .Err(.Busy)
+            fail sql.Error.NotFound
+        })
+        assert undone is .Err(.NotFound)
+        assert sql"SELECT total FROM counter".scalar<i64>()? == 4
+        assert (try sql.exec_script("BEGIN; DELETE FROM counter")) is .Err(.Usage)
+        assert sql"SELECT total FROM counter".scalar<i64>()? == 4
+    }
+}
+
+test "the message survives when SQLite ends the transaction itself" {
+    provide { std.sys.Clock.Live, Lib, Open(":memory:", .{}) } {
+        provide { Session } {
+            sql.exec_script("CREATE TABLE owners(id TEXT PRIMARY KEY); INSERT INTO owners VALUES ('ann')")?
+            let failed: Result<i64, sql.Error> = try sql.tx_write { tx => tx.exec(sql"INSERT OR ROLLBACK INTO owners VALUES (${"ann"})")? }
+            assert failed is .Err(.UniqueViolation)
+            assert LastError.last_error() == "UNIQUE constraint failed: owners.id"
+            assert sql.tx_write { tx => tx.exec(sql"INSERT INTO owners VALUES (${"bob"})")? }? == 1
+        }
+    }
+}
+
+priv fn fail_in_another_session() needs { Statements } {
+    provide { Session } { let _ = (try sql.exec("SELECT theirs", [])).ok() }
+}
+
+test "a session reads its own message after another one failed" {
+    provide { std.sys.Clock.Live, Lib, Open(":memory:", .{}) } {
+        provide { Session } {
+            assert (try sql.exec("SELECT mine", [])).is_err()
+            fail_in_another_session()
+            assert LastError.last_error() == "no such column: mine"
+        }
+    }
+}
+
+test "threads take turns without losing an update" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, Lib, Open(":memory:", .{}) } {
+        sql.exec_script("CREATE TABLE counter(total INTEGER NOT NULL); INSERT INTO counter VALUES (0)")?
+        let (a, b, c) = all { add_often(1)?, add_often(2)?, add_often(3)? }
+        assert a + b + c == 600
+        assert sql"SELECT total FROM counter".scalar<i64>()? == 600
+    }
+}
+
+test "the file can be copied, closed, replaced and reopened" {
+    provide { std.sys.Host, Lib } {
+        let dir = std.r#test.TempDir.with_prefix("winsqlite")?
+        defer { let _ = (try std.r#test.TempDir.close(move dir)).ok() }
+        let library: str = dir.join("nhạc.db")?
+        let copy: str = dir.join("copy.db")?
+        provide { Open(library, .{}) } {
+            assert sql"PRAGMA journal_mode".scalar<str>()? == "wal"
+            sql.exec_script("CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (1)")?
+            Sqlite.vacuum_into(copy)?
+            assert (try Sqlite.vacuum_into(copy)) is .Err(_)
+            let _ = sql"INSERT INTO t VALUES (2)".exec()?
+            assert std.sys.Fs.read("$library-wal")?.len() > 0
+            assert Sqlite.checkpoint(.Truncate)?.busy == false
+            assert std.sys.Fs.read("$library-wal")?.is_empty()
+            assert Sqlite.integrity_check()? == ["ok"]
+
+            Sqlite.close()?
+            Sqlite.close()?
+            assert (try sql"SELECT count(*) FROM t".scalar<i64>()) is .Err(.Connection)
+            assert !std.sys.Fs.exists("$library-wal")?
+            std.sys.Fs.write(library, std.sys.Fs.read(copy)?)?
+            Sqlite.reopen(library)?
+            assert sql"SELECT count(*) FROM t".scalar<i64>()? == 1
+        }
+        provide { Open(copy, .{ mode: .ReadOnly, setup: "" }) } {
+            assert Sqlite.quick_check()? == ["ok"]
+            assert (try sql"DELETE FROM t".exec()) is .Err(.Connection)
+        }
+        std.sys.write_text(copy, "this is not a database, just a text file that is long enough to have a header")?
+        let refused: Result<(), Failure> = try { provide { Open(copy, .{}) } { () } }
+        assert refused is .Err(e) && e.message == "file is not a database"
+    }
+}

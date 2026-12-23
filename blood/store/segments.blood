@@ -1,0 +1,118 @@
+/// Segments, the named slices of a track.
+namespace store
+
+@derive(sql.Row)
+priv struct SegmentRow {
+    priv id: str,
+    priv track_id: str,
+    priv name: str,
+    priv start_time: f64,
+    priv end_time: f64,
+    priv color: Option<str>,
+    priv sort_order: Option<i64>,
+    priv created_at: Option<i64>,
+}
+
+priv fn segment_of(move row: SegmentRow) -> api.Segment {
+    api.Segment {
+        id: row.id,
+        track_id: row.track_id,
+        name: row.name,
+        start_time: row.start_time,
+        end_time: row.end_time,
+        color: row.color ?? api.DEFAULT_SEGMENT_COLOR,
+        sort_order: row.sort_order ?? 0,
+        created_at: row.created_at,
+    }
+}
+
+priv fn segment_opt(move row: Option<SegmentRow>) -> Option<api.Segment> {
+    match move row { .Some(found) => .Some(segment_of(move found)), .None => .None }
+}
+
+priv fn segments_of(move rows: Vec<SegmentRow>) -> Vec<api.Segment> {
+    let segments: Vec<api.Segment> = Vec.with_capacity(rows.len())
+    for row in move rows { segments.push(segment_of(move row)) }
+    segments
+}
+
+pub fn get_segment(id: str) -> Option<api.Segment> needs { sql.Db } fails { sql.Error } {
+    segment_opt(sql"SELECT * FROM segments WHERE id = $id".query_opt<SegmentRow>()?)
+}
+
+/// Fails with `Constraint` if the times are out of order or outside 0 to 1800 seconds.
+pub fn create_segment(segment: api.NewSegment) -> api.Segment needs { sql.Db } fails { sql.Error } {
+    segment_of(sql"""
+        INSERT INTO segments (id, track_id, name, start_time, end_time, color, sort_order)
+        VALUES (${segment.id}, ${segment.track_id}, ${segment.name}, ${segment.start_time}, ${segment.end_time}, ${segment.color}, ${segment.sort_order})
+        RETURNING *
+        """.returning_one<SegmentRow>()?)
+}
+
+/// Changes a segment and returns it, or `None` if it's gone.
+pub fn update_segment(id: str, updates: api.SegmentUpdates) -> Option<api.Segment> needs { sql.Db } fails { sql.Error } {
+    segment_opt(sql"""
+        UPDATE segments
+        SET name = COALESCE(${updates.name}, name),
+            start_time = COALESCE(${updates.start_time}, start_time),
+            end_time = COALESCE(${updates.end_time}, end_time),
+            color = COALESCE(${updates.color}, color),
+            sort_order = COALESCE(${updates.sort_order}, sort_order)
+        WHERE id = $id
+        RETURNING *
+        """.returning_opt<SegmentRow>()?)
+}
+
+pub fn list_segments_by_track(track_id: str) -> Vec<api.Segment> needs { sql.Db } fails { sql.Error } {
+    segments_of(sql"SELECT * FROM segments WHERE track_id = $track_id ORDER BY sort_order ASC, start_time ASC".query_as<SegmentRow>()?)
+}
+
+@derive(sql.Row)
+priv struct SegmentRefRow {
+    priv id: str,
+    priv track_id: str,
+}
+
+pub fn list_segments_by_track_ids(track_ids: [str]) -> Vec<api.SegmentRef> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, track_id FROM segments WHERE track_id IN ${any_of(track_ids)}".query_as<SegmentRefRow>()?
+    let segments: Vec<api.SegmentRef> = Vec.with_capacity(rows.len())
+    for row in move rows { segments.push(api.SegmentRef { segment_id: row.id, track_id: row.track_id }) }
+    segments
+}
+
+/// Every segment of every track, newest first.
+pub fn list_all_segments() -> Vec<api.Segment> needs { sql.Db } fails { sql.Error } {
+    segments_of(sql"SELECT * FROM segments ORDER BY created_at DESC".query_as<SegmentRow>()?)
+}
+
+/// Deletes a segment and its playlist items. `false` if it wasn't there.
+pub fn delete_segment(id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM segments WHERE id = $id".exec()? > 0
+}
+
+/// How many of `ids` were there to delete.
+pub fn delete_segments_batch(ids: [str]) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM segments WHERE id IN ${any_of(ids)}".exec()?
+}
+
+/// Ids of the segments that no longer fit their track's audio.
+@derive(Eq, Show)
+pub struct SegmentReconciliation {
+    /// Deleted, because less than half a second of them was left.
+    pub pruned: Vec<str>,
+    /// Shortened to the end of the audio.
+    pub clamped: Vec<str>,
+}
+
+/// Makes a track's segments fit audio that turned out to be `duration` long.
+pub fn reconcile_track_segments(track_id: str, duration: f64) -> SegmentReconciliation needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { tx =>
+        provide { sql.InTx(tx.id()) } {
+            let pruned = sql.column<str>(sql"SELECT id FROM segments WHERE track_id = $track_id AND ($duration - start_time < 0.5)")?
+            let _ = sql"DELETE FROM segments WHERE track_id = $track_id AND ($duration - start_time < 0.5)".exec()?
+            let clamped = sql.column<str>(sql"SELECT id FROM segments WHERE track_id = $track_id AND end_time > $duration")?
+            let _ = sql"UPDATE segments SET end_time = $duration WHERE track_id = $track_id AND end_time > $duration".exec()?
+            SegmentReconciliation { pruned, clamped }
+        }
+    }?
+}

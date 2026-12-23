@@ -1,0 +1,46 @@
+namespace store
+
+priv const NOW: i64 = 1_800_000_000
+
+/// Records a play as if it happened `days_ago`.
+priv fn played(track_id: str, segment_id: Option<str>, source: api.PlaySource, days_ago: i64) needs { sql.Db } fails { sql.Error } {
+    let via_home = source is .Home
+    assert record_play(api.PlayRecord { track_id: track_id.clone(), segment_id: segment_id.clone(), source: source.clone(), via_home })?
+    let _ = sql"UPDATE plays SET played_at = ${NOW - days_ago * 86_400} WHERE id = (SELECT MAX(id) FROM plays)".exec()?
+}
+
+test "home sums up the last 30 days and what was played last" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        migrate()?
+        for id in ["t1", "t2", "t3"] {
+            let _ = create_track(api.NewTrack { id: id.clone(), source_type: .Local, source_uri: id.clone(), title: id.clone(), duration: 120.0 })?
+        }
+        let _ = create_segment(api.NewSegment { id: "s1", track_id: "t1", name: "Chorus", start_time: 10.0, end_time: 40.0 })?
+        let road = create_playlist("Road", .None, .None)?.id
+        let gym = create_playlist("Gym", .None, .None)?.id
+        played("t1", .None, .Playlist(road.clone()), 3)?
+        played("t2", .None, .OriginalOnly, 2)?
+        played("t1", .Some("s1"), .Playlist(gym.clone()), 1)?
+        played("t2", .None, .Playlist(gym.clone()), 1)?
+        played("t3", .None, .Playlist(road.clone()), 35)?
+        played("t1", .None, .Home, 0)?
+
+        assert get_home_summary(NOW)? == api.HomeSummary {
+            recently_played: [.Playlist(gym.clone()), .OriginalOnly, .Playlist(road.clone())],
+            heavy_rotation: [api.HeavyRotationItem { track_id: "t1", plays: 3 }, api.HeavyRotationItem { track_id: "t2", plays: 2 }],
+            top_playlists: [api.TopPlaylistItem { playlist_id: gym, plays: 2 }, api.TopPlaylistItem { playlist_id: road, plays: 1 }],
+        }
+    }
+}
+
+test "a play of something that's gone keeps what is left of it" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        migrate()?
+        assert !record_play(api.PlayRecord { track_id: "gone", segment_id: .None, source: .Mixed, via_home: false })?
+        let _ = create_track(api.NewTrack { id: "t", source_type: .Local, source_uri: "t", title: "t", duration: 1.0 })?
+        assert record_play(api.PlayRecord { track_id: "t", segment_id: .Some("gone"), source: .Playlist("gone"), via_home: false })?
+        let summary = get_home_summary(NOW)?
+        assert summary.recently_played.is_empty() && summary.top_playlists.is_empty()
+        assert sql"SELECT count(*) FROM plays WHERE segment_id IS NULL AND playlist_id IS NULL".scalar<i64>()? == 1
+    }
+}

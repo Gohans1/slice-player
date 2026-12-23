@@ -1,0 +1,37 @@
+/// The icons of the interface as geometry. Every icon is drawn in a square view box by
+/// stroking its shapes with round caps and round joins, without fill.
+namespace icons
+
+/// The side of the view box every icon is drawn in; its origin is the top left.
+pub const VIEW_BOX: f64 = 24.0
+
+/// The stroke width in view box units, so it grows with the size the icon is drawn at.
+pub const STROKE_WIDTH: f64 = 2.0
+
+/// One step of a shape's outline, in view box units.
+@derive(Copy, Eq, Show)
+pub enum Segment {
+    Move { x: f64, y: f64 },
+    Line { x: f64, y: f64 },
+    Cubic { c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64 },
+    Close,
+}
+
+/// One outline of an icon: a run of segments that starts with a `Move`.
+@derive(Copy, Eq, Show)
+pub struct Shape {
+    priv first: u64,
+    pub len: u64,
+}
+
+pub fn Icon.shape_count(icon: Icon) -> u64 { shapes_of(icon).1 }
+
+/// Shape `n`, in the order it is drawn; `n` is below `shape_count`.
+pub fn Icon.shape(icon: Icon, n: u64) -> Shape requires n < icon.shape_count() {
+    let at = shapes_of(icon).0 + n
+    let first = SHAPE_STARTS[at].to_u64()
+    Shape { first, len: SHAPE_STARTS[at + 1].to_u64() - first }
+}
+
+/// Segment `k` of the shape; `k` is below `len`.
+pub fn Shape.segment(shape: Shape, k: u64) -> Segment requires k < shape.len { SEGMENTS[shape.first + k] }

@@ -1,0 +1,196 @@
+/// Tracks, segments and playlists as the database hands them out, and what creating or changing
+/// one takes. Times and durations are seconds; `*_at` fields are Unix seconds.
+///
+/// Their JSON is what the HTTP API sends, field for field. `TrackUpdates` has none on purpose: it
+/// can point a track at any file, and a request may only change the title, artist and volume.
+///
+/// `SegmentUpdates` and `BatchPlaylistItemInput` are written by a client. A server doesn't decode
+/// requests into them: the HTTP API ignores a field or entry it can't use and takes the rest.
+namespace api
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum SourceType { Youtube, Local }
+
+/// The database's spelling of a source type.
+pub fn SourceType.text(s: SourceType) -> str {
+    match s { .Youtube => "youtube", .Local => "local" }
+}
+
+pub fn SourceType.from_text(text: str) -> Option<SourceType> {
+    match text { "youtube" => .Some(.Youtube), "local" => .Some(.Local), _ => .None }
+}
+
+/// Where a track is on its way into the library. `Queued` and `Downloading` tracks belong to a
+/// running ingest; `Error` tracks can be queued again.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum TrackStatus { Queued, Downloading, Ready, Error }
+
+/// The database's spelling of a status.
+pub fn TrackStatus.text(s: TrackStatus) -> str {
+    match s { .Queued => "queued", .Downloading => "downloading", .Ready => "ready", .Error => "error" }
+}
+
+pub fn TrackStatus.from_text(text: str) -> Option<TrackStatus> {
+    match text {
+        "queued" => .Some(.Queued),
+        "downloading" => .Some(.Downloading),
+        "ready" => .Some(.Ready),
+        "error" => .Some(.Error),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Track {
+    pub id: str,
+    pub source_type: SourceType,
+    pub source_uri: str,
+    pub title: str,
+    pub artist: str,
+    pub duration: f64,
+    pub thumbnail_url: str,
+    pub file_path: Option<str>,
+    /// A JSON array of peaks. Lists leave it out, since it's by far the largest field.
+    @std.Json(omit_empty: true) pub peaks_json: Option<str>,
+    pub status: TrackStatus,
+    pub error_message: Option<str>,
+    /// 0 to 1.
+    pub volume: f64,
+    /// Integrated loudness in LUFS, `None` until measured.
+    pub loudness: Option<f64>,
+    /// In dBTP, `None` until measured.
+    pub true_peak: Option<f64>,
+    pub created_at: Option<i64>,
+    /// Set by `store.list_tracks` only.
+    @std.Json(omit_empty: true) pub segment_count: Option<i64>,
+    /// Position in the download queue, set by the ingest queue only.
+    @std.Json(omit_empty: true) pub download_index: Option<u64>,
+}
+
+pub struct NewTrack {
+    pub id: str,
+    pub source_type: SourceType,
+    pub source_uri: str,
+    pub title: str,
+    pub artist: str = "",
+    pub duration: f64,
+    pub thumbnail_url: str = "",
+    pub file_path: Option<str> = .None,
+    pub peaks_json: Option<str> = .None,
+    pub status: TrackStatus = .Ready,
+    pub error_message: Option<str> = .None,
+    pub volume: Option<f64> = .None,
+    pub loudness: Option<f64> = .None,
+    pub true_peak: Option<f64> = .None,
+}
+
+/// Fields left at their default keep their value. `std.FieldPatch` is for the ones that can also
+/// be cleared.
+pub struct TrackUpdates {
+    pub title: Option<str> = .None,
+    pub artist: Option<str> = .None,
+    pub duration: Option<f64> = .None,
+    pub thumbnail_url: Option<str> = .None,
+    pub file_path: std.FieldPatch<str> = .Unchanged,
+    pub peaks_json: std.FieldPatch<str> = .Unchanged,
+    pub status: Option<TrackStatus> = .None,
+    pub error_message: std.FieldPatch<str> = .Unchanged,
+    pub volume: Option<f64> = .None,
+    pub loudness: std.FieldPatch<f64> = .Unchanged,
+    pub true_peak: std.FieldPatch<f64> = .Unchanged,
+}
+
+/// A named slice of a track.
+@derive(Eq, Show, std.Json)
+pub struct Segment {
+    pub id: str,
+    pub track_id: str,
+    pub name: str,
+    pub start_time: f64,
+    pub end_time: f64,
+    pub color: str,
+    pub sort_order: i64,
+    pub created_at: Option<i64>,
+}
+
+pub const DEFAULT_SEGMENT_COLOR: str = "#4385BE"
+
+pub struct NewSegment {
+    pub id: str,
+    pub track_id: str,
+    pub name: str,
+    pub start_time: f64,
+    pub end_time: f64,
+    pub color: str = DEFAULT_SEGMENT_COLOR,
+    pub sort_order: i64 = 0,
+}
+
+/// Fields left at `None` keep their value.
+@derive(Eq, Show, std.Json)
+pub struct SegmentUpdates {
+    @std.Json(omit_empty: true) pub name: Option<str> = .None,
+    @std.Json(omit_empty: true) pub start_time: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub end_time: Option<f64> = .None,
+    @std.Json(omit_empty: true) pub color: Option<str> = .None,
+    @std.Json(omit_empty: true) pub sort_order: Option<i64> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Playlist {
+    pub id: str,
+    pub name: str,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub is_custom_ordered: bool,
+    /// A mix owns no items: it shows its sources' items live, in source order.
+    pub is_mix: bool,
+    pub cover_track_id: Option<str>,
+    /// Sub-playlists nest one level deep.
+    pub parent_id: Option<str>,
+    pub item_count: i64,
+    /// The chosen cover's thumbnail. Set by `store.list_playlists` only, like `mosaic_urls`.
+    pub cover_url: Option<str>,
+    /// Up to four thumbnails for a playlist without a chosen cover.
+    @std.Json(omit_empty: true) pub mosaic_urls: Option<Vec<str>>,
+    /// The playlists a mix draws from, in order.
+    @std.Json(omit_empty: true) pub source_ids: Option<Vec<str>>,
+}
+
+/// One entry of a playlist: a whole track, or one of its segments.
+@derive(Eq, Show, std.Json)
+pub struct PlaylistItem {
+    pub id: str,
+    pub playlist_id: str,
+    pub track_id: str,
+    pub segment_id: Option<str>,
+    pub sort_order: i64,
+    pub added_at: i64,
+}
+
+/// A `PlaylistItem` with what it points at.
+@derive(Eq, Show, std.Json)
+pub struct PlaylistItemWithDetails {
+    pub id: str,
+    pub playlist_id: str,
+    pub track_id: str,
+    pub segment_id: Option<str>,
+    pub sort_order: i64,
+    pub added_at: i64,
+    pub track: Track,
+    pub segment: Option<Segment>,
+}
+
+/// That a track or segment is in a playlist, and as which item.
+@derive(Eq, Show, std.Json)
+pub struct PlaylistMembership {
+    pub playlist_id: str,
+    pub item_id: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BatchPlaylistItemInput {
+    pub track_id: str,
+    pub segment_id: Option<str> = .None,
+}

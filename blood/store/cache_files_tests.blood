@@ -1,0 +1,146 @@
+namespace store
+
+priv service Announced {
+    fn updated() -> Vec<str>
+}
+
+priv fn note(seen: std.sync.Mutex<Vec<str>>, event: api.Event) {
+    if event is .TrackUpdated(id) { std.sync.Mutex.with(seen, |mut ids: Vec<str>| { ids.push(id.clone()) }) }
+}
+
+priv fn noted(seen: std.sync.Mutex<Vec<str>>) -> Vec<str> {
+    std.sync.Mutex.with(seen, |mut ids: Vec<str>| -> Vec<str> { ids.clone() })
+}
+
+/// Keeps the ids of the tracks announced as updated.
+priv layer Announcements: api.Events, Announced {
+    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn emit(event: api.Event) { note(seen, event) }
+    fn updated() -> Vec<str> { noted(seen) }
+}
+
+priv fn add_file(id: str, status: api.TrackStatus, file_path: Option<str>) needs { sql.Db } fails { sql.Error } {
+    let _ = create_track(api.NewTrack { id: id.clone(), source_type: .Youtube, source_uri: id.clone(), title: id.clone(), duration: 100.0, status, file_path: file_path.clone() })?
+}
+
+priv fn put(dir: str, names: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    for name in names { std.sys.write_text("$dir/$name", "bytes")? }
+}
+
+test "audio is found again after the library moved here from another machine" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        migrate()?
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer { let _ = (try std.r#test.TempDir.close(move dir)).ok() }
+        let audio: str = dir.join("audio")?
+        put(audio, ["yt_moved.opus", "notes.txt", "yt_here.mp3"])?
+        let here = resolve_abs_path("$audio/yt_here.mp3")?
+        add_file("moved", .Ready, .Some("C:\\OtherUser\\OldFolder\\data\\cache\\audio\\yt_moved.opus"))?
+        add_file("text", .Ready, .Some("/home/other/notes.txt"))?
+        add_file("lost", .Ready, .Some("/home/other/lost.mp3"))?
+        add_file("here", .Ready, .Some(here.clone()))?
+
+        assert heal_track_file_paths(audio)? == 1
+        assert get_tracks_batch(["moved"])?[0].file_path == .Some(resolve_abs_path("$audio/yt_moved.opus")?)
+        assert get_tracks_batch(["lost"])?[0].file_path == .Some("/home/other/lost.mp3")
+        assert get_tracks_batch(["here"])?[0].file_path == .Some(here.clone())
+        assert heal_track_file_paths(dir.join("nowhere")?)? == 0
+    }
+}
+
+test "interrupted downloads become errors that can be retried" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}), Announcements } {
+        migrate()?
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer { let _ = (try std.r#test.TempDir.close(move dir)).ok() }
+        let audio: str = dir.join("audio")?
+        put(audio, ["yt_1.opus.part", "yt_1", "yt_10.opus", "yt_done.opus"])?
+        add_file("yt_queued", .Queued, .None)?
+        add_file("yt_1", .Downloading, .None)?
+        add_file("yt_done", .Ready, .None)?
+
+        assert recover_incomplete_ingests(audio)? == 2
+
+        assert read_audio_dir_file_names(audio) == ["yt_10.opus", "yt_done.opus"]
+        for id in ["yt_queued", "yt_1"] {
+            let .Some(track) = get_track(id)? else { fail sql.Error.NotFound }
+            assert track.status == .Error
+            assert track.error_message == .Some("Tải bài hát bị gián đoạn do máy chủ khởi động lại. Vui lòng bấm Thử lại (Retry).")
+            assert Announced.updated().contains(id)
+        }
+        assert Announced.updated().len() == 2
+        assert recover_incomplete_ingests(audio)? == 0
+    }
+}
+
+test "the startup sweep deletes only what no track needs" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        migrate()?
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer { let _ = (try std.r#test.TempDir.close(move dir)).ok() }
+        let audio: str = dir.join("audio")?
+        let thumbs: str = dir.join("thumbs")?
+        put(audio, ["Played.opus", "played.opus.part", "Nhạc.mp3", "orphan.mp3", "old.ytdl", "half.opus.part"])?
+        put(thumbs, ["played.jpg", "orphan.jpg"])?
+        put("$audio/folder", [])?
+        add_file("played", .Ready, .Some("$audio/played.opus"))?
+        add_file("elsewhere", .Ready, .Some("/home/other/NHẠC.mp3"))?
+        add_file("half", .Error, .Some("$audio/half.opus.part"))?
+
+        assert sweep_startup_orphan_cache(audio, thumbs)? == []
+        assert read_audio_dir_file_names(audio) == ["Nhạc.mp3", "Played.opus"]
+        assert std.sys.Fs.exists("$audio/folder")?
+        assert read_audio_dir_file_names(thumbs) == ["played.jpg"]
+    }
+}
+
+test "the startup sweep keeps audio named like a track's file in another folder" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        migrate()?
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer { let _ = (try std.r#test.TempDir.close(move dir)).ok() }
+        let audio: str = dir.join("audio")?
+        let music: str = dir.join("music")?
+        put(audio, ["Song.mp3", "orphan.mp3"])?
+        put(music, ["song.mp3"])?
+        add_file("t", .Ready, .Some("$music/song.mp3"))?
+
+        assert sweep_startup_orphan_cache(audio, dir.join("thumbs")?)? == []
+        assert read_audio_dir_file_names(audio) == ["Song.mp3"]
+    }
+}
+
+test "the startup sweep keeps every file when the library is empty or can't be read" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer { let _ = (try std.r#test.TempDir.close(move dir)).ok() }
+        let audio: str = dir.join("audio")?
+        let thumbs: str = dir.join("thumbs")?
+        put(audio, ["song.m4a"])?
+        put(thumbs, ["song.jpg"])?
+
+        assert try { let _ = sweep_startup_orphan_cache(audio, thumbs)?; false } catch { sql.Error.Syntax { .. } => true, _ => ? }
+        migrate()?
+        assert sweep_startup_orphan_cache(audio, thumbs)? == []
+
+        assert read_audio_dir_file_names(audio) == ["song.m4a"]
+        assert read_audio_dir_file_names(thumbs) == ["song.jpg"]
+    }
+}
+
+test "deleting tracks deletes their cached files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer { let _ = (try std.r#test.TempDir.close(move dir)).ok() }
+        let audio: str = dir.join("audio")?
+        put(audio, ["a.opus", "a.opus.part", "ab.opus", "b.mp3", "c"])?
+        let ids: Set<str> = Set.new()
+        for id in ["a", "c"] { let _ = ids.insert(id.clone()) }
+        assert purge_tracks_cache_files_batch(audio, ids, read_audio_dir_file_names(audio)).is_empty()
+        assert read_audio_dir_file_names(audio) == ["ab.opus", "b.mp3"]
+        assert purge_track_cache_files(audio, " b ").is_empty()
+        assert purge_track_cache_files(audio, " ").is_empty()
+        assert read_audio_dir_file_names(audio) == ["ab.opus"]
+    }
+}

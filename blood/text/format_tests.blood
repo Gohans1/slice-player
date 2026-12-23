@@ -1,0 +1,29 @@
+namespace text
+
+test "format_time shows minutes, seconds and rounded tenths" {
+    assert format_time(0.0) == "00:00.0"
+    assert format_time(61.25) == "01:01.3"
+    assert format_time(59.95) == "01:00.0"
+    assert format_time(3600.0) == "60:00.0"
+}
+
+test "format_duration truncates to whole seconds" {
+    assert format_duration(0.0) == "0:00"
+    assert format_duration(59.999) == "0:59"
+    assert format_duration(754.0) == "12:34"
+}
+
+test "times that aren't times show as zero" {
+    assert format_time(-1.0) == "00:00.0"
+    assert format_time(std.f64.NAN) == "00:00.0"
+    assert format_duration(std.f64.INFINITY) == "0:00"
+}
+
+test "the default full segment spans the track, half a second at least" {
+    let segment = create_default_full_segment(api.Track { duration: 0.0, ..a_track("t") }, "Full Track")
+    assert segment.id == "fallback_t"
+    assert segment.end_time == 0.5
+    assert is_full_track_segment(.Some(segment.id.clone()))
+    assert is_full_track_segment(.None)
+    assert !is_full_track_segment(.Some("seg_1"))
+}

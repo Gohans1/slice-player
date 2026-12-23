@@ -1,0 +1,68 @@
+namespace text
+
+priv fn a_mix(id: str, move source_ids: Option<Vec<str>>) -> api.Playlist {
+    api.Playlist { is_mix: true, source_ids, ..a_playlist(id) }
+}
+
+priv fn mixes() -> Vec<api.Playlist> {
+    [a_playlist("a"), a_playlist("b"), a_playlist("c"), a_mix("mix", .Some(["a", "b"]))]
+}
+
+test "a view shows the changed playlist's items when it is that playlist or a mix of it" {
+    assert shows_items_of(.Some("a"), "a", mixes())
+    assert shows_items_of(.Some("mix"), "b", mixes())
+    assert !shows_items_of(.Some("mix"), "c", mixes())
+    assert !shows_items_of(.Some("a"), "b", mixes())
+    assert !shows_items_of(.None, "a", mixes())
+}
+
+test "a mix needs two playlists that aren't mixes" {
+    assert can_start_mix(mixes())
+    assert !can_start_mix([a_playlist("a"), a_mix("mix", .None)])
+}
+
+test "a mix is named after its first two playlists and counts the rest" {
+    assert default_mix_name(["Chill", "Gym"]) == "Chill + Gym"
+    assert default_mix_name(["Chill", "Gym", "Focus", "Rain"]) == "Chill + Gym + 2"
+}
+
+test "a mix name is cut at the server's 100 characters without splitting an emoji" {
+    let name = default_mix_name(["x".repeat(80), "y".repeat(80)])
+    assert name.len() == 100
+    // 99 units, then an emoji of two that doesn't fit
+    assert default_mix_name(["x".repeat(96), "🎵"]) == "x".repeat(96).concat(" + ")
+}
+
+priv fn a_child(id: str, parent_id: str) -> api.Playlist {
+    api.Playlist { parent_id: .Some(parent_id.clone()), ..a_playlist(id) }
+}
+
+test "children are listed beneath their parent, orphans last" {
+    let playlists = [a_child("orphan", "gone"), a_child("child", "root"), a_playlist("root"), a_mix("mix", .None)]
+    assert get_hierarchical_playlists(playlists, HierarchyOptions {}) == [
+        HierarchicalPlaylistItem { playlist: 2, is_child: false },
+        HierarchicalPlaylistItem { playlist: 1, is_child: true },
+        HierarchicalPlaylistItem { playlist: 3, is_child: false },
+        HierarchicalPlaylistItem { playlist: 0, is_child: true },
+    ]
+    assert get_hierarchical_playlists(playlists, HierarchyOptions { exclude_mixes: true }).len() == 3
+}
+
+priv fn thumbnails() -> Vec<str> {
+    ["a.jpg", "b.jpg", "c.jpg", "d.jpg"]
+}
+
+priv fn pictured(move cover_url: Option<str>, move mosaic_urls: Option<Vec<str>>) -> api.Playlist {
+    api.Playlist { cover_url, mosaic_urls, ..a_playlist("p") }
+}
+
+test "a chosen cover wins over the mosaic" {
+    assert resolve_playlist_cover(pictured(.Some("chosen.jpg"), .Some(thumbnails()))) == .Single { url: "chosen.jpg" }
+}
+
+test "four thumbnails make a mosaic, fewer show the first" {
+    assert resolve_playlist_cover(pictured(.None, .Some(thumbnails()))) == .Mosaic { urls: thumbnails() }
+    assert resolve_playlist_cover(pictured(.None, .Some(["a.jpg", "b.jpg"]))) == .Single { url: "a.jpg" }
+    assert resolve_playlist_cover(pictured(.None, .Some([]))) == .Empty
+    assert resolve_playlist_cover(a_playlist("p")) == .Empty
+}

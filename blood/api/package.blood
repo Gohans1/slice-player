@@ -1,0 +1,6 @@
+/// The library's data types and the `Events` service that announces changes to it
+/// (`namespace api`), shared by the engine and the interface.
+Package {
+    name: "api"
+    caps: []
+}

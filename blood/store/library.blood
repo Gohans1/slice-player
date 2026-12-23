@@ -1,0 +1,32 @@
+/// Opening, closing and replacing the library file. The database itself comes from
+/// `winsqlite.Open`:
+///
+/// ```blood
+/// store.create_parent_dir(path)?
+/// provide { winsqlite.Open(path, .{}) } {
+///     store.migrate()?
+///     // Files left behind are no reason not to start: report a failure and go on
+///     let swept = try store.sweep_startup_orphan_cache(audio_dir, thumbs_dir)
+///     store.recover_incomplete_ingests(audio_dir)?
+///     ..
+/// }
+/// ```
+namespace store
+
+/// SQLite creates the file but not the folder it goes in.
+pub fn create_parent_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent_in(std.path.host_flavor(), path) catch { NotFound {} => return }
+    std.sys.Fs.make_dir_all(parent)?
+}
+
+/// Closes the library and opens the one at `path` in its place, brought up to date. Between
+/// `winsqlite.Sqlite.close` and this, the file can be replaced.
+///
+/// The cached files still belong to the old library: run `sweep_startup_orphan_cache` and then
+/// `recover_incomplete_ingests` before anything downloads, as at startup.
+pub fn reopen(path: str) needs { winsqlite.Sqlite, sql.Db, std.sys.Fs } fails { winsqlite.Failure, sql.Error, std.sys.IoError } {
+    winsqlite.Sqlite.close()?
+    create_parent_dir(path)?
+    winsqlite.Sqlite.reopen(path)?
+    migrate()?
+}

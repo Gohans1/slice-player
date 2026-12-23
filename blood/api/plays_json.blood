@@ -1,0 +1,75 @@
+/// The JSON of plays, where a source is spread over `source_type` and `playlist_id`.
+namespace api
+
+@derive(std.Json)
+priv struct SourceFields {
+    priv source_type: str,
+    priv playlist_id: Option<str>,
+}
+
+@derive(std.Json)
+priv struct PlayFields {
+    priv track_id: str,
+    priv segment_id: Option<str>,
+    @std.Json(flatten: true) priv source: SourceFields,
+    priv via_home: bool,
+}
+
+priv fn source_fields(source: PlaySource) -> SourceFields {
+    SourceFields { source_type: source.source_type(), playlist_id: source.playlist_id() }
+}
+
+priv fn refused(at: u64, field: str, expected: str) -> std.json.Bad {
+    std.json.Bad { at, field: .Some(field.clone()), expected: expected.clone(), found: .Other }
+}
+
+/// The text at `key`, which must be there and not empty.
+priv fn text_member(value: std.json.Value, key: str, at: u64) -> str fails { std.json.Bad } {
+    let .Some(member) = value.get_view(key) else { fail refused(at, key, "str") }
+    let .Some(text) = member.as_str() else { fail refused(at, key, "str") }
+    if text.is_empty() { fail refused(at, key, "a non-empty str") }
+    text
+}
+
+/// `playlist_id` only counts, and only has to be right, for a playlist.
+priv fn source_of(value: std.json.Value, at: u64) -> PlaySource fails { std.json.Bad } {
+    let source_type = text_member(value, "source_type", at)?
+    let playlist_id: Option<str> = if source_type == "playlist" { .Some(text_member(value, "playlist_id", at)?) } else { .None }
+    let .Some(source) = PlaySource.from_parts(source_type, playlist_id) else { fail refused(at, "source_type", "a play source") }
+    source
+}
+
+impl std.Json for PlaySource {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json(source_fields(x), mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> PlaySource fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> PlaySource fails { std.json.Bad } {
+        let start = at
+        let value: std.json.Value = std.Json.from_json_at(bytes, mut at, depth)?
+        source_of(value, start)?
+    }
+    fn absent() -> PlaySource fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "PlaySource", found: .Missing } }
+}
+
+/// Reads what `POST /api/plays` takes: `segment_id` and `via_home` have to be there.
+impl std.Json for PlayRecord {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let fields = PlayFields { track_id: x.track_id.clone(), segment_id: x.segment_id.clone(), source: source_fields(x.source), via_home: x.via_home }
+        std.Json.to_json(fields, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> PlayRecord fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> PlayRecord fails { std.json.Bad } {
+        let start = at
+        let value: std.json.Value = std.Json.from_json_at(bytes, mut at, depth)?
+        let segment_id: Option<str> = match value.get_view("segment_id") {
+            .Some(.Null) => .None,
+            .Some(.Str { value: id }) => .Some(id.clone()),
+            _ => fail refused(start, "segment_id", "str or null"),
+        }
+        let via_home: bool = match value.get_view("via_home") {
+            .Some(.Bool { value: is_from_home }) => is_from_home,
+            _ => fail refused(start, "via_home", "bool"),
+        }
+        PlayRecord { track_id: text_member(value, "track_id", start)?, segment_id, source: source_of(value, start)?, via_home }
+    }
+    fn absent() -> PlayRecord fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "PlayRecord", found: .Missing } }
+}

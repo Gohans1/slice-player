@@ -1,0 +1,210 @@
+namespace text
+
+/// A song playing from its start: playback reports where it is every 100 ms by the clock, and
+/// the counter is told each time.
+priv struct Playback {
+    time: f64,
+    at: f64,
+    counted: u64,
+    counter: ListenCounter,
+}
+
+priv fn start_playing(length: f64) -> Playback {
+    Playback { time: 0.0, at: 0.0, counted: 0, counter: create_listen_counter(length, 0.0, 0.0) }
+}
+
+priv fn report(mut p: Playback) {
+    if p.counter.tick(p.time, p.at) { p.counted += 1 }
+}
+
+priv fn play(mut p: Playback, seconds: f64) {
+    for _ in 0..(seconds * 10.0).round().to_u64() {
+        p.time += 0.1
+        p.at += 100.0
+        report(mut p)
+    }
+}
+
+/// Still reporting, but stuck where it is, waiting for the stream.
+priv fn stall(mut p: Playback, seconds: f64) {
+    for _ in 0..(seconds * 10.0).round().to_u64() {
+        p.at += 100.0
+        report(mut p)
+    }
+}
+
+priv fn seek_to(mut p: Playback, to: f64) {
+    p.time = to
+    p.at += 100.0
+    report(mut p)
+}
+
+test "a play counts once half the song, or 4 minutes of it, has been heard" {
+    assert play_threshold(30.0) == .None
+    assert play_threshold(12.0) == .None
+    assert play_threshold(100.0) == .Some(50.0)
+    assert play_threshold(600.0) == .Some(240.0)
+}
+
+test "a play is counted once, when half the song has been heard" {
+    let song = start_playing(100.0)
+    play(mut song, 49.5)
+    assert song.counted == 0
+    play(mut song, 1.0)
+    play(mut song, 40.0)
+    assert song.counted == 1
+}
+
+test "seeking is not listening, however short the steps" {
+    let song = start_playing(100.0)
+    play(mut song, 10.0)
+    // Thirty presses of a 1.6 s seek step, then a jump to near the end
+    for _ in 0..30 { seek_to(mut song, song.time + 1.6) }
+    seek_to(mut song, 95.0)
+    play(mut song, 5.0)
+    assert song.counted == 0
+    // What is heard after going back counts
+    seek_to(mut song, 0.0)
+    play(mut song, 35.0)
+    assert song.counted == 1
+}
+
+test "a pause, and a seek made during it, are left out" {
+    let song = start_playing(100.0)
+    play(mut song, 10.0)
+    song.at += 60_000.0
+    song.time = 70.0
+    song.counter.resume_from(song.time, song.at)
+    play(mut song, 25.0)
+    assert song.counted == 0
+    play(mut song, 16.0)
+    assert song.counted == 1
+}
+
+test "the time playback stalled is left out" {
+    let song = start_playing(100.0)
+    play(mut song, 30.0)
+    stall(mut song, 30.0)
+    play(mut song, 19.0)
+    assert song.counted == 0
+    play(mut song, 2.0)
+    assert song.counted == 1
+}
+
+priv fn decibels(gain: f64) -> f64 {
+    20.0 * std.f64.log10(gain)
+}
+
+priv fn near(value: f64, expected: f64) -> bool {
+    value - expected < 0.000005 && expected - value < 0.000005
+}
+
+test "Sound Check turns a loud song down to -14 LUFS, whatever its peak" {
+    assert near(decibels(sound_check_gain(.Some(-9.0), .Some(0.4))), -5.0)
+    assert near(decibels(sound_check_gain(.Some(-13.0), .Some(1.5))), -1.0)
+}
+
+test "Sound Check raises a quiet song only as far as its peak leaves room" {
+    assert near(decibels(sound_check_gain(.Some(-17.0), .Some(-10.0))), 3.0)
+    // Spotify's example: a -20 LUFS song peaking at -5 dB is raised to -16 LUFS, not -14
+    assert near(decibels(sound_check_gain(.Some(-20.0), .Some(-5.0))), 4.0)
+    assert sound_check_gain(.Some(-16.0), .Some(-0.5)) == 1.0
+}
+
+test "Sound Check leaves a song not measured yet as it is" {
+    assert sound_check_gain(.None, .None) == 1.0
+    assert sound_check_gain(.Some(-9.0), .None) == 1.0
+}
+
+priv fn shifts_of_five_rows(dragged: Option<u64>, over: Option<u64>) -> Vec<f64> {
+    let shifts: Vec<f64> = []
+    for index in 0..5 { shifts.push(drag_shift(index, dragged, over, 54.0)) }
+    shifts
+}
+
+test "dragging a row up slides the rows it passes down a place" {
+    assert shifts_of_five_rows(.Some(3), .Some(1)) == [0.0, 54.0, 54.0, -108.0, 0.0]
+}
+
+test "dragging a row down slides the rows it passes up a place" {
+    assert shifts_of_five_rows(.Some(1), .Some(3)) == [0.0, 108.0, -54.0, -54.0, 0.0]
+}
+
+test "no row moves until the dragged one is over another" {
+    assert shifts_of_five_rows(.None, .None) == [0.0, 0.0, 0.0, 0.0, 0.0]
+    assert shifts_of_five_rows(.Some(2), .None) == [0.0, 0.0, 0.0, 0.0, 0.0]
+    assert shifts_of_five_rows(.Some(2), .Some(2)) == [0.0, 0.0, 0.0, 0.0, 0.0]
+}
+
+priv fn queued_items() -> Vec<api.PlaylistItemWithDetails> {
+    [an_item("pi_1", a_track("t_1")), an_item("pi_2", a_track("t_1")), a_slice_item("pi_3", "seg_1", a_track("t_2"))]
+}
+
+priv fn whole_track(queued: str) -> ActivePlayback {
+    ActivePlayback {
+        queue_item_id: .Some(queued.clone()),
+        track_id: .Some("t_1"),
+        segment_id: .Some("fallback_t_1"),
+        is_fallback_segment: .Some(true),
+    }
+}
+
+test "the queue entry lights its own row of a song listed twice, else the first" {
+    assert find_active_playlist_item_index(queued_items(), whole_track("pi_2")) == .Some(1)
+    assert find_active_playlist_item_index(queued_items(), whole_track("pi_unknown")) == .Some(0)
+}
+
+test "a slice lights the row carrying it, and nothing lights when nothing matches" {
+    let slice = ActivePlayback { track_id: .Some("t_2"), segment_id: .Some("seg_1"), is_fallback_segment: .Some(false) }
+    assert find_active_playlist_item_index(queued_items(), slice) == .Some(2)
+    let unknown = ActivePlayback { track_id: .Some("t_999"), segment_id: .Some("seg_999"), is_fallback_segment: .Some(false) }
+    assert find_active_playlist_item_index(queued_items(), unknown) == .None
+}
+
+test "the whole song playing lights its own row, not an earlier slice of it" {
+    let items = [a_slice_item("pi_1", "seg_1", a_track("t_1")), an_item("pi_2", a_track("t_1"))]
+    assert find_active_playlist_item_index(items, playing("fallback_t_1", true)) == .Some(1)
+}
+
+priv fn a_mix_track(id: str) -> MixedItem {
+    MixedItem { id: id.clone(), track: a_track("t_1"), kind: .Track }
+}
+
+priv fn a_mix_slice(id: str) -> MixedItem {
+    MixedItem { id: id.clone(), track: a_track("t_1"), kind: .Slice { segment: a_segment("seg_1", "t_1") } }
+}
+
+priv fn playing(segment: str, fallback: bool) -> ActivePlayback {
+    ActivePlayback { track_id: .Some("t_1"), segment_id: .Some(segment.clone()), is_fallback_segment: .Some(fallback) }
+}
+
+test "the Mix page lights the slice playing, and the track row only for the whole track" {
+    let rows = [a_mix_track("m_1"), a_mix_slice("m_2")]
+    assert find_active_mixed_item_index(rows, playing("seg_1", false)) == .Some(1)
+    assert find_active_mixed_item_index(rows, playing("fallback_t_1", true)) == .Some(0)
+    assert find_active_mixed_item_index(rows, playing("seg_other", false)) == .None
+}
+
+test "on the Mix page the whole song playing passes over a slice row listed first" {
+    let rows = [a_mix_slice("m_1"), a_mix_track("m_2")]
+    assert find_active_mixed_item_index(rows, playing("fallback_t_1", true)) == .Some(1)
+}
+
+priv fn a_slice_row(id: str, segment_id: str) -> SliceItem {
+    SliceItem { id: id.clone(), segment: a_segment(segment_id, "t"), track: a_track("t") }
+}
+
+test "the Slices page lights the slice by its id" {
+    let rows = [a_slice_row("s1", "seg_1"), a_slice_row("s2", "seg_2")]
+    assert find_active_slice_item_index(rows, .Some("seg_2")) == .Some(1)
+    assert find_active_slice_item_index(rows, .Some("seg_none")) == .None
+    assert find_active_slice_item_index(rows, .None) == .None
+}
+
+test "the Tracks page lights the track only while the whole of it plays" {
+    let rows = [a_track("t_1"), a_track("t_2")]
+    assert find_active_track_index(rows, .Some("t_2"), .Some(true)) == .Some(1)
+    assert find_active_track_index(rows, .Some("t_2"), .Some(false)) == .None
+    assert find_active_track_index(rows, .Some("t_99"), .Some(true)) == .None
+    assert find_active_track_index(rows, .None, .Some(true)) == .None
+}

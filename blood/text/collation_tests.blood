@@ -1,0 +1,40 @@
+namespace text
+
+/// `letters` sorted by `locale_compare` under `collation`, space-joined.
+priv fn sorted_letters(letters: str, collation: Collation) -> str {
+    let words = letters.split_whitespace()
+    words.sort_by { a, b => locale_compare(collation, a, b) }
+    std.text.join(words, " ")
+}
+
+test "Vietnamese collation orders tones and vowel letters as the browser does" {
+    // The expected order is Intl.Collator("vi")'s (ICU 78)
+    assert sorted_letters("Ă a â ă b đ d e ê à ả ã á ạ", .Vietnamese) == "a à ả ã á ạ ă Ă â b d đ e ê"
+}
+
+test "root collation orders accented letters by their accent only among equals" {
+    // The expected order is Intl.Collator("en")'s (ICU 78)
+    assert sorted_letters("Ă a â ă b đ d e ê à ả ã á ạ", .Root) == "a á à ă Ă â ã ả ạ b d đ e ê"
+}
+
+test "a mark behind one of its own class joins no contraction" {
+    // ă is a letter after a, but here the diaeresis keeps the breve from the a
+    assert locale_compare(.Vietnamese, "a\u{308}\u{306}", "az") == .Less
+    assert locale_compare(.Vietnamese, "a\u{306}\u{308}", "az") == .Greater
+}
+
+test "composed and decomposed spellings of a title compare equal" {
+    assert locale_compare(.Vietnamese, "Việt Nam", "Vie\u{323}\u{302}t Nam") == .Equal
+    assert locale_compare(.Root, "Việt Nam", "Vie\u{302}\u{323}t Nam") == .Equal
+}
+
+test "collation puts emoji, Japanese and Chinese titles in the browser's order" {
+    assert sorted_letters("夜 abc 🎵 アイ あい 한글 2 10", .Root) == "🎵 10 2 abc 한글 あい アイ 夜"
+}
+
+test "Collation.of picks Vietnamese for its locales only" {
+    assert Collation.of("vi") == .Vietnamese
+    assert Collation.of("vi-VN") == .Vietnamese
+    assert Collation.of("en-US") == .Root
+    assert Collation.of("") == .Root
+}

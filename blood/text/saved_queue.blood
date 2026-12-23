@@ -1,0 +1,252 @@
+/// The queue as it outlives the program (`savedQueue`): the songs, where they play from and how
+/// far into the current one. Saved by ids, so the songs and slices are the library's own again
+/// on the way back.
+namespace text
+
+/// The song shelves of the Home page.
+@derive(Copy, Eq, Show)
+pub enum HomeShelf { HeavyRotation, RecentlyAdded }
+
+/// What started the queue: the player bar names it and its plays are credited by it.
+@derive(Eq, Show)
+pub enum QueueOrigin {
+    /// The matches of a search, `count` of them.
+    Search { query: str, count: Option<u64> },
+    Playlist { from_home: bool },
+    System { from_home: bool },
+    Home { shelf: HomeShelf },
+}
+
+/// Where a queued song came from, which its play is credited to.
+@derive(Eq, Show)
+pub struct QueueSource {
+    pub source: api.PlaySource,
+    pub via_home: bool,
+}
+
+@derive(Eq, Show)
+pub struct QueueItem {
+    pub queue_item_id: Option<str> = .None,
+    pub track: api.Track,
+    pub segment: api.Segment,
+    /// Added with Play Next or Play Later.
+    pub user_queued: bool = false,
+    pub source: Option<QueueSource> = .None,
+}
+
+/// What of the player's state is saved.
+pub struct QueueState {
+    pub playback_mode: PlaybackMode = .Mixed,
+    pub queue_origin: Option<QueueOrigin> = .None,
+    pub active_playlist_playing_id: Option<str> = .None,
+    pub is_shuffle: bool = false,
+    pub is_loop_queue: bool = false,
+    pub is_loop_track: bool = false,
+    pub queue: Vec<QueueItem> = [],
+    pub active_playlist_original_queue: Vec<QueueItem> = [],
+    /// The current song's place in `queue`.
+    pub queue_index: Option<u64> = .None,
+    /// Seconds into the current song's file.
+    pub current_time: f64 = 0.0,
+}
+
+// The JSON is the one the old client kept under `slice_player_queue`, so what it saved is read
+
+@derive(std.Json)
+priv struct SavedSource {
+    source_type: str = "",
+    playlist_id: Option<str> = .None,
+    via_home: bool = false,
+}
+
+@derive(std.Json)
+priv struct SavedEntry {
+    @std.Json(omit_empty: true) id: Option<str> = .None,
+    @std.Json(rename: "trackId") track_id: str = "",
+    @std.Json(rename: "segmentId") segment_id: str = "",
+    @std.Json(rename: "userQueued") user_queued: bool = false,
+    @std.Json(omit_empty: true) source: Option<SavedSource> = .None,
+}
+
+@derive(std.Json)
+priv struct SavedOrigin {
+    @std.Json(rename: "type") kind: str = "",
+    @std.Json(omit_empty: true) query: Option<str> = .None,
+    @std.Json(omit_empty: true) count: Option<u64> = .None,
+    @std.Json(omit_empty: true) shelf: Option<str> = .None,
+    @std.Json(rename: "fromHome") from_home: bool = false,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SavedQueue {
+    playback_mode: str = "mixed",
+    queue_origin: Option<SavedOrigin> = .None,
+    active_playlist_playing_id: Option<str> = .None,
+    is_shuffle: bool = false,
+    is_loop_queue: bool = false,
+    is_loop_track: bool = false,
+    queue: Vec<SavedEntry>,
+    active_playlist_original_queue: Vec<SavedEntry> = [],
+    /// -1 for no current song.
+    queue_index: i64 = -1,
+    current_time: f64 = 0.0,
+}
+
+priv fn saved_source(from: QueueSource) -> SavedSource {
+    SavedSource { source_type: from.source.source_type(), playlist_id: from.source.playlist_id(), via_home: from.via_home }
+}
+
+priv fn source_of(saved: SavedSource) -> Option<QueueSource> {
+    let source = api.PlaySource.from_parts(saved.source_type, saved.playlist_id) ?? return .None
+    .Some(QueueSource { source, via_home: saved.via_home })
+}
+
+priv fn saved_origin(origin: QueueOrigin) -> SavedOrigin {
+    match origin {
+        .Search { query, count } => SavedOrigin { kind: "search", query: .Some(query.clone()), count },
+        .Playlist { from_home } => SavedOrigin { kind: "playlist", from_home },
+        .System { from_home } => SavedOrigin { kind: "system", from_home },
+        .Home { shelf } => SavedOrigin {
+            kind: "home",
+            shelf: .Some(match shelf { .HeavyRotation => "heavy_rotation", .RecentlyAdded => "recently_added" }),
+            from_home: true,
+        },
+    }
+}
+
+priv fn origin_of(saved: SavedOrigin) -> Option<QueueOrigin> {
+    match saved.kind {
+        "search" => .Some(.Search { query: saved.query.clone() ?? "", count: saved.count }),
+        "playlist" => .Some(.Playlist { from_home: saved.from_home }),
+        "system" => .Some(.System { from_home: saved.from_home }),
+        "home" => match saved.shelf.clone() ?? "" {
+            "heavy_rotation" => .Some(.Home { shelf: .HeavyRotation }),
+            "recently_added" => .Some(.Home { shelf: .RecentlyAdded }),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn saved_entries(items: [QueueItem]) -> Vec<SavedEntry> {
+    let entries = Vec.with_capacity<SavedEntry>(items.len())
+    for item in items {
+        entries.push(SavedEntry {
+            id: item.queue_item_id.clone(),
+            track_id: item.track.id.clone(),
+            segment_id: item.segment.id.clone(),
+            user_queued: item.user_queued,
+            source: if item.source is .Some(from) { .Some(saved_source(from)) } else { .None },
+        })
+    }
+    entries
+}
+
+/// The text to keep for `load_saved_queue`.
+pub fn save_queue(state: QueueState) -> str {
+    std.json.encode(SavedQueue {
+        playback_mode: match state.playback_mode {
+            .Mixed => "mixed",
+            .SlicesOnly => "slices_only",
+            .OriginalOnly => "original_only",
+        },
+        queue_origin: if state.queue_origin is .Some(origin) { .Some(saved_origin(origin)) } else { .None },
+        active_playlist_playing_id: state.active_playlist_playing_id.clone(),
+        is_shuffle: state.is_shuffle,
+        is_loop_queue: state.is_loop_queue,
+        is_loop_track: state.is_loop_track,
+        queue: saved_entries(state.queue),
+        active_playlist_original_queue: saved_entries(state.active_playlist_original_queue),
+        queue_index: if state.queue_index is .Some(at) { at.to_i64() } else { -1 },
+        current_time: state.current_time,
+    })
+}
+
+/// The library's songs that can play and its slices, each by id.
+priv struct Library {
+    songs: std.Map<str, api.Track>,
+    slices: std.Map<str, api.Segment>,
+}
+
+/// The entry as a queued song, `None` when its song or slice is gone or can't play.
+priv fn queued_item(entry: SavedEntry, library: Library, full_track_name: str) -> Option<QueueItem> {
+    let track = library.songs.lookup(entry.track_id) ?? return .None
+    let segment = if entry.segment_id.starts_with("fallback_") {
+        create_default_full_segment(track, full_track_name)
+    } else {
+        library.slices.lookup(entry.segment_id) ?? return .None
+    }
+    .Some(QueueItem {
+        queue_item_id: entry.id.clone(),
+        track,
+        segment,
+        user_queued: entry.user_queued,
+        source: if entry.user_queued && entry.source is .Some(from) { source_of(from) } else { .None },
+    })
+}
+
+priv fn restored_items(entries: [SavedEntry], library: Library, full_track_name: str) -> Vec<QueueItem> {
+    let items: Vec<QueueItem> = []
+    for entry in entries {
+        if queued_item(entry, library, full_track_name) is .Some(item) { items.push(item) }
+    }
+    items
+}
+
+/// The queue saved as `json` over the library as it is now, `None` when it can't be read or none
+/// of its songs is left. Songs and slices deleted since are left out; when the current song is
+/// gone the next one left starts from its beginning. The saved time holds only if it still
+/// falls inside the slice. `full_track_name` is the `table.fullTrack` message.
+pub fn load_saved_queue(json: str, tracks: [api.Track], segments: [api.Segment], full_track_name: str) -> Option<QueueState> {
+    let .Ok(saved) = try std.json.decode<SavedQueue>(json) else { return .None }
+    let library = Library { songs: std.Map.new<str, api.Track>(), slices: std.Map.new<str, api.Segment>() }
+    for track in tracks {
+        if track.status == .Ready && track.duration > 0.0 { library.songs.insert(track.id.clone(), track.clone()) }
+    }
+    for segment in segments { library.slices.insert(segment.id.clone(), segment.clone()) }
+
+    let left_at: Option<u64> = if saved.queue_index >= 0 { .Some(saved.queue_index.to_u64()) } else { .None }
+    let queue: Vec<QueueItem> = []
+    let current: Option<u64> = .None
+    let same_song = false
+    for i in 0..saved.queue.len() {
+        if queued_item(saved.queue[i], library, full_track_name) is .Some(item) {
+            if current is .None && left_at is .Some(at) && i >= at {
+                current = .Some(queue.len())
+                same_song = i == at
+            }
+            queue.push(item)
+        }
+    }
+    if queue.len() == 0 { return .None }
+    // The current song and every one after it are gone: the last one left is current
+    if current is .None && left_at is .Some(_) { current = .Some(queue.len() - 1) }
+
+    let current_time = if current is .Some(at) {
+        let start = queue[at].segment.start_time
+        if same_song && saved.current_time >= start && saved.current_time < queue[at].segment.end_time {
+            saved.current_time
+        } else {
+            start
+        }
+    } else {
+        0.0
+    }
+    .Some(QueueState {
+        playback_mode: match saved.playback_mode {
+            "slices_only" => .SlicesOnly,
+            "original_only" => .OriginalOnly,
+            _ => .Mixed,
+        },
+        queue_origin: if saved.queue_origin is .Some(origin) { origin_of(origin) } else { .None },
+        active_playlist_playing_id: saved.active_playlist_playing_id.clone(),
+        is_shuffle: saved.is_shuffle,
+        is_loop_queue: saved.is_loop_queue,
+        is_loop_track: saved.is_loop_track,
+        queue,
+        active_playlist_original_queue: restored_items(saved.active_playlist_original_queue, library, full_track_name),
+        queue_index: current,
+        current_time,
+    })
+}

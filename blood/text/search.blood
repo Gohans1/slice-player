@@ -1,0 +1,196 @@
+/// Accent-insensitive, ranked, multi-word search over titles, artists and slice names.
+namespace text
+
+/// The fields `search_items` reads from an item, `""` for one it lacks.
+pub struct SearchableFields {
+    pub title: str = "",
+    pub artist: str = "",
+    pub segment_name: str = "",
+    pub created_at: i64 = 0,
+}
+
+/// `s` as searches compare it: compatibility forms decomposed, invisible characters and accents
+/// dropped, typographic quotes and dashes and `đ` made plain, lowercased and trimmed.
+pub fn normalize_vi(s: str) -> str {
+    let folded = std.text.with_capacity(s.len())
+    for c in nfkd(s).points {
+        match c {
+            0x200B | 0x200C | 0x200D | 0xFEFF => {}
+            0x2019 | 0x2018 | 0x2BC | 0x2032 | 0x60 => std.text.push_scalar(mut folded, 0x27),
+            0x2013 | 0x2014 | 0x2212 => std.text.push_scalar(mut folded, 0x2D),
+            0x24 => std.text.push_scalar(mut folded, 0x73),
+            0x111 | 0x110 | 0xD0 => std.text.push_scalar(mut folded, 0x64),
+            _ => if c < 0x300 || c > 0x36F { std.text.push_scalar(mut folded, c) }
+        }
+    }
+    trim(to_lower_case(folded))
+}
+
+/// The words of `s` after normalizing, punctuation taken as a separator.
+pub fn to_canonical_words(s: str) -> Vec<str> {
+    runs(normalize_vi(s), false)
+}
+
+/// The words a query asks for. A query of punctuation alone is searched for as written.
+pub fn tokenize_query(query: str) -> Vec<str> {
+    if trim(query).len() == 0 { return [] }
+    let words = to_canonical_words(query)
+    if words.len() > 0 { words } else { runs(normalize_vi(query), true) }
+}
+
+/// A field's text broken up for matching. `compact` is its words run together, and a match
+/// there counts only from one of `word_starts`, so "the" doesn't match "Hit Here".
+priv struct PreparedField {
+    canonical_text: str,
+    words: Vec<str>,
+    compact: str,
+    word_starts: Vec<u64>,
+}
+
+priv fn prepare_field(text: str) -> PreparedField {
+    let words = to_canonical_words(text)
+    let compact = ""
+    let word_starts: Vec<u64> = []
+    for word in words {
+        word_starts.push(compact.len())
+        compact.push(word)
+    }
+    PreparedField { canonical_text: std.text.join(words, " "), words, compact, word_starts }
+}
+
+priv const PREPARED_FIELD_LIMIT: u64 = 20_000
+
+/// Prepared fields by their text: the same titles are searched at every keystroke. Keep one
+/// for as long as searching goes on.
+pub struct SearchCache {
+    priv positions: std.Map<str, u64>,
+    priv fields: Vec<PreparedField>,
+}
+
+pub fn SearchCache.new() -> SearchCache {
+    SearchCache { positions: std.Map.new<str, u64>(), fields: [] }
+}
+
+/// The position in `cache.fields` of `text` prepared.
+priv fn prepared(mut cache: SearchCache, text: str) -> u64 {
+    cache.positions.get(text) ?? {
+        let at = cache.fields.len()
+        cache.fields.push(prepare_field(text))
+        cache.positions.insert(text.clone(), at)
+        at
+    }
+}
+
+@derive(Copy)
+priv enum TokenMatch { Missing, Exact, Prefix, WordStart, Inside }
+
+priv fn match_token(token: str, token_compact: str, field: PreparedField) -> TokenMatch {
+    if field.compact.len() == 0 { return .Missing }
+    if field.compact == token_compact || field.canonical_text == token { return .Exact }
+    if field.canonical_text.contains(token) {
+        if field.canonical_text.starts_with(token) { return .Prefix }
+        for word in field.words {
+            if word.starts_with(token) { return .WordStart }
+        }
+        return .Inside
+    }
+    if token_compact.len() == 0 { return .Missing }
+    let from: u64 = 0
+    loop {
+        let at = field.compact.find_from(token_compact, from) ?? return .Missing
+        if at == 0 { return .Prefix }
+        if field.word_starts.contains(at) { return .WordStart }
+        from = at + 1
+    }
+}
+
+/// What a match of a word is worth, by the field it is in.
+priv fn worth(found: TokenMatch, exact: u64, prefix: u64, word_start: u64, inside: u64) -> u64 {
+    match found {
+        .Missing => 0,
+        .Exact => exact,
+        .Prefix => prefix,
+        .WordStart => word_start,
+        .Inside => inside,
+    }
+}
+
+/// What the whole query is worth against the start of a title or artist.
+priv fn leading(field: PreparedField, canonical: str, compact: str, same: u64, start: u64, compact_start: u64) -> u64 {
+    if compact.len() > 0 && field.compact == compact {
+        same
+    } else if canonical.len() > 0 && field.canonical_text.starts_with(canonical) {
+        start
+    } else if compact.len() > 0 && field.compact.starts_with(compact) {
+        compact_start
+    } else {
+        0
+    }
+}
+
+/// What the query's words are worth in an item's fields, `None` unless every word is in one.
+priv fn words_score(tokens: [str], compact_tokens: [str], title: PreparedField, artist: PreparedField, segment: PreparedField) -> Option<u64> {
+    let score: u64 = 0
+    for t in 0..tokens.len() {
+        let found = worth(match_token(tokens[t], compact_tokens[t], title), 200, 120, 80, 40)
+            + worth(match_token(tokens[t], compact_tokens[t], artist), 180, 100, 70, 30)
+            + worth(match_token(tokens[t], compact_tokens[t], segment), 150, 90, 60, 20)
+        if found == 0 { return .None }
+        score += found
+    }
+    .Some(score)
+}
+
+@derive(Copy)
+priv struct Scored {
+    index: u64,
+    score: u64,
+    created_at: i64,
+}
+
+/// The positions of the `items` every word of `query` matches, best first and newer first among
+/// equals. A query without words keeps every item in its order.
+pub fn search_items<T: ?Discard>(mut cache: SearchCache, items: [T], query: str, fields: T -> SearchableFields) -> Vec<u64> {
+    let tokens = tokenize_query(query)
+    if tokens.len() == 0 {
+        let all = Vec.with_capacity<u64>(items.len())
+        for i in 0..items.len() { all.push(i) }
+        return all
+    }
+    let query_words = to_canonical_words(query)
+    let compact_query = std.text.join(query_words, "")
+    let canonical_query = std.text.join(query_words, " ")
+    let compact_tokens: Vec<str> = []
+    for token in tokens { compact_tokens.push(std.text.join(to_canonical_words(token), "")) }
+
+    let scored: Vec<Scored> = []
+    for i in 0..items.len() {
+        let item = fields(items[i])
+        // Cleared only between items, so the positions of this one's fields stay good
+        if cache.fields.len() + 3 > PREPARED_FIELD_LIMIT {
+            cache.positions.clear()
+            cache.fields.clear()
+        }
+        let title = prepared(mut cache, item.title)
+        let artist = prepared(mut cache, item.artist)
+        let segment = prepared(mut cache, item.segment_name)
+
+        let words = words_score(tokens, compact_tokens, cache.fields[title], cache.fields[artist], cache.fields[segment])
+        if words is .Some(found) {
+            let lead = leading(cache.fields[title], canonical_query, compact_query, 1000, 500, 400)
+                + leading(cache.fields[artist], canonical_query, compact_query, 800, 450, 350)
+            scored.push(Scored { index: i, score: lead + found, created_at: item.created_at })
+        }
+    }
+    scored.sort_by { a, b => b.score.cmp(a.score).then(b.created_at.cmp(a.created_at)) }
+    let order = Vec.with_capacity<u64>(scored.len())
+    for s in scored { order.push(s.index) }
+    order
+}
+
+/// `search_items` over tracks' titles and artists.
+pub fn filter_tracks(mut cache: SearchCache, tracks: [api.Track], query: str) -> Vec<u64> {
+    search_items(mut cache, tracks, query, { (track: api.Track) -> SearchableFields =>
+        SearchableFields { title: track.title.clone(), artist: track.artist.clone(), created_at: track.created_at ?? 0 }
+    })
+}

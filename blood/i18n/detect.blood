@@ -1,0 +1,62 @@
+namespace i18n
+
+/// Where the old app keeps the chosen language (`localStorage`).
+pub const STORAGE_KEY: str = "slice-player-lang"
+
+/// The language in force: the tag the old app held as `i18n.language`, which is what it saved
+/// under `STORAGE_KEY`, and the locale that tag stands for.
+pub struct Language {
+    pub code: str,
+    pub locale: Locale,
+}
+
+pub fn Language.of(code: str) -> Language { Language { code: code.clone(), locale: Locale.of(code) } }
+
+/// The first of the saved choice and the system's preferred languages that the interface is
+/// written in, else English (i18next-browser-languagedetector, order `localStorage`, `navigator`).
+pub fn detect(stored: Option<str>, languages: [str]) -> Language {
+    if stored is .Some(code) {
+        if supported(code) is .Some(language) { return language }
+    }
+    for code in languages {
+        if supported(code) is .Some(language) { return language }
+    }
+    Language.of("en")
+}
+
+priv fn supported(code: str) -> Option<Language> {
+    let tag = canonical_tag(code)
+    if language_of(tag) is .Some(_) { .Some(Language.of(tag)) } else { .None }
+}
+
+// `Intl.getCanonicalLocales` casing, which i18next applies to codes that have a `-`; a code it
+// cannot read is left as it is
+priv fn canonical_tag(code: str) -> str {
+    let parts = code.split("-")
+    if parts.len() < 2 || !parts.all({ part => is_subtag(part) }) { return code.clone() }
+    let tag = std.text.ascii_lower_str(parts[0])
+    let extension = false
+    for i in 1..parts.len() {
+        let part = std.text.ascii_lower_str(parts[i])
+        tag.push("-")
+        extension = extension || part.len() == 1
+        if !extension && part.len() == 2 {
+            tag.push(std.text.ascii_upper_str(part))
+        } else if !extension && part.len() == 4 {
+            tag.push(std.text.ascii_upper_str(part[0..1].clone()))
+            tag.push(part[1..4].clone())
+        } else {
+            tag.push(part)
+        }
+    }
+    tag
+}
+
+priv fn is_subtag(part: str) -> bool {
+    if part.is_empty() || part.len() > 8 { return false }
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        if !(std.text.is_ascii_upper(b) || std.text.is_ascii_lower(b) || (b >= '0' && b <= '9')) { return false }
+    }
+    true
+}

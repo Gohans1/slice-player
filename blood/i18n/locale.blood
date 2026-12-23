@@ -1,0 +1,48 @@
+namespace i18n
+
+/// The languages the interface is written in.
+@derive(Copy, Eq, Show)
+pub enum Lang { En, Vi }
+
+/// How `Intl.NumberFormat` writes the integers of a locale.
+@derive(Copy, Eq, Show)
+pub enum DigitStyle { Comma, Period, Apostrophe, Space, NarrowSpace, Indian }
+
+/// What writing a message takes: its language, and the number and list style of the full
+/// language tag (`en-IN` groups digits unlike `en-US`).
+@derive(Copy)
+pub struct Locale {
+    pub lang: Lang,
+    priv digits: DigitStyle,
+    priv serial_comma: bool,
+}
+
+/// The locale of a language tag such as `vi-VN` or `en-Latn-DE`. A language the interface is
+/// not written in reads as English.
+pub fn Locale.of(tag: str) -> Locale {
+    let lang = language_of(tag) ?? .En
+    match lang {
+        .Vi => Locale { lang, digits: .Period, serial_comma: false },
+        .En => {
+            let territory = territory_of(tag)
+            Locale { lang, digits: english_digits(territory), serial_comma: english_serial_comma(territory) }
+        }
+    }
+}
+
+priv fn subtags(tag: str) -> Vec<str> { tag.replace("_", "-").split("-") }
+
+priv fn language_of(tag: str) -> Option<Lang> {
+    match subtags(tag)[0].clone() {
+        "en" => .Some(.En),
+        "vi" => .Some(.Vi),
+        _ => .None,
+    }
+}
+
+// The region subtag: two letters or three digits right after the language. `Intl` has no data
+// under a script, so `en-Latn-IN` writes like plain `en`.
+priv fn territory_of(tag: str) -> str {
+    let parts = subtags(tag)
+    if parts.len() > 1 && parts[1].len() >= 2 && parts[1].len() <= 3 { std.text.ascii_upper_str(parts[1]) } else { "" }
+}

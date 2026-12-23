@@ -1,0 +1,76 @@
+/// The Home page's shelves from the listening history and the library.
+namespace text
+
+/// The library pages playback can run through.
+@derive(Copy, Eq, Show)
+pub enum PlaybackMode { Mixed, SlicesOnly, OriginalOnly }
+
+/// Positions are into the lists `home_shelves_of` was given.
+@derive(Copy, Eq, Show)
+pub enum RecentlyPlayed {
+    Playlist { playlist: u64 },
+    Page { mode: PlaybackMode },
+}
+
+@derive(Copy, Eq, Show)
+pub struct HeavyTrack {
+    pub track: u64,
+    pub plays: i64,
+}
+
+@derive(Eq, Show)
+pub struct HomeShelves {
+    pub recently_played: Vec<RecentlyPlayed>,
+    pub heavy_rotation: Vec<HeavyTrack>,
+    pub top_playlists: Vec<u64>,
+    pub recently_added: Vec<u64>,
+}
+
+priv const RECENTLY_ADDED_SIZE: u64 = 25
+
+/// Anything since deleted, or that can't play, is left out.
+pub fn home_shelves_of(summary: Option<api.HomeSummary>, tracks: [api.Track], playlists: [api.Playlist]) -> HomeShelves {
+    let playlist_at = std.Map.new<str, u64>()
+    for i in 0..playlists.len() { playlist_at.insert(playlists[i].id.clone(), i) }
+    let playable_at = std.Map.new<str, u64>()
+    let added: Vec<u64> = []
+    for i in 0..tracks.len() {
+        if tracks[i].status == .Ready {
+            playable_at.insert(tracks[i].id.clone(), i)
+            added.push(i)
+        }
+    }
+    added.sort_by { a, b => (tracks[b].created_at ?? 0).cmp(tracks[a].created_at ?? 0) }
+    if added.len() > RECENTLY_ADDED_SIZE { added.truncate(RECENTLY_ADDED_SIZE) }
+
+    let shelves = HomeShelves {
+        recently_played: [],
+        heavy_rotation: [],
+        top_playlists: [],
+        recently_added: added,
+    }
+    let .Some(history) = summary else { return shelves }
+    for source in history.recently_played {
+        match source {
+            .Playlist { id } => if playlist_at.lookup(id) is .Some(playlist) {
+                shelves.recently_played.push(.Playlist { playlist })
+            }
+            .Mixed => shelves.recently_played.push(.Page { mode: .Mixed }),
+            .SlicesOnly => shelves.recently_played.push(.Page { mode: .SlicesOnly }),
+            .OriginalOnly => shelves.recently_played.push(.Page { mode: .OriginalOnly }),
+            // The server never lists Home: it credits plays started there to what they played
+            .Home => {}
+        }
+    }
+    for item in history.heavy_rotation {
+        if playable_at.lookup(item.track_id) is .Some(track) {
+            shelves.heavy_rotation.push(HeavyTrack { track, plays: item.plays })
+        }
+    }
+    for item in history.top_playlists {
+        if playlist_at.lookup(item.playlist_id) is .Some(playlist) {
+            shelves.top_playlists.push(playlist)
+        }
+    }
+    shelves
+}

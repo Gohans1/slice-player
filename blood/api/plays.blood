@@ -1,0 +1,70 @@
+/// What was played and from where, and the Home page's summary of it.
+namespace api
+
+/// Where a play is credited: a playlist, a library page, or a song list on Home.
+@derive(Eq, Show)
+pub enum PlaySource {
+    Playlist { id: str },
+    Mixed,
+    SlicesOnly,
+    OriginalOnly,
+    Home,
+}
+
+/// The spelling of a source in the database and in JSON, where `playlist_id` goes beside it.
+pub fn PlaySource.source_type(s: PlaySource) -> str {
+    match s {
+        .Playlist { .. } => "playlist",
+        .Mixed => "mixed",
+        .SlicesOnly => "slices_only",
+        .OriginalOnly => "original_only",
+        .Home => "home",
+    }
+}
+
+pub fn PlaySource.playlist_id(s: PlaySource) -> Option<str> {
+    match s { .Playlist { id } => .Some(id.clone()), _ => .None }
+}
+
+/// `None` for an unknown source type and for a playlist without its id.
+pub fn PlaySource.from_parts(source_type: str, playlist_id: Option<str>) -> Option<PlaySource> {
+    match source_type {
+        "playlist" => .Some(.Playlist { id: playlist_id.clone() ?? return .None }),
+        "mixed" => .Some(.Mixed),
+        "slices_only" => .Some(.SlicesOnly),
+        "original_only" => .Some(.OriginalOnly),
+        "home" => .Some(.Home),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show)
+pub struct PlayRecord {
+    pub track_id: str,
+    /// The segment that played, `None` for the whole song.
+    pub segment_id: Option<str>,
+    pub source: PlaySource,
+    /// Started from Home, which is how Home's use is measured.
+    pub via_home: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HeavyRotationItem {
+    pub track_id: str,
+    pub plays: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TopPlaylistItem {
+    pub playlist_id: str,
+    pub plays: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HomeSummary {
+    /// Playlists and library pages, latest first. Never `Home`.
+    pub recently_played: Vec<PlaySource>,
+    /// Most played songs of the past 30 days.
+    pub heavy_rotation: Vec<HeavyRotationItem>,
+    pub top_playlists: Vec<TopPlaylistItem>,
+}

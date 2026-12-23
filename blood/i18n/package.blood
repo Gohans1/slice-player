@@ -1,0 +1,7 @@
+/// `i18n`: the interface's English and Vietnamese messages, the language detection and the
+/// number and list formats of the browser it replaces (`namespace i18n`). The regional formats come
+/// from Unicode's CLDR: see LICENSE.unicode.
+Package {
+    name: "i18n"
+    caps: []
+}

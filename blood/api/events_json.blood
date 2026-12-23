@@ -1,0 +1,119 @@
+/// The JSON of `Event`, as `/ws` sends it: one object with the event's name as `type`, its keys in
+/// alphabetical order.
+namespace api
+
+/// What `/ws` sends first. It isn't an `Event`, and neither is its answer to `"ping"`, `"pong"`.
+pub const CONNECTED_MESSAGE: str = r#"{"type":"connected"}"#
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "lowercase")
+priv enum UpdateReason { Volume, General, Loudness }
+
+/// The messages as they are on the wire, where several events share a name.
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum Message {
+    TrackCreated { @std.Json(rename: "trackId") track_id: str },
+    TrackUpdated {
+        @std.Json(rename: "trackId", omit_empty: true) track_id: Option<str>,
+        @std.Json(omit_empty: true) track: Option<Track>,
+        @std.Json(omit_empty: true) reason: Option<UpdateReason>,
+    },
+    TrackDeleted { @std.Json(rename: "trackId") track_id: str },
+    TracksDeleted { @std.Json(rename: "trackIds") track_ids: Vec<str> },
+    SegmentUpdated { @std.Json(flatten: true) segment: SegmentRef },
+    SegmentDeleted { @std.Json(flatten: true) segment: SegmentRef },
+    SegmentsDeleted {
+        @std.Json(rename: "segmentIds") segment_ids: Vec<str>,
+        @std.Json(omit_empty: true) items: Option<Vec<SegmentRef>>,
+        /// Segment ids to track ids.
+        @std.Json(rename: "segmentTrackMap", omit_empty: true) owners: Option<Map<str, str>>,
+    },
+    PlaylistCreated { playlist: Playlist },
+    PlaylistUpdated { @std.Json(rename: "playlistId") playlist_id: str, playlist: Playlist },
+    PlaylistDeleted { @std.Json(rename: "playlistId") playlist_id: str },
+    PlaylistItemsChanged { @std.Json(rename: "playlistId", omit_empty: true) playlist_id: Option<str> },
+    AppLog { @std.Json(flatten: true) entry: LogEntry },
+    LogsCleared,
+    LibraryRestored { timestamp: i64 },
+}
+
+priv fn message_of(event: Event) -> Message {
+    match event {
+        .TrackCreated { track_id } => .TrackCreated { track_id: track_id.clone() },
+        .TrackUpdated { track_id } => .TrackUpdated { track_id: .Some(track_id.clone()), track: .None, reason: .None },
+        .TrackEdited { track, edit } => .TrackUpdated {
+            track_id: .Some(track.id.clone()),
+            track: .Some(track.clone()),
+            reason: .Some(match edit { .Volume => .Volume, .General => .General }),
+        },
+        .LoudnessMeasured => .TrackUpdated { track_id: .None, track: .None, reason: .Some(.Loudness) },
+        .TrackDeleted { track_id } => .TrackDeleted { track_id: track_id.clone() },
+        .TracksDeleted { track_ids } => .TracksDeleted { track_ids: track_ids.clone() },
+        .SegmentUpdated { segment } => .SegmentUpdated { segment: segment.clone() },
+        .SegmentDeleted { segment } => .SegmentDeleted { segment: segment.clone() },
+        .SegmentsDeleted { segments } => .SegmentsDeleted {
+            segment_ids: [segment.segment_id.clone() for segment in segments],
+            items: .Some(segments.clone()),
+            owners: .None,
+        },
+        .SelectionDeleted { segment_ids, segments } => {
+            let owners: Map<str, str> = Map.new()
+            for segment in segments { owners.insert(segment.segment_id.clone(), segment.track_id.clone()) }
+            .SegmentsDeleted { segment_ids: segment_ids.clone(), items: .None, owners: .Some(owners) }
+        }
+        .PlaylistCreated { playlist } => .PlaylistCreated { playlist: playlist.clone() },
+        .PlaylistUpdated { playlist } => .PlaylistUpdated { playlist_id: playlist.id.clone(), playlist: playlist.clone() },
+        .PlaylistDeleted { playlist_id } => .PlaylistDeleted { playlist_id: playlist_id.clone() },
+        .PlaylistItemsChanged { playlist_id } => .PlaylistItemsChanged { playlist_id: playlist_id.clone() },
+        .AppLog { entry } => .AppLog { entry: entry.clone() },
+        .LogsCleared => .LogsCleared,
+        .LibraryRestored { timestamp } => .LibraryRestored { timestamp },
+    }
+}
+
+/// The event a message stands for, `None` if its fields don't add up to one.
+priv fn event_of(move message: Message) -> Option<Event> {
+    match move message {
+        .TrackCreated { track_id } => .Some(.TrackCreated { track_id }),
+        .TrackUpdated { track_id, track, reason } => match (track_id, track, reason) {
+            (.Some(id), .None, .None) => .Some(.TrackUpdated { track_id: id }),
+            (.Some(_), .Some(edited), .Some(.Volume)) => .Some(.TrackEdited { track: edited, edit: .Volume }),
+            (.Some(_), .Some(edited), .Some(.General)) => .Some(.TrackEdited { track: edited, edit: .General }),
+            (.None, .None, .Some(.Loudness)) => .Some(.LoudnessMeasured),
+            _ => .None,
+        },
+        .TrackDeleted { track_id } => .Some(.TrackDeleted { track_id }),
+        .TracksDeleted { track_ids } => .Some(.TracksDeleted { track_ids }),
+        .SegmentUpdated { segment } => .Some(.SegmentUpdated { segment }),
+        .SegmentDeleted { segment } => .Some(.SegmentDeleted { segment }),
+        .SegmentsDeleted { segment_ids, items, owners } => match (items, owners) {
+            (.Some(segments), .None) => .Some(.SegmentsDeleted { segments }),
+            (.None, .Some(track_ids)) => {
+                let segments: Vec<SegmentRef> = []
+                track_ids.for_each { segment_id, track_id => segments.push(SegmentRef { segment_id: segment_id.clone(), track_id: track_id.clone() }) }
+                .Some(.SelectionDeleted { segment_ids, segments })
+            }
+            _ => .None,
+        },
+        .PlaylistCreated { playlist } => .Some(.PlaylistCreated { playlist }),
+        .PlaylistUpdated { playlist, .. } => .Some(.PlaylistUpdated { playlist }),
+        .PlaylistDeleted { playlist_id } => .Some(.PlaylistDeleted { playlist_id }),
+        .PlaylistItemsChanged { playlist_id } => .Some(.PlaylistItemsChanged { playlist_id }),
+        .AppLog { entry } => .Some(.AppLog { entry }),
+        .LogsCleared => .Some(.LogsCleared),
+        .LibraryRestored { timestamp } => .Some(.LibraryRestored { timestamp }),
+    }
+}
+
+impl std.Json for Event {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put(mut out, mut at, encode_sorted(message_of(x))) }
+    fn from_json(bytes: [u8], mut at: u64) -> Event fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Event fails { std.json.Bad } {
+        let start = at
+        let message: Message = std.Json.from_json_at(bytes, mut at, depth)?
+        let .Some(event) = event_of(move message) else { fail std.json.Bad { at: start, expected: "Event", found: .Other } }
+        event
+    }
+    fn absent() -> Event fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "Event", found: .Missing } }
+}

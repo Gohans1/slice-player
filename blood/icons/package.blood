@@ -1,0 +1,6 @@
+/// `icons`: the line icons of the interface as geometry to draw (`namespace icons`). The
+/// shapes are Lucide's, ISC licensed: see LICENSE.lucide.
+Package {
+    name: "icons"
+    caps: []
+}

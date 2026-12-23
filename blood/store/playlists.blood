@@ -1,0 +1,290 @@
+/// Playlists: stored ones, sub-playlists one level below them, and mixes, which show the items of
+/// other playlists.
+namespace store
+
+@derive(sql.Row)
+priv struct PlaylistRow {
+    priv id: str,
+    priv name: str,
+    priv created_at: i64,
+    priv updated_at: i64,
+    priv is_custom_ordered: bool,
+    priv is_mix: bool,
+    priv cover_track_id: Option<str>,
+    priv parent_id: Option<str>,
+    priv item_count: i64,
+    priv cover_url: Option<str>,
+    /// A JSON array.
+    priv mosaic_urls: Option<str>,
+}
+
+priv fn stored_playlist(move row: PlaylistRow) -> api.Playlist fails { sql.Error } {
+    let mosaic_urls: Option<Vec<str>> = match row.mosaic_urls {
+        .Some(text) => .Some(std.json.decode<Vec<str>>(text) catch { std.json.Bad { .. } => fail sql.Error.Decode }),
+        .None => .None,
+    }
+    api.Playlist {
+        id: row.id,
+        name: row.name,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        is_custom_ordered: row.is_custom_ordered,
+        is_mix: false,
+        cover_track_id: row.cover_track_id,
+        parent_id: row.parent_id,
+        item_count: row.item_count,
+        cover_url: row.cover_url,
+        mosaic_urls,
+        source_ids: .None,
+    }
+}
+
+priv fn mix_playlist(move row: PlaylistRow) -> api.Playlist needs { sql.Db } fails { sql.Error } {
+    let source_ids = get_mix_source_ids(row.id)?
+    let items = mix_items(source_ids)?
+    let covers: Map<str, str> = Map.new()
+    let mosaic: Vec<str> = []
+    for item in items {
+        let url: str = item.track.thumbnail_url.clone()
+        if url.is_empty() || covers.contains(item.track_id) { continue }
+        if mosaic.len() < 4 { mosaic.push(url.clone()) }
+        covers.insert(item.track_id.clone(), url)
+    }
+    let cover_url: Option<str> = match row.cover_track_id { .Some(track_id) => covers.lookup(track_id), .None => .None }
+    api.Playlist {
+        id: row.id,
+        name: row.name,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        is_custom_ordered: true,
+        is_mix: true,
+        cover_track_id: row.cover_track_id,
+        parent_id: .None,
+        item_count: items.len().to_i64(),
+        cover_url,
+        mosaic_urls: .Some(mosaic),
+        source_ids: .Some(source_ids),
+    }
+}
+
+/// A name or id as the user meant it, without surrounding whitespace.
+priv fn trimmed(text: str) -> str {
+    let start: u64 = text.len()
+    let end: u64 = 0
+    for (at, c) in text.char_indices() {
+        if std.text.is_whitespace(c) { continue }
+        start = std.num.min(start, at)
+        end = at + std.text.scalar_len(text.byte(at))
+    }
+    if start < end { text[start..end].clone() } else { "" }
+}
+
+priv fn new_id(prefix: str) -> str needs { std.sys.Random } fails { Error } {
+    let id = std.Uuid.v4() catch { std.os.Errno { .. } => fail .NoRandomness }
+    "$prefix${id.text()}"
+}
+
+priv fn touch(playlist_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE playlists SET updated_at = unixepoch() WHERE id = $playlist_id".exec()?
+}
+
+@derive(sql.Row)
+priv struct PlaylistKind {
+    priv is_custom_ordered: bool,
+    priv is_mix: bool,
+    priv parent_id: Option<str>,
+}
+
+priv fn playlist_kind(id: str) -> Option<PlaylistKind> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT is_custom_ordered, is_mix, parent_id FROM playlists WHERE id = $id".query_opt<PlaylistKind>()?
+}
+
+priv fn insert_playlist(name: str, custom_id: Option<str>, parent_id: Option<str>) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, Error } {
+    let clean_name = trimmed(name)
+    if clean_name.is_empty() { fail Error.EmptyPlaylistName }
+    let parent: Option<str> = match parent_id {
+        .Some(id) if !trimmed(id).is_empty() => .Some(trimmed(id)),
+        _ => .None,
+    }
+    if parent is .Some(id) {
+        let .Some(kind) = playlist_kind(id)? else { fail Error.ParentNotFound(id.clone()) }
+        if kind.is_mix { fail Error.ParentIsMix }
+        if kind.parent_id is .Some(_) { fail Error.ParentIsNested }
+    }
+    let id: str = match custom_id { .Some(id) => id.clone(), .None => new_id("pl_")? }
+    let _ = sql"""
+        INSERT INTO playlists (id, name, created_at, updated_at, is_custom_ordered, parent_id)
+        VALUES ($id, $clean_name, unixepoch(), unixepoch(), 0, $parent)
+        """.exec()?
+    id
+}
+
+/// The playlist `id`, which this transaction has just written.
+priv fn written_playlist(id: str) -> api.Playlist needs { sql.Db } fails { sql.Error, Error } {
+    let .Some(playlist) = get_playlist(id)? else { fail Error.PlaylistNotFound(id.clone()) }
+    playlist
+}
+
+/// Creates an empty playlist, below `parent_id` if that isn't blank. `custom_id` is for restoring a
+/// playlist under the id it had.
+pub fn create_playlist(name: str, custom_id: Option<str>, parent_id: Option<str>) -> api.Playlist needs { sql.Db, std.sys.Random } fails { sql.Error, Error } {
+    sql.tx_write { tx =>
+        provide { sql.InTx(tx.id()) } {
+            written_playlist(insert_playlist(name, custom_id, parent_id)?)?
+        }
+    }?
+}
+
+pub fn get_child_playlist_ids(parent_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    sql.column<str>(sql"SELECT id FROM playlists WHERE parent_id = $parent_id")?
+}
+
+priv fn get_mix_source_ids(mix_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    sql.column<str>(sql"SELECT source_id FROM playlist_sources WHERE mix_id = $mix_id ORDER BY position ASC")?
+}
+
+/// `source_ids` without repeats, once they're known to be able to make up a mix.
+priv fn valid_mix_sources(source_ids: [str], mix_id: Option<str>) -> Vec<str> needs { sql.Db } fails { sql.Error, Error } {
+    let unique: Vec<str> = []
+    for id in source_ids {
+        if !unique.contains(id) { unique.push(id.clone()) }
+    }
+    if unique.len() < 2 { fail Error.TooFewMixSources }
+    for id in unique {
+        if mix_id is .Some(mix) && mix == id { fail Error.MixIncludesItself }
+        let .Some(kind) = playlist_kind(id)? else { fail Error.PlaylistNotFound(id.clone()) }
+        if kind.is_mix { fail Error.MixSourceIsMix }
+    }
+    unique
+}
+
+priv fn write_mix_sources(mix_id: str, source_ids: [str]) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM playlist_sources WHERE mix_id = $mix_id".exec()?
+    for i in 0..source_ids.len() {
+        let _ = sql"INSERT INTO playlist_sources (mix_id, source_id, position) VALUES ($mix_id, ${source_ids[i]}, ${i.to_i64()})".exec()?
+    }
+}
+
+/// `list_playlists` tells more: this leaves out `cover_url` and `mosaic_urls`.
+pub fn get_playlist(id: str) -> Option<api.Playlist> needs { sql.Db } fails { sql.Error } {
+    sql.tx { tx =>
+        provide { sql.InTx(tx.id()) } {
+            let row = sql"""
+                SELECT p.id, p.name, p.created_at, p.updated_at, p.is_custom_ordered, p.is_mix, p.parent_id, p.cover_track_id,
+                  (SELECT COUNT(*) FROM playlist_items pi WHERE pi.playlist_id = p.id) AS item_count,
+                  NULL AS cover_url, NULL AS mosaic_urls
+                FROM playlists p
+                WHERE p.id = $id
+                """.query_opt<PlaylistRow>()?
+            let .Some(found) = move row else { return .None }
+            if !found.is_mix { return .Some(stored_playlist(move found)?) }
+            .Some(api.Playlist { cover_url: .None, mosaic_urls: .None, ..mix_playlist(move found)? })
+        }
+    }?
+}
+
+/// Creates a mix of at least two other playlists, shown in the order given.
+pub fn create_mix_playlist(name: str, source_ids: [str]) -> api.Playlist needs { sql.Db, std.sys.Random } fails { sql.Error, Error } {
+    sql.tx_write { tx =>
+        provide { sql.InTx(tx.id()) } {
+            let sources = valid_mix_sources(source_ids, .None)?
+            let id = insert_playlist(name, .None, .None)?
+            let _ = sql"UPDATE playlists SET is_mix = 1, is_custom_ordered = 1 WHERE id = $id".exec()?
+            write_mix_sources(id, sources)?
+            written_playlist(id)?
+        }
+    }?
+}
+
+/// Replaces what a mix draws from. `None` if the mix is gone.
+pub fn set_mix_sources(mix_id: str, source_ids: [str]) -> Option<api.Playlist> needs { sql.Db } fails { sql.Error, Error } {
+    sql.tx_write { tx =>
+        provide { sql.InTx(tx.id()) } {
+            let .Some(kind) = playlist_kind(mix_id)? else { return .None }
+            if !kind.is_mix { fail Error.NotAMix }
+            write_mix_sources(mix_id, valid_mix_sources(source_ids, .Some(mix_id.clone()))?)?
+            touch(mix_id)?
+            get_playlist(mix_id)?
+        }
+    }?
+}
+
+/// Every playlist, last changed first, with the artwork to show for it.
+pub fn list_playlists() -> Vec<api.Playlist> needs { sql.Db } fails { sql.Error } {
+    sql.tx { tx =>
+        provide { sql.InTx(tx.id()) } {
+            let rows = sql"""
+                SELECT p.id, p.name, p.created_at, p.updated_at, p.is_custom_ordered, p.is_mix, p.cover_track_id, p.parent_id,
+                  (SELECT COUNT(*) FROM playlist_items pi WHERE pi.playlist_id = p.id) as item_count,
+                  (SELECT NULLIF(t.thumbnail_url, '') FROM tracks t
+                    WHERE t.id = p.cover_track_id
+                      AND EXISTS (SELECT 1 FROM playlist_items y WHERE y.playlist_id = p.id AND y.track_id = t.id)
+                  ) as cover_url,
+                  (SELECT json_group_array(url) FROM (
+                    SELECT url FROM (
+                      SELECT t.id as tid, t.thumbnail_url as url,
+                        ROW_NUMBER() OVER (ORDER BY
+                          CASE WHEN p.is_custom_ordered THEN x.sort_order ELSE 0 END ASC,
+                          CASE WHEN p.is_custom_ordered THEN x.added_at ELSE -x.added_at END ASC,
+                          x.sort_order ASC
+                        ) as rn
+                      FROM playlist_items x JOIN tracks t ON t.id = x.track_id
+                      WHERE x.playlist_id = p.id AND t.thumbnail_url <> ''
+                    )
+                    GROUP BY tid ORDER BY MIN(rn) LIMIT 4
+                  )) as mosaic_urls
+                FROM playlists p
+                ORDER BY p.updated_at DESC, p.created_at DESC
+                """.query_as<PlaylistRow>()?
+            let playlists: Vec<api.Playlist> = Vec.with_capacity(rows.len())
+            for row in move rows {
+                playlists.push(if row.is_mix { mix_playlist(move row)? } else { stored_playlist(move row)? })
+            }
+            playlists
+        }
+    }?
+}
+
+/// Picks the track whose artwork stands for the playlist; `None` goes back to the mosaic. Returns
+/// `None` if the playlist is gone.
+pub fn set_playlist_cover(id: str, track_id: Option<str>) -> Option<api.Playlist> needs { sql.Db } fails { sql.Error, Error } {
+    sql.tx_write { tx =>
+        provide { sql.InTx(tx.id()) } {
+            if playlist_kind(id)? is .None { return .None }
+            if track_id is .Some(track) {
+                let shown = sql"""
+                    SELECT EXISTS (SELECT 1 FROM playlist_items WHERE track_id = $track
+                      AND (playlist_id = $id OR playlist_id IN (SELECT source_id FROM playlist_sources WHERE mix_id = $id)))
+                    """.scalar<bool>()?
+                if !shown { fail Error.TrackNotInPlaylist }
+            }
+            let _ = sql"UPDATE playlists SET cover_track_id = $track_id WHERE id = $id".exec()?
+            get_playlist(id)?
+        }
+    }?
+}
+
+/// Renames a playlist. `None` if it's gone.
+pub fn update_playlist(id: str, name: str) -> Option<api.Playlist> needs { sql.Db } fails { sql.Error, Error } {
+    let clean_name = trimmed(name)
+    if clean_name.is_empty() { fail Error.EmptyPlaylistName }
+    sql.tx_write { tx =>
+        provide { sql.InTx(tx.id()) } {
+            let _ = sql"UPDATE playlists SET name = $clean_name, updated_at = unixepoch() WHERE id = $id".exec()?
+            get_playlist(id)?
+        }
+    }?
+}
+
+/// Deletes a playlist, with its sub-playlists unless `keep_children` moves them to the top level.
+/// `false` if it wasn't there.
+pub fn delete_playlist(id: str, keep_children: bool) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { tx =>
+        if keep_children {
+            let _ = tx.exec(sql"UPDATE playlists SET parent_id = NULL WHERE parent_id = $id")?
+        } else {
+            let _ = tx.exec(sql"DELETE FROM playlists WHERE parent_id = $id")?
+        }
+        tx.exec(sql"DELETE FROM playlists WHERE id = $id")? > 0
+    }?
+}

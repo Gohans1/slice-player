@@ -1,0 +1,77 @@
+/// Bindings to `winsqlite3.dll` and the raw handle operations built on them.
+/// Every other file in this package works with `Conn` and never sees a pointer.
+namespace winsqlite
+
+/// Opaque pointees: they keep a database handle and a statement handle from being mixed up.
+@repr(C) @derive(Copy)
+priv struct RawDb { priv opaque: u8 }
+@repr(C) @derive(Copy)
+priv struct RawStmt { priv opaque: u8 }
+
+priv const OK: i32 = 0
+priv const ROW: i32 = 100
+priv const DONE: i32 = 101
+
+priv const OPEN_READONLY: i32 = 0x1
+priv const OPEN_READWRITE: i32 = 0x2
+priv const OPEN_CREATE: i32 = 0x4
+priv const OPEN_NOMUTEX: i32 = 0x8000
+
+priv const FCNTL_PERSIST_WAL: i32 = 10
+
+priv const TYPE_INTEGER: i32 = 1
+priv const TYPE_FLOAT: i32 = 2
+priv const TYPE_TEXT: i32 = 3
+priv const TYPE_BLOB: i32 = 4
+
+/// `SQLITE_TRANSIENT`: SQLite copies the bound bytes before the call returns.
+priv const TRANSIENT: i64 = -1
+priv const ENCODING_UTF8: u8 = 1
+
+/// The SQLite C API. `shareable` holds because the DLL is built with `THREADSAFE=1` and the pool
+/// hands a connection to one thread at a time.
+pub shareable extern service Lib {
+    priv fn open_v2(path: std.ffi.CStr, mut out: Option<std.ffi.MutPtr<RawDb>>, flags: i32, vfs: Option<std.ffi.CStr>) -> i32 = "sqlite3_open_v2";
+    priv fn close_v2(db: std.ffi.MutPtr<RawDb>) -> i32 = "sqlite3_close_v2";
+    priv fn extended_result_codes(db: std.ffi.MutPtr<RawDb>, on: i32) -> i32 = "sqlite3_extended_result_codes";
+    priv fn busy_timeout(db: std.ffi.MutPtr<RawDb>, ms: i32) -> i32 = "sqlite3_busy_timeout";
+    priv fn file_control(db: std.ffi.MutPtr<RawDb>, schema: std.ffi.CStr, op: i32, mut arg: i32) -> i32 = "sqlite3_file_control";
+    priv fn get_autocommit(db: std.ffi.MutPtr<RawDb>) -> i32 = "sqlite3_get_autocommit";
+    priv fn changes64(db: std.ffi.MutPtr<RawDb>) -> i64 = "sqlite3_changes64";
+    priv fn errmsg(db: std.ffi.MutPtr<RawDb>) -> Option<std.ffi.CStr> = "sqlite3_errmsg";
+    priv fn error_offset(db: std.ffi.MutPtr<RawDb>) -> i32 = "sqlite3_error_offset";
+    priv fn exec(db: std.ffi.MutPtr<RawDb>, script: std.ffi.CStr, callback: Option<std.ffi.Ptr<u8>>, arg: Option<std.ffi.Ptr<u8>>, errmsg: Option<std.ffi.Ptr<u8>>) -> i32 = "sqlite3_exec";
+    priv fn prepare_v3(db: std.ffi.MutPtr<RawDb>, query: std.ffi.CStr, bytes: i32, flags: u32, mut out: Option<std.ffi.MutPtr<RawStmt>>, mut tail: Option<std.ffi.Ptr<u8>>) -> i32 = "sqlite3_prepare_v3";
+    priv fn step(st: std.ffi.MutPtr<RawStmt>) -> i32 = "sqlite3_step";
+    priv fn reset(st: std.ffi.MutPtr<RawStmt>) -> i32 = "sqlite3_reset";
+    priv fn clear_bindings(st: std.ffi.MutPtr<RawStmt>) -> i32 = "sqlite3_clear_bindings";
+    priv fn finalize(st: std.ffi.MutPtr<RawStmt>) -> i32 = "sqlite3_finalize";
+    priv fn bind_parameter_count(st: std.ffi.MutPtr<RawStmt>) -> i32 = "sqlite3_bind_parameter_count";
+    priv fn bind_null(st: std.ffi.MutPtr<RawStmt>, i: i32) -> i32 = "sqlite3_bind_null";
+    priv fn bind_int64(st: std.ffi.MutPtr<RawStmt>, i: i32, v: i64) -> i32 = "sqlite3_bind_int64";
+    priv fn bind_double(st: std.ffi.MutPtr<RawStmt>, i: i32, v: f64) -> i32 = "sqlite3_bind_double";
+    priv fn bind_text64(st: std.ffi.MutPtr<RawStmt>, i: i32, v: [u8], destructor: i64, encoding: u8) -> i32 = "sqlite3_bind_text64";
+    priv fn bind_blob64(st: std.ffi.MutPtr<RawStmt>, i: i32, v: [u8], destructor: i64) -> i32 = "sqlite3_bind_blob64";
+    priv fn bind_text(st: std.ffi.MutPtr<RawStmt>, i: i32, v: std.ffi.CStr, bytes: i32, destructor: i64) -> i32 = "sqlite3_bind_text";
+    priv fn bind_zeroblob(st: std.ffi.MutPtr<RawStmt>, i: i32, bytes: i32) -> i32 = "sqlite3_bind_zeroblob";
+    priv fn column_count(st: std.ffi.MutPtr<RawStmt>) -> i32 = "sqlite3_column_count";
+    priv fn column_name(st: std.ffi.MutPtr<RawStmt>, i: i32) -> Option<std.ffi.CStr> = "sqlite3_column_name";
+    priv fn column_type(st: std.ffi.MutPtr<RawStmt>, i: i32) -> i32 = "sqlite3_column_type";
+    priv fn column_int64(st: std.ffi.MutPtr<RawStmt>, i: i32) -> i64 = "sqlite3_column_int64";
+    priv fn column_double(st: std.ffi.MutPtr<RawStmt>, i: i32) -> f64 = "sqlite3_column_double";
+    priv fn column_text(st: std.ffi.MutPtr<RawStmt>, i: i32) -> Option<std.ffi.Ptr<u8>> = "sqlite3_column_text";
+    priv fn column_blob(st: std.ffi.MutPtr<RawStmt>, i: i32) -> Option<std.ffi.Ptr<u8>> = "sqlite3_column_blob";
+    priv fn column_bytes(st: std.ffi.MutPtr<RawStmt>, i: i32) -> i32 = "sqlite3_column_bytes";
+    priv fn copy_out(@ptr mut dst: [u8], src: std.ffi.Ptr<u8>, n: std.ffi.CSize) -> std.ffi.Ptr<u8> = "memcpy";
+}
+
+/// The bytes of column `i`, copied out before the next step invalidates them. SQLite reports the
+/// length of the last conversion, so the pointer has to be fetched before `column_bytes`.
+priv fn column_copy(st: std.ffi.MutPtr<RawStmt>, i: i32, src: Option<std.ffi.Ptr<u8>>) -> Vec<u8> needs { Lib } {
+    let n: u64 = Lib.column_bytes(st, i).to_u64()
+    let .Some(from) = src else { return [] }
+    if n == 0 { return [] }
+    let out: Vec<u8> = Vec.filled(n, 0)
+    let _ = Lib.copy_out(mut out, from, std.ffi.CSize.from_u64(n))
+    out
+}

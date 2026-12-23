@@ -1,0 +1,171 @@
+/// The parts of ECMAScript string handling the helpers depend on: normalization,
+/// `toLowerCase`, `trim` and the `\p{L}`, `\p{N}` and `\s` classes.
+namespace text
+
+priv const HANGUL_FIRST: u32 = 0xAC00
+priv const HANGUL_COUNT: u32 = 11172
+
+/// Whether `c` falls in one of the sorted inclusive ranges `starts[i]..=ends[i]`.
+priv fn in_ranges(starts: [u32], ends: [u32], c: u32) -> bool {
+    let after = starts.partition_point { start => start <= c }
+    after > 0 && c <= ends[after - 1]
+}
+
+priv fn combining_class(c: u32) -> u8 {
+    // No code point below the first combining mark has a class
+    if c < 0x300 { return 0 }
+    let after = CCC_STARTS.partition_point { start => start <= c }
+    if after > 0 && c <= CCC_ENDS[after - 1] { CCC_CLASSES[after - 1] } else { 0 }
+}
+
+priv fn push_decomposed(mut out: Vec<u32>, c: u32, keys: [u32], ends: [u32], points: [u32]) {
+    if c >= HANGUL_FIRST && c < HANGUL_FIRST + HANGUL_COUNT {
+        let syllable = c - HANGUL_FIRST
+        out.push(0x1100 + syllable / 588)
+        out.push(0x1161 + syllable % 588 / 28)
+        if syllable % 28 != 0 { out.push(0x11A7 + syllable % 28) }
+    } else {
+        let at = keys.partition_point { key => key < c }
+        if at < keys.len() && keys[at] == c {
+            let start = if at == 0 { 0 } else { ends[at - 1].to_u64() }
+            for i in start..ends[at].to_u64() { out.push(points[i]) }
+        } else {
+            out.push(c)
+        }
+    }
+}
+
+/// A string's code points in a normalization form, and the combining class of each.
+priv struct Decomposed {
+    points: Vec<u32>,
+    classes: Vec<u8>,
+}
+
+/// Puts each run of combining marks in canonical order, keeping equal classes as they were.
+priv fn in_canonical_order(move points: Vec<u32>) -> Decomposed {
+    let classes = Vec.with_capacity<u8>(points.len())
+    for c in points { classes.push(combining_class(c)) }
+    let start: u64 = 0
+    while start < points.len() {
+        let end = start + 1
+        let sorted = true
+        while classes[start] != 0 && end < points.len() && classes[end] != 0 {
+            if classes[end - 1] > classes[end] { sorted = false }
+            end += 1
+        }
+        // A stable sort: swapping marks into place one at a time is quadratic in a long run
+        if !sorted {
+            let run = Vec.with_capacity<Mark>(end - start)
+            for i in start..end { run.push(Mark { point: points[i], class: classes[i] }) }
+            run.sort_by { a, b => a.class.cmp(b.class) }
+            for i in start..end {
+                points[i] = run[i - start].point
+                classes[i] = run[i - start].class
+            }
+        }
+        start = end
+    }
+    Decomposed { points, classes }
+}
+
+@derive(Copy)
+priv struct Mark {
+    point: u32,
+    class: u8,
+}
+
+/// `s.normalize("NFD")`.
+priv fn nfd(s: str) -> Decomposed {
+    let out = Vec.with_capacity<u32>(s.len())
+    for c: u32 in s.chars() {
+        if c < 0x80 { out.push(c) } else { push_decomposed(mut out, c, NFD_KEYS, NFD_ENDS, NFD_POINTS) }
+    }
+    in_canonical_order(out)
+}
+
+/// `s.normalize("NFKD")`.
+priv fn nfkd(s: str) -> Decomposed {
+    let out = Vec.with_capacity<u32>(s.len())
+    for c: u32 in s.chars() {
+        if c < 0x80 { out.push(c) } else { push_decomposed(mut out, c, NFKD_KEYS, NFKD_ENDS, NFKD_POINTS) }
+    }
+    in_canonical_order(out)
+}
+
+priv fn is_letter_or_number(c: u32) -> bool {
+    if c < 0x80 {
+        (c >= 0x61 && c <= 0x7A) || (c >= 0x41 && c <= 0x5A) || (c >= 0x30 && c <= 0x39)
+    } else {
+        in_ranges(LETTER_OR_NUMBER_STARTS, LETTER_OR_NUMBER_ENDS, c)
+    }
+}
+
+/// ECMAScript WhiteSpace and LineTerminator, the set of `\s` and `trim`.
+priv fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 0x20 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A)
+        || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
+}
+
+/// Whether the first code point from `points[from]` on that casing doesn't skip is cased.
+priv fn cased_follows(points: [u32], from: u64) -> bool {
+    let i = from
+    while i < points.len() && in_ranges(CASE_IGNORABLE_STARTS, CASE_IGNORABLE_ENDS, points[i]) {
+        i += 1
+    }
+    i < points.len() && in_ranges(CASED_STARTS, CASED_ENDS, points[i])
+}
+
+/// `s.toLowerCase()`: the full Unicode mapping, final sigma included, with no locale.
+pub fn to_lower_case(s: str) -> str {
+    let points = Vec.with_capacity<u32>(s.len())
+    for c: u32 in s.chars() { points.push(c) }
+    let out = std.text.with_capacity(s.len())
+    // Whether the last code point casing doesn't skip was cased
+    let after_cased = false
+    for i in 0..points.len() {
+        let c = points[i]
+        if c == 0x130 {
+            std.text.push_scalar(mut out, 0x69)
+            std.text.push_scalar(mut out, 0x307)
+        } else if c == 0x3A3 && after_cased && !cased_follows(points, i + 1) {
+            std.text.push_scalar(mut out, 0x3C2)
+        } else {
+            std.text.push_char(mut out, std.text.lower_char(std.text.Char(c)))
+        }
+        if !in_ranges(CASE_IGNORABLE_STARTS, CASE_IGNORABLE_ENDS, c) {
+            after_cased = in_ranges(CASED_STARTS, CASED_ENDS, c)
+        }
+    }
+    out
+}
+
+/// `s.trim()`.
+pub fn trim(s: str) -> str {
+    let points = Vec.with_capacity<u32>(s.len())
+    for c: u32 in s.chars() { points.push(c) }
+    let start: u64 = 0
+    while start < points.len() && is_space(points[start]) { start += 1 }
+    let end = points.len()
+    while end > start && is_space(points[end - 1]) { end -= 1 }
+    let out = std.text.with_capacity(s.len())
+    for i in start..end { std.text.push_scalar(mut out, points[i]) }
+    out
+}
+
+/// The maximal runs of `s` whose code points are all letters or numbers, or with
+/// `keep_punctuation`, all anything but whitespace.
+priv fn runs(s: str, keep_punctuation: bool) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = ""
+    for c: u32 in s.chars() {
+        let part = if keep_punctuation { !is_space(c) } else { is_letter_or_number(c) }
+        if part {
+            std.text.push_scalar(mut word, c)
+        } else if word.len() > 0 {
+            words.push(word)
+            word = ""
+        }
+    }
+    if word.len() > 0 { words.push(word) }
+    words
+}

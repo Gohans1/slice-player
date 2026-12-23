@@ -1,0 +1,132 @@
+/// Keeping the library and its cached files in step: finding audio that moved, and deleting files
+/// no track needs. What deletes files returns the names it had to leave, such as one that is
+/// playing; the next startup sweep gets another go at them.
+namespace store
+
+/// What `recover_incomplete_ingests` leaves on a track as its error.
+pub const INTERRUPTED_INGEST_ERROR_MESSAGE: str = "Tải bài hát bị gián đoạn do máy chủ khởi động lại. Vui lòng bấm Thử lại (Retry)."
+
+priv fn is_audio_file(path: str) -> bool needs { std.sys.Fs } {
+    let extension = std.path.extension_in(std.path.host_flavor(), path) catch { NotFound {} => return false }
+    let playable = match std.text.ascii_lower_str(extension) {
+        "m4a" | "mp3" | "opus" | "webm" | "ogg" | "flac" | "wav" | "aac" | "mp4" => true,
+        _ => false,
+    }
+    if !playable { return false }
+    let found = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    found.kind is .File
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+/// `dir` as an absolute path: Windows opens a long path only when it's absolute.
+priv fn absolute(dir: str) -> str needs { std.sys.Fs } {
+    resolve_abs_path(dir) catch { std.sys.IoError { .. } => dir.clone() }
+}
+
+/// Deletes `names` from `dir` and returns the ones that are still there.
+priv fn delete_files(dir: str, names: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let folder = absolute(dir)
+    [name.clone() for name in names if (try std.sys.Fs.remove(std.path.join_in(std.path.host_flavor(), folder, name))) is .Err(_)]
+}
+
+/// Points tracks whose audio is gone at the file of the same name in `audio_dir`, as happens after
+/// the data folder moved. Returns how many it fixed.
+pub fn heal_track_file_paths(audio_dir: str) -> u64 needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let folder = resolve_abs_path(audio_dir)?
+    let moved: Vec<TrackFile> = []
+    for track in sql"SELECT id, file_path FROM tracks WHERE file_path <> ''".query_as<TrackFile>()? {
+        let path = track.file_path ?? ""
+        if is_there(path) { continue }
+        let candidate = std.path.join_in(std.path.host_flavor(), folder, get_cross_platform_basename(path))
+        if is_audio_file(candidate) { moved.push(TrackFile { id: track.id.clone(), file_path: .Some(candidate) }) }
+    }
+    if moved.is_empty() { return 0 }
+    sql.tx_write { tx =>
+        for track in moved { let _ = tx.exec(sql"UPDATE tracks SET file_path = ${track.file_path} WHERE id = ${track.id}")? }
+    }?
+    moved.len()
+}
+
+/// The names of the files in `audio_dir`, none if it can't be read. Deleting many tracks reads them
+/// once.
+pub fn read_audio_dir_file_names(audio_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(absolute(audio_dir)) catch { std.sys.IoError { .. } => return [] }
+    [entry.name.clone() for entry in entries if !(entry.kind is .Dir)]
+}
+
+/// Deletes everything cached for `track_ids` in `audio_dir`: `id.opus`, `id.opus.part` and so on.
+/// `file_names` is what `read_audio_dir_file_names` found there.
+pub fn purge_tracks_cache_files_batch(audio_dir: str, track_ids: Set<str>, file_names: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let cached: Vec<str> = []
+    for name in file_names {
+        let dot = std.text.find(name, ".") catch { NotFound {} => name.len() }
+        if track_ids.contains(name) || track_ids.contains(name[0..dot].clone()) { cached.push(name.clone()) }
+    }
+    delete_files(audio_dir, cached)
+}
+
+/// `purge_tracks_cache_files_batch` for one track.
+pub fn purge_track_cache_files_with_entries(audio_dir: str, track_id: str, file_names: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let id = trimmed(track_id)
+    if id.is_empty() { return [] }
+    let cached: Vec<str> = [name.clone() for name in file_names if name == id || name.starts_with("$id.")]
+    delete_files(audio_dir, cached)
+}
+
+pub fn purge_track_cache_files(audio_dir: str, track_id: str) -> Vec<str> needs { std.sys.Fs } {
+    purge_track_cache_files_with_entries(audio_dir, track_id, read_audio_dir_file_names(audio_dir))
+}
+
+/// `path` in the form two paths to one file share. Windows ignores case.
+priv fn comparable(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let resolved = resolve_abs_path(path)?
+    if std.path.host_flavor() is .Windows { std.text.lower(resolved) } else { resolved }
+}
+
+/// Run once at startup, before anything downloads: repairs file paths, then deletes unfinished
+/// downloads, audio no track plays and artwork of tracks that are gone. A library that can't be read
+/// or has no tracks proves nothing about the files, so then they all stay.
+pub fn sweep_startup_orphan_cache(audio_dir: str, thumbs_dir: str) -> Vec<str> needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let _ = heal_track_file_paths(audio_dir)?
+    let ids: Set<str> = Set.new()
+    for id in sql.column<str>(sql"SELECT id FROM tracks")? { let _ = ids.insert(id.clone()) }
+    if ids.is_empty() { return [] }
+
+    let paths: Set<str> = Set.new()
+    let names: Set<str> = Set.new()
+    for path in sql.column<str>(sql"SELECT file_path FROM tracks WHERE file_path IS NOT NULL")? {
+        let _ = paths.insert(comparable(path)?)
+        let _ = names.insert(std.text.lower(get_cross_platform_basename(path)))
+    }
+    let orphans: Vec<str> = []
+    for name in read_audio_dir_file_names(audio_dir) {
+        let is_partial = name.ends_with(".part") || name.ends_with(".ytdl")
+        let is_played = names.contains(std.text.lower(name)) || paths.contains(comparable(std.path.join_in(std.path.host_flavor(), audio_dir, name))?)
+        if is_partial || !is_played { orphans.push(name.clone()) }
+    }
+    let left = delete_files(audio_dir, orphans)
+
+    orphans.clear()
+    for name in read_audio_dir_file_names(thumbs_dir) {
+        let dot = std.text.rfind(name, ".") catch { NotFound {} => name.len() }
+        if !ids.contains(name[0..dot].clone()) { orphans.push(name.clone()) }
+    }
+    for name in delete_files(thumbs_dir, orphans) { left.push(name.clone()) }
+    left
+}
+
+/// Run once at startup and after a restore, before anything downloads: downloads the last run left
+/// unfinished become errors the user can retry. Returns how many there were.
+pub fn recover_incomplete_ingests(audio_dir: str) -> u64 needs { sql.Db, std.sys.Fs, api.Events } fails { sql.Error } {
+    let ids = sql.column<str>(sql"SELECT id FROM tracks WHERE status IN ('queued', 'downloading')")?
+    for id in ids {
+        let _ = purge_track_cache_files(audio_dir, id)
+        let _ = sql"UPDATE tracks SET status = 'error', error_message = $INTERRUPTED_INGEST_ERROR_MESSAGE WHERE id = $id".exec()?
+        api.Events.emit(.TrackUpdated { track_id: id.clone() })
+    }
+    ids.len()
+}

@@ -1,0 +1,53 @@
+/// Times as the player shows them, and what it derives from a track.
+namespace text
+
+priv fn two_digits(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+/// `mm:ss.t`, rounded to tenths.
+pub fn format_time(seconds: f64) -> str {
+    if !seconds.is_finite() || seconds < 0.0 { return "00:00.0" }
+    let total_tenths = (seconds * 10.0).round().to_u64()
+    let minutes = total_tenths / 600
+    let whole = total_tenths % 600 / 10
+    "${two_digits(minutes)}:${two_digits(whole)}.${total_tenths % 10}"
+}
+
+/// `m:ss`, truncated to whole seconds.
+pub fn format_duration(seconds: f64) -> str {
+    if !seconds.is_finite() || seconds < 0.0 { return "0:00" }
+    let whole = seconds.floor().to_u64()
+    "${whole / 60}:${two_digits(whole % 60)}"
+}
+
+/// The slice standing for the whole of `track`; `name` is the `table.fullTrack` message.
+pub fn create_default_full_segment(track: api.Track, name: str) -> api.Segment {
+    api.Segment {
+        id: "fallback_${track.id}",
+        track_id: track.id.clone(),
+        name: name.clone(),
+        start_time: 0.0,
+        end_time: if track.duration > 0.5 { track.duration } else { 0.5 },
+        color: api.DEFAULT_SEGMENT_COLOR,
+        sort_order: 0,
+        created_at: .None,
+    }
+}
+
+/// No segment, or the synthetic `fallback_` one, means the whole track is playing rather than
+/// one of its slices.
+pub fn is_full_track_segment(segment_id: Option<str>) -> bool {
+    match segment_id {
+        .Some(id) => id.starts_with("fallback_"),
+        .None => true,
+    }
+}
+
+/// The download queue's order: what is downloading, then by queue position, then oldest first.
+pub fn compare_downloading_tracks(collation: Collation, a: api.Track, b: api.Track) -> Ordering {
+    (b.status == .Downloading).cmp(a.status == .Downloading)
+        .then((a.download_index ?? std.u64.MAX).cmp(b.download_index ?? std.u64.MAX))
+        .then((a.created_at ?? 0).cmp(b.created_at ?? 0))
+        .then_with { => locale_compare(collation, a.id, b.id) }
+}

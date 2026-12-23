@@ -1,0 +1,8 @@
+/// `text`: the interface's pure rules over the `api` types (`namespace text`): Vietnamese-aware
+/// search, the browser's title ordering, sorting, the Home shelves, the playlist tree and the
+/// saved queue.
+Package {
+    name: "text"
+    caps: []
+    deps: [Dep { name: "api" }]
+}

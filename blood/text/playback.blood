@@ -1,0 +1,174 @@
+/// Rules of playback (`plays`, `soundCheck`), and which row is playing (`activeItemIndex`).
+namespace text
+
+/// Last.fm's rule: a song longer than 30 seconds counts once half of it, or 4 minutes of it,
+/// has been heard.
+pub fn play_threshold(length_seconds: f64) -> Option<f64> {
+    if length_seconds > 30.0 {
+        .Some(if length_seconds / 2.0 < 240.0 { length_seconds / 2.0 } else { 240.0 })
+    } else {
+        .None
+    }
+}
+
+/// Adds up the time heard of one play. Times are where playback is, in seconds, and when, in
+/// milliseconds on a monotonic clock.
+@derive(Copy)
+pub struct ListenCounter {
+    priv threshold: Option<f64>,
+    priv heard: f64,
+    priv last_time: f64,
+    priv last_at: f64,
+    priv counted: bool,
+}
+
+pub fn create_listen_counter(length_seconds: f64, start_time: f64, started_at: f64) -> ListenCounter {
+    ListenCounter {
+        threshold: play_threshold(length_seconds),
+        heard: 0.0,
+        last_time: start_time,
+        last_at: started_at,
+        counted: false,
+    }
+}
+
+/// Playback reports where it is as it plays. True once: when the time heard first reaches the
+/// threshold. Each report adds as far as playback moved on, but no more than the clock did: a
+/// seek adds no more than the moment it took, and a stall adds nothing.
+pub fn ListenCounter.tick(mut c: ListenCounter, time: f64, at: f64) -> bool {
+    let moved = time - c.last_time
+    let elapsed = (at - c.last_at) / 1000.0
+    c.last_time = time
+    c.last_at = at
+    if moved > 0.0 && elapsed > 0.0 { c.heard += if moved < elapsed { moved } else { elapsed } }
+    let threshold = c.threshold ?? return false
+    if c.counted || c.heard < threshold { return false }
+    c.counted = true
+    true
+}
+
+/// Playback carries on from here after a pause; wherever it was moved to meanwhile wasn't heard.
+pub fn ListenCounter.resume_from(mut c: ListenCounter, time: f64, at: f64) {
+    c.last_time = time
+    c.last_at = at
+}
+
+// Sound Check plays every song at one loudness, -14 LUFS as Spotify's Normal does
+priv const TARGET_LOUDNESS: f64 = -14.0
+// The headroom Spotify keeps for lossy files (support.spotify.com/artists/article/loudness-normalization)
+priv const PEAK_CEILING: f64 = -1.0
+
+/// The volume factor for a song: turned down all the way, but raised only as far as leaves its
+/// true peak 1 dB below full scale. 1 until both are measured.
+pub fn sound_check_gain(loudness: Option<f64>, true_peak: Option<f64>) -> f64 {
+    let measured = loudness ?? return 1.0
+    let peak = true_peak ?? return 1.0
+    let gain = std.f64.pow(10.0, (TARGET_LOUDNESS - measured) / 20.0)
+    if gain <= 1.0 { return gain }
+    let ceiling = std.f64.pow(10.0, (PEAK_CEILING - peak) / 20.0)
+    let raised = if gain < ceiling { gain } else { ceiling }
+    if raised > 1.0 { raised } else { 1.0 }
+}
+
+/// How far a row slides while another is dragged over its list, to show the order a drop would
+/// make: the rows between the dragged row and the target move one place toward the dragged
+/// row's old spot, and the dragged row moves into the gap they leave at the target.
+pub fn drag_shift(index: u64, dragged: Option<u64>, over: Option<u64>, row_size: f64) -> f64 {
+    let from = dragged ?? return 0.0
+    let to = over ?? return 0.0
+    if index == from {
+        (to.to_f64() - from.to_f64()) * row_size
+    } else if to < from && index >= to && index < from {
+        row_size
+    } else if to > from && index > from && index <= to {
+        -row_size
+    } else {
+        0.0
+    }
+}
+
+/// What is playing, as far as the player knows.
+pub struct ActivePlayback {
+    pub queue_item_id: Option<str> = .None,
+    pub track_id: Option<str> = .None,
+    pub segment_id: Option<str> = .None,
+    /// Whether the segment playing is the synthetic one for the whole track.
+    pub is_fallback_segment: Option<bool> = .None,
+}
+
+/// `value` when it says something: the interface treats `""` like a missing value.
+priv fn present(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) if text.len() > 0 => .Some(text.clone()),
+        _ => .None,
+    }
+}
+
+/// The segment playing when it is one of the track's own slices.
+priv fn playing_slice(active: ActivePlayback) -> Option<str> {
+    match present(active.segment_id) {
+        .Some(id) if !id.starts_with("fallback_") => .Some(id),
+        _ => .None,
+    }
+}
+
+priv fn first_position(count: u64, matches: u64 -> bool) -> Option<u64> {
+    for i in 0..count {
+        if matches(i) { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether `item` is the slice `slice`, going by the segment it carries, else the one it names.
+priv fn is_item_of_segment(item: api.PlaylistItemWithDetails, slice: str) -> bool {
+    if item.segment is .Some(segment) { return segment.id == slice }
+    item.segment_id is .Some(id) && id == slice
+}
+
+/// The playing row of a playlist: its queue entry (a playlist can hold a song twice), else the
+/// slice playing, else its track, preferring the whole-track entry when that is what plays.
+pub fn find_active_playlist_item_index(items: [api.PlaylistItemWithDetails], active: ActivePlayback) -> Option<u64> {
+    if present(active.queue_item_id) is .Some(queued) {
+        if first_position(items.len(), { i => items[i].id == queued }) is .Some(at) { return .Some(at) }
+    }
+    if playing_slice(active) is .Some(slice) {
+        if first_position(items.len(), { i => is_item_of_segment(items[i], slice) }) is .Some(at) { return .Some(at) }
+    }
+    let track = present(active.track_id) ?? return .None
+    if active.is_fallback_segment == .Some(true) {
+        if first_position(items.len(), { i => items[i].track.id == track && present(items[i].segment_id) is .None }) is .Some(at) {
+            return .Some(at)
+        }
+    }
+    first_position(items.len(), { i => items[i].track.id == track })
+}
+
+/// The playing row of the Mix page. A slice playing never lights the whole-track row.
+pub fn find_active_mixed_item_index(items: [MixedItem], active: ActivePlayback) -> Option<u64> {
+    if playing_slice(active) is .Some(slice) {
+        if first_position(items.len(), { i => items[i].kind is .Slice { segment } && segment.id == slice }) is .Some(at) {
+            return .Some(at)
+        }
+        if active.is_fallback_segment == .Some(false) { return .None }
+    }
+    let track = present(active.track_id) ?? return .None
+    if active.is_fallback_segment != .Some(false) {
+        if first_position(items.len(), { i => items[i].kind is .Track && items[i].track.id == track }) is .Some(at) {
+            return .Some(at)
+        }
+    }
+    first_position(items.len(), { i => items[i].track.id == track })
+}
+
+/// The playing row of the Slices page.
+pub fn find_active_slice_item_index(items: [SliceItem], segment_id: Option<str>) -> Option<u64> {
+    let slice = present(segment_id) ?? return .None
+    first_position(items.len(), { i => items[i].segment.id == slice })
+}
+
+/// The playing row of the Tracks page, none while one of the track's slices plays.
+pub fn find_active_track_index(tracks: [api.Track], track_id: Option<str>, is_fallback_segment: Option<bool>) -> Option<u64> {
+    let track = present(track_id) ?? return .None
+    if is_fallback_segment == .Some(false) { return .None }
+    first_position(tracks.len(), { i => tracks[i].id == track })
+}

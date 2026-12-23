@@ -1,0 +1,141 @@
+/// The public surface: the `Open` layer, the `Sqlite` service for what `sql.Db` doesn't cover, and
+/// the `Session` layer for callers that want SQLite's own error messages.
+namespace winsqlite
+
+@derive(Copy, Eq, Show)
+pub enum CheckpointMode { Passive, Truncate }
+
+/// What `PRAGMA wal_checkpoint` answers: `log` frames in the write-ahead log and how many of them
+/// were moved into the database (`-1` when it isn't in WAL mode). `busy` means a reader blocked it.
+@derive(Copy, Eq, Show)
+pub struct CheckpointStatus {
+    pub busy: bool,
+    pub log: i64,
+    pub checkpointed: i64,
+}
+
+/// File-level operations on the connection behind `sql.Db`. They wait for their turn like any
+/// query, so call them outside a transaction.
+pub service Sqlite {
+    /// Writes a compact copy of the database to `path`, which must not exist or be empty. Commits
+    /// still in the write-ahead log are included.
+    fn vacuum_into(path: str) fails { Failure }
+
+    fn checkpoint(mode: CheckpointMode) -> CheckpointStatus fails { Failure }
+
+    /// The lines of `PRAGMA integrity_check`: `["ok"]`, or one line per problem.
+    fn integrity_check() -> Vec<str> fails { Failure }
+
+    /// Like `integrity_check`, without the slow comparison of indexes against their tables.
+    fn quick_check() -> Vec<str> fails { Failure }
+
+    /// Empties the write-ahead log into the database and closes the file, so it can be moved or
+    /// replaced. Until `reopen`, queries fail with `sql.Error.Connection`. Closing twice is fine.
+    fn close() fails { Failure }
+
+    /// Closes the current file, if any, and opens `path` with the options given to `Open`. If that
+    /// fails, the database stays closed.
+    fn reopen(path: str) fails { Failure }
+}
+
+/// `sql.Db`'s operations with the full `Failure`, for `Session` to build on.
+pub service Statements {
+    priv fn statement(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { Failure }
+    priv fn script(s: str) fails { Failure }
+    priv fn start(mode: sql.TxMode) -> u64 fails { Failure }
+    priv fn finish(tx_id: u64, statement: str) fails { Failure }
+}
+
+/// What `sql.Error` leaves out.
+pub service LastError {
+    /// SQLite's message for the latest failure in this `Session`, such as
+    /// `"UNIQUE constraint failed: tracks.id"`, or `""`. `Decode` and `NotFound` don't come from
+    /// SQLite and leave it as it was, so look at the kind of error first.
+    fn last_error() -> str
+}
+
+/// The settings the library database runs with. They're per connection, except WAL, which the file
+/// remembers.
+pub const LIBRARY_SETUP: str = "PRAGMA trusted_schema = OFF; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;"
+
+pub struct OpenOptions {
+    pub mode: OpenMode = .ReadWriteCreate,
+    /// SQL run on every connection right after it opens. Pass `""` for a file you only inspect.
+    pub setup: str = LIBRARY_SETUP,
+    /// How long SQLite waits for a lock another process holds.
+    pub busy_ms: u64 = 5_000,
+    /// How long a caller waits for its turn on the connection before failing with `Busy`.
+    pub wait_ms: u64 = 60_000,
+    pub stmt_cache: sql.StmtCache = .Lru { cap: 64 },
+}
+
+priv fn open_options(path: str, options: OpenOptions) -> Pool needs { Lib } fails { Failure } {
+    let cache_cap = options.stmt_cache.cap() catch { _ => fail usage("use StmtCache.Off instead of a cache of 0") }
+    let conn = ConnOptions { mode: options.mode, setup: options.setup.clone(), busy_ms: options.busy_ms, cache_cap }
+    pool_open(path, move conn, options.wait_ms)?
+}
+
+/// Opens a database file (or `":memory:"`) on one connection that any number of tasks and threads
+/// take turns with, and closes it when the scope ends.
+pub layer Open(path: str, options: OpenOptions): sql.Db, Sqlite, Statements needs { Lib } fails { Failure } {
+    let pool: Pool = open_options(path, options)?
+    defer pool_close(move pool)
+
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        pool_run(pool, tx, kind, s, params, stmt_id) catch { e => fail e.kind }
+    }
+    fn exec_script(s: str) fails { sql.Error } { pool_exec_script(pool, s) catch { e => fail e.kind } }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { pool_begin(pool, mode) catch { e => fail e.kind } }
+    fn commit(tx_id: u64) fails { sql.Error } { pool_end(pool, tx_id, "COMMIT") catch { e => fail e.kind } }
+    fn rollback(tx_id: u64) fails { sql.Error } { pool_end(pool, tx_id, "ROLLBACK") catch { e => fail e.kind } }
+
+    fn statement(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { Failure } {
+        pool_run(pool, tx, kind, s, params, stmt_id)?
+    }
+    fn script(s: str) fails { Failure } { pool_exec_script(pool, s)? }
+    fn start(mode: sql.TxMode) -> u64 fails { Failure } { pool_begin(pool, mode)? }
+    fn finish(tx_id: u64, statement: str) fails { Failure } { pool_end(pool, tx_id, statement)? }
+
+    fn vacuum_into(dest: str) fails { Failure } {
+        let _ = pool_run(pool, .Auto, .Exec, "VACUUM INTO ?1", [sql.Val.Text(dest.clone())], 0)?
+    }
+    fn checkpoint(mode: CheckpointMode) -> CheckpointStatus fails { Failure } { pool_checkpoint(pool, mode)? }
+    fn integrity_check() -> Vec<str> fails { Failure } { pool_lines(pool, "PRAGMA integrity_check")? }
+    fn quick_check() -> Vec<str> fails { Failure } { pool_lines(pool, "PRAGMA quick_check")? }
+    fn close() fails { Failure } { pool_shut(pool)? }
+    fn reopen(new_path: str) fails { Failure } { pool_reopen(pool, new_path)? }
+}
+
+/// Keeps the message and returns the kind. Once SQLite has ended a transaction by itself, the
+/// clean-up after it fails too; that says nothing new, so the message of what ended it stays.
+priv fn noted(last: std.sync.Mutex<str>, move f: Failure) -> sql.Error {
+    let kind = f.kind
+    if !(kind is .Transaction) { std.sync.Mutex.with(last, |mut text| { text = f.message.clone() }) }
+    kind
+}
+
+priv fn message(last: std.sync.Mutex<str>) -> str {
+    std.sync.Mutex.with(last, |mut text| -> str { text.clone() })
+}
+
+/// `sql.Db` for one caller, who alone can read what went wrong in it. Provide it around one piece
+/// of work, such as a request, outside any transaction:
+///
+/// ```blood
+/// provide { winsqlite.Session } { store.create_track(track) catch { e => .. winsqlite.LastError.last_error() .. } }
+/// ```
+pub layer Session: sql.Db, LastError needs { Statements } {
+    let last: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
+
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        Statements.statement(tx, kind, s, params, stmt_id) catch { e => fail noted(last, e) }
+    }
+    fn exec_script(s: str) fails { sql.Error } { Statements.script(s) catch { e => fail noted(last, e) } }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { Statements.start(mode) catch { e => fail noted(last, e) } }
+    fn commit(tx_id: u64) fails { sql.Error } { Statements.finish(tx_id, "COMMIT") catch { e => fail noted(last, e) } }
+    fn rollback(tx_id: u64) fails { sql.Error } { Statements.finish(tx_id, "ROLLBACK") catch { e => fail noted(last, e) } }
+
+    fn last_error() -> str { message(last) }
+}

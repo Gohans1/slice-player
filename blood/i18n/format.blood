@@ -1,0 +1,43 @@
+namespace i18n
+
+/// `Intl.NumberFormat(tag).format(value)` for the counts the interface shows.
+pub fn format_number(l: Locale, value: u64) -> str {
+    let digits = "$value"
+    let separator = match l.digits {
+        .Comma | .Indian => ",",
+        .Period => ".",
+        .Apostrophe => "'",
+        .Space => "\u{a0}",
+        .NarrowSpace => "\u{202f}",
+    }
+    // Indian grouping: three digits, then pairs
+    let step = if l.digits == .Indian { 2 } else { 3 }
+    let out = ""
+    for i in 0..digits.len() {
+        let left = digits.len() - i
+        if i > 0 && left >= 3 && (left - 3) % step == 0 { out.push(separator) }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// `Intl.ListFormat(tag).format(items)`: the items joined as a sentence names them.
+pub fn format_list(l: Locale, items: [str]) -> str {
+    let and = match l.lang {
+        .En => "and",
+        .Vi => "và",
+    }
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 {
+            if i + 1 < items.len() {
+                out.push(", ")
+            } else {
+                if l.serial_comma && items.len() > 2 { out.push(",") }
+                out.push(" $and ")
+            }
+        }
+        out.push(items[i])
+    }
+    out
+}

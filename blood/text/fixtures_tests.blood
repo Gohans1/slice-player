@@ -1,0 +1,78 @@
+/// The `api` records the tests start from; a test sets what it is about with `..`.
+namespace text
+
+priv fn a_track(id: str) -> api.Track {
+    api.Track {
+        id: id.clone(),
+        source_type: .Local,
+        source_uri: "",
+        title: "",
+        artist: "",
+        duration: 200.0,
+        thumbnail_url: "",
+        file_path: .None,
+        peaks_json: .None,
+        status: .Ready,
+        error_message: .None,
+        volume: 1.0,
+        loudness: .None,
+        true_peak: .None,
+        created_at: .None,
+        segment_count: .None,
+        download_index: .None,
+    }
+}
+
+priv fn a_segment(id: str, track_id: str) -> api.Segment {
+    api.Segment {
+        id: id.clone(),
+        track_id: track_id.clone(),
+        name: "",
+        start_time: 0.0,
+        end_time: 0.0,
+        color: api.DEFAULT_SEGMENT_COLOR,
+        sort_order: 0,
+        created_at: .None,
+    }
+}
+
+priv fn a_playlist(id: str) -> api.Playlist {
+    api.Playlist {
+        id: id.clone(),
+        name: "",
+        created_at: 0,
+        updated_at: 0,
+        is_custom_ordered: false,
+        is_mix: false,
+        cover_track_id: .None,
+        parent_id: .None,
+        item_count: 0,
+        cover_url: .None,
+        mosaic_urls: .None,
+        source_ids: .None,
+    }
+}
+
+/// A playlist row for the whole of `track`.
+priv fn an_item(id: str, move track: api.Track) -> api.PlaylistItemWithDetails {
+    api.PlaylistItemWithDetails {
+        id: id.clone(),
+        playlist_id: "pl",
+        track_id: track.id.clone(),
+        segment_id: .None,
+        sort_order: 0,
+        added_at: 0,
+        track,
+        segment: .None,
+    }
+}
+
+/// A playlist row for the slice `segment_id` of `track`.
+priv fn a_slice_item(id: str, segment_id: str, move track: api.Track) -> api.PlaylistItemWithDetails {
+    let segment = a_segment(segment_id, track.id)
+    api.PlaylistItemWithDetails {
+        segment_id: .Some(segment_id.clone()),
+        segment: .Some(segment),
+        ..an_item(id, track)
+    }
+}

@@ -1,0 +1,217 @@
+namespace store
+
+priv fn add_song(id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = create_track(api.NewTrack { id: id.clone(), source_type: .Local, source_uri: "C:/music/$id.mp3", title: "Song $id", duration: 120.0, thumbnail_url: "https://img/$id.jpg" })?
+}
+
+priv fn add_chorus(track_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = create_segment(api.NewSegment { id: "$track_id-chorus", track_id: track_id.clone(), name: "Chorus", start_time: 10.0, end_time: 20.0 })?
+}
+
+priv fn entry(track_id: str) -> api.BatchPlaylistItemInput { api.BatchPlaylistItemInput { track_id: track_id.clone() } }
+
+/// What a playlist shows, as `track` or `track/segment`.
+priv fn shown(playlist_id: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    [match item.segment_id { .Some(id) => "${item.track_id}/$id", .None => item.track_id.clone() } for item in get_playlist_items(playlist_id)?]
+}
+
+priv fn listed(id: str) -> api.Playlist needs { sql.Db } fails { sql.Error } {
+    for playlist in list_playlists()? { if playlist.id == id { return playlist.clone() } }
+    fail sql.Error.NotFound
+}
+
+test "a playlist puts new items first until it's ordered by hand" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        migrate()?
+        for id in ["a", "b", "c"] { add_song(id)? }
+        add_chorus("a")?
+        let playlist = create_playlist("  Road\u{a0}", .None, .None)?
+        assert playlist.name == "Road"
+        assert playlist.id.starts_with("pl_")
+        assert playlist.item_count == 0
+        assert !playlist.is_custom_ordered
+
+        let song = add_playlist_item(playlist.id, "a", .None)?
+        let other = add_playlist_item(playlist.id, "b", .Some(" "))?
+        let chorus = add_playlist_item(playlist.id, "a", .Some("a-chorus"))?
+        assert (chorus.segment is .Some(segment) && segment.name == "Chorus")
+        assert add_playlist_item(playlist.id, "a", .Some("a-chorus"))?.id == chorus.id
+        assert shown(playlist.id)? == ["a/a-chorus", "b", "a"]
+
+        assert !reorder_playlist_items(playlist.id, [song.id.clone(), other.id.clone()])?
+        assert !reorder_playlist_items(playlist.id, [song.id.clone(), other.id.clone(), other.id.clone()])?
+        assert !reorder_playlist_items(playlist.id, [song.id.clone(), other.id.clone(), "elsewhere"])?
+        assert reorder_playlist_items(playlist.id, [other.id.clone(), song.id.clone(), chorus.id.clone()])?
+        assert shown(playlist.id)? == ["b", "a", "a/a-chorus"]
+        assert (get_playlist(playlist.id)? is .Some(found) && found.is_custom_ordered && found.item_count == 3)
+        assert !reorder_playlist_items("gone", [])?
+    }
+}
+
+test "playlists are listed last changed first" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        migrate()?
+        for name in ["middle", "latest", "earliest"] { let _ = create_playlist(name, .None, .None)? }
+        sql.exec_script("UPDATE playlists SET updated_at = CASE name WHEN 'latest' THEN 3 WHEN 'middle' THEN 2 ELSE 1 END")?
+        assert [playlist.name.clone() for playlist in list_playlists()?] == ["latest", "middle", "earliest"]
+    }
+}
+
+test "a library that already holds an item twice can still be changed" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        migrate()?
+        add_song("a")?
+        let parent = create_playlist("Parent", .None, .None)?
+        let child = create_playlist("Child", .None, .Some(parent.id.clone()))?
+        sql.exec_script("DROP INDEX idx_playlist_items_unique")?
+        for (playlist_id, id) in [(parent.id.clone(), "i1"), (parent.id.clone(), "i2"), (child.id.clone(), "c1"), (child.id.clone(), "c2")] {
+            assert sql"INSERT INTO playlist_items (id, playlist_id, track_id) VALUES ($id, $playlist_id, ${"a"})".exec()? == 1
+        }
+
+        assert add_playlist_item(parent.id, "a", .None)?.id == "i1"
+        assert remove_playlist_items_batch(parent.id, ["i2"])? == 1
+        assert [item.id.clone() for item in get_playlist_items(parent.id)?] == ["i1"]
+        assert get_playlist_items(child.id)?.is_empty()
+    }
+}
+
+test "a playlist refuses what isn't in the library" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        migrate()?
+        for id in ["a", "b"] { add_song(id)? }
+        add_chorus("a")?
+        let playlist = create_playlist("Road", .None, .None)?
+        assert try { let _ = create_playlist(" \n", .None, .None)?; false } catch { Error.EmptyPlaylistName => true, _ => ? }
+        assert try { let _ = add_playlist_item("gone", "a", .None)?; false } catch { Error.PlaylistNotFound(_) => true, _ => ? }
+        assert try { let _ = add_playlist_item(playlist.id, "gone", .None)?; false } catch { Error.TrackNotFound(_) => true, _ => ? }
+        assert try { let _ = add_playlist_item(playlist.id, "b", .Some("a-chorus"))?; false } catch { Error.SegmentNotFound { .. } => true, _ => ? }
+        assert try { let _ = update_playlist(playlist.id, "")?; false } catch { Error.EmptyPlaylistName => true, _ => ? }
+        assert update_playlist("gone", "Name")? == .None
+        assert (update_playlist(playlist.id, " Gym ")? is .Some(renamed) && renamed.name == "Gym")
+        assert shown(playlist.id)?.is_empty()
+    }
+}
+
+test "artwork is the chosen cover or the first four thumbnails" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        migrate()?
+        for id in ["1", "2", "3", "4", "5", "outsider"] { add_song(id)? }
+        add_chorus("1")?
+        let _ = create_track(api.NewTrack { id: "bare", source_type: .Local, source_uri: "bare", title: "No thumbnail", duration: 100.0 })?
+        let playlist = create_playlist("Mosaic", .None, .None)?
+        let chorus: api.BatchPlaylistItemInput = api.BatchPlaylistItemInput { segment_id: .Some("1-chorus"), ..entry("1") }
+        let items = add_playlist_items_batch(playlist.id, [entry("bare"), entry("1"), chorus, entry("2"), entry("3"), entry("4"), entry("5")])?
+        let ids: Vec<str> = [item.id.clone() for item in items]
+        assert reorder_playlist_items(playlist.id, ids)?
+        assert listed(playlist.id)?.mosaic_urls == .Some(["https://img/1.jpg", "https://img/2.jpg", "https://img/3.jpg", "https://img/4.jpg"])
+        assert listed(playlist.id)?.cover_url == .None
+
+        assert (set_playlist_cover(playlist.id, .Some("2"))? is .Some(covered) && covered.cover_track_id == .Some("2"))
+        assert listed(playlist.id)?.cover_url == .Some("https://img/2.jpg")
+        assert try { let _ = set_playlist_cover(playlist.id, .Some("outsider"))?; false } catch { Error.TrackNotInPlaylist => true, _ => ? }
+        assert (set_playlist_cover(playlist.id, .None)? is .Some(plain) && plain.cover_track_id == .None)
+        assert set_playlist_cover("gone", .None)? == .None
+    }
+}
+
+test "a batch keeps its order, repeats nothing and skips what's gone" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        migrate()?
+        for id in ["a", "b"] { add_song(id)? }
+        add_chorus("a")?
+        let playlist = create_playlist("Batch", .None, .None)?
+        let misplaced: api.BatchPlaylistItemInput = api.BatchPlaylistItemInput { segment_id: .Some("a-chorus"), ..entry("b") }
+        let added = add_playlist_items_batch(playlist.id, [entry("b"), entry("gone"), entry("a"), misplaced, entry("b")])?
+        let tracks: Vec<str> = [item.track_id.clone() for item in added]
+        assert tracks == ["b", "a", "b"]
+        assert added[0].id == added[2].id
+        assert shown(playlist.id)? == ["b", "a"]
+
+        let other = create_playlist("Other", .None, .None)?
+        let chorus = add_playlist_item(other.id, "a", .Some("a-chorus"))?
+        assert get_playlist_memberships("a", .None, true)?.len() == 2
+        assert get_playlist_memberships("a", .None, false)? == [api.PlaylistMembership { playlist_id: playlist.id.clone(), item_id: added[1].id.clone() }]
+        assert get_playlist_memberships("a", .Some("a-chorus"), false)? == [api.PlaylistMembership { playlist_id: other.id.clone(), item_id: chorus.id.clone() }]
+    }
+}
+
+test "a mix shows its sources' items in order, each once" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        migrate()?
+        for id in ["1", "2", "3", "4"] { add_song(id)? }
+        add_chorus("1")?
+        let a = create_playlist("A", .None, .None)?
+        let b = create_playlist("B", .None, .None)?
+        let c = create_playlist("C", .None, .None)?
+        let mix = create_mix_playlist("A + B", [b.id.clone(), a.id.clone(), b.id.clone()])?
+        assert mix.is_mix && mix.source_ids == .Some([b.id.clone(), a.id.clone()])
+        assert (set_mix_sources(mix.id, [a.id.clone(), b.id.clone()])? is .Some(turned) && turned.source_ids == .Some([a.id.clone(), b.id.clone()]))
+
+        let _ = add_playlist_items_batch(a.id, [entry("1"), entry("2")])?
+        let _ = add_playlist_items_batch(b.id, [entry("1"), entry("3")])?
+        assert shown(mix.id)? == ["1", "2", "3"]
+        assert get_playlist_items(mix.id)?[0].playlist_id == a.id
+        let _ = add_playlist_item(b.id, "1", .Some("1-chorus"))?
+        assert get_playlist(mix.id)? is .Some(found) && found.item_count == 4
+
+        assert try { let _ = create_mix_playlist("Solo", [a.id.clone(), a.id.clone()])?; false } catch { Error.TooFewMixSources => true, _ => ? }
+        assert try { let _ = create_mix_playlist("Ghost", [a.id.clone(), "missing"])?; false } catch { Error.PlaylistNotFound(_) => true, _ => ? }
+        assert try { let _ = create_mix_playlist("Nested", [mix.id.clone(), c.id.clone()])?; false } catch { Error.MixSourceIsMix => true, _ => ? }
+        assert try { let _ = set_mix_sources(mix.id, [mix.id.clone(), a.id.clone()])?; false } catch { Error.MixIncludesItself => true, _ => ? }
+        assert try { let _ = set_mix_sources(a.id, [b.id.clone(), c.id.clone()])?; false } catch { Error.NotAMix => true, _ => ? }
+        assert try { let _ = add_playlist_item(mix.id, "4", .None)?; false } catch { Error.MixHoldsNoItems => true, _ => ? }
+        assert try { let _ = create_playlist("Below", .None, .Some(mix.id.clone()))?; false } catch { Error.ParentIsMix => true, _ => ? }
+
+        assert set_playlist_cover(mix.id, .Some("3"))? is .Some(_)
+        assert try { let _ = set_playlist_cover(mix.id, .Some("4"))?; false } catch { Error.TrackNotInPlaylist => true, _ => ? }
+        let shelf = listed(mix.id)?
+        assert shelf.item_count == 4
+        assert shelf.cover_url == .Some("https://img/3.jpg")
+        assert shelf.mosaic_urls == .Some(["https://img/1.jpg", "https://img/2.jpg", "https://img/3.jpg"])
+
+        let affected = get_affected_playlist_ids_for_tracks(["3"])?
+        assert affected == [b.id.clone(), mix.id.clone()]
+        assert get_affected_playlist_ids_for_segments(["1-chorus"])? == [b.id.clone(), mix.id.clone()]
+        assert delete_playlist(a.id, false)?
+        assert get_playlist(mix.id)? is .Some(left) && left.source_ids == .Some([b.id.clone()])
+    }
+}
+
+test "a sub-playlist fills its parent, and removing from the parent empties it" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        migrate()?
+        for id in ["1", "2"] { add_song(id)? }
+        let parent = create_playlist("Parent", .None, .None)?
+        let one = create_playlist("One", .None, .Some(parent.id.clone()))?
+        let two = create_playlist("Two", .None, .Some(parent.id.clone()))?
+        assert one.parent_id == .Some(parent.id.clone())
+        assert try { let _ = create_playlist("Grandchild", .None, .Some(one.id.clone()))?; false } catch { Error.ParentIsNested => true, _ => ? }
+        assert try { let _ = create_playlist("Orphan", .None, .Some("gone"))?; false } catch { Error.ParentNotFound(_) => true, _ => ? }
+
+        let _ = add_playlist_item(one.id, "1", .None)?
+        let _ = add_playlist_item(two.id, "1", .None)?
+        let bubbled = get_playlist_items(parent.id)?
+        assert bubbled.len() == 1
+        assert remove_playlist_item(parent.id, bubbled[0].id)?
+        assert !remove_playlist_item(parent.id, bubbled[0].id)?
+        for id in [parent.id.clone(), one.id.clone(), two.id.clone()] { assert shown(id)?.is_empty() }
+
+        let _ = add_playlist_items_batch(one.id, [entry("1"), entry("2")])?
+        assert shown(parent.id)? == ["1", "2"]
+        let ids: Vec<str> = [item.id.clone() for item in get_playlist_items(one.id)?]
+        assert remove_playlist_items_batch(one.id, [ids[0].clone()])? == 1
+        assert shown(parent.id)? == ["1", "2"]
+        let parent_ids: Vec<str> = [item.id.clone() for item in get_playlist_items(parent.id)?]
+        assert remove_playlist_items_batch(parent.id, parent_ids)? == 2
+        assert shown(one.id)?.is_empty()
+
+        assert delete_playlist(parent.id, true)?
+        assert get_playlist(parent.id)? == .None
+        assert (get_playlist(one.id)? is .Some(promoted) && promoted.parent_id == .None)
+        let top = create_playlist("Top", .None, .None)?
+        let nested = create_playlist("Nested", .None, .Some(top.id.clone()))?
+        assert delete_playlist(top.id, false)?
+        assert get_playlist(nested.id)? == .None
+        assert !delete_playlist(top.id, false)?
+    }
+}

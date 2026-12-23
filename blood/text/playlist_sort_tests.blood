@@ -1,0 +1,126 @@
+namespace text
+
+priv fn entry(id: str, added_at: i64, sort_order: i64, track_created_at: Option<i64>) -> api.PlaylistItemWithDetails {
+    let track = api.Track { created_at: track_created_at, ..a_track("trk_1") }
+    api.PlaylistItemWithDetails { added_at, sort_order, ..an_item(id, track) }
+}
+
+priv fn three_entries() -> Vec<api.PlaylistItemWithDetails> {
+    [entry("pli_1", 1000, 0, .None), entry("pli_2", 2000, 1, .None), entry("pli_3", 3000, 2, .None)]
+}
+
+priv fn playlist_ids(items: [api.PlaylistItemWithDetails], mode: PlaylistSortMode, random_order: [str], custom: bool) -> Vec<str> {
+    let ids: Vec<str> = []
+    for i in get_sorted_playlist_items(items, mode, random_order, custom, .Root) { ids.push(items[i].id.clone()) }
+    ids
+}
+
+test "a playlist sorts by when its items were added" {
+    assert playlist_ids(three_entries(), .Newest, [], false) == ["pli_3", "pli_2", "pli_1"]
+    assert playlist_ids(three_entries(), .Oldest, [], false) == ["pli_1", "pli_2", "pli_3"]
+}
+
+test "Manual shows newest first until the playlist is reordered by hand" {
+    assert playlist_ids(three_entries(), .Manual, [], false) == ["pli_3", "pli_2", "pli_1"]
+    let reordered = [entry("pli_2", 2000, 0, .None), entry("pli_3", 3000, 1, .None), entry("pli_1", 1000, 2, .None)]
+    assert playlist_ids(reordered, .Manual, [], true) == ["pli_2", "pli_3", "pli_1"]
+}
+
+test "items added in one batch keep the same order in Newest and untouched Manual" {
+    let batch = [entry("batch_1", 1000, 0, .Some(10)), entry("batch_2", 1000, 1, .Some(10)), entry("batch_3", 1000, 2, .Some(10))]
+    assert playlist_ids(batch, .Newest, [], false) == ["batch_1", "batch_2", "batch_3"]
+    assert playlist_ids(batch, .Manual, [], false) == ["batch_1", "batch_2", "batch_3"]
+}
+
+test "items added in one batch are ordered by their tracks' age" {
+    let batch = [entry("old", 1000, 0, .Some(10)), entry("new", 1000, 1, .Some(30)), entry("mid", 1000, 2, .Some(20))]
+    assert playlist_ids(batch, .Newest, [], false) == ["new", "mid", "old"]
+    assert playlist_ids(batch, .Oldest, [], false) == ["old", "mid", "new"]
+}
+
+test "items nothing else tells apart go by id, the other way round in Oldest" {
+    let twins = [entry("pli_b", 1000, 0, .None), entry("pli_a", 1000, 0, .None)]
+    assert playlist_ids(twins, .Newest, [], false) == ["pli_a", "pli_b"]
+    assert playlist_ids(twins, .Oldest, [], false) == ["pli_b", "pli_a"]
+}
+
+test "Random follows its order, putting items it lacks last" {
+    assert playlist_ids(three_entries(), .Random, ["pli_2", "pli_1", "pli_3"], false) == ["pli_2", "pli_1", "pli_3"]
+    assert playlist_ids(three_entries(), .Random, ["pli_3"], false) == ["pli_3", "pli_1", "pli_2"]
+    assert playlist_ids(three_entries(), .Random, [], false) == ["pli_3", "pli_2", "pli_1"]
+}
+
+priv fn a_song(id: str, title: str, created_at: i64) -> api.Track {
+    api.Track { title: title.clone(), created_at: .Some(created_at), ..a_track(id) }
+}
+
+priv fn mix_rows() -> Vec<MixedItem> {
+    let slice = api.Segment { name: "Slice Z", ..a_segment("s", "t2") }
+    [
+        MixedItem { id: "m_1", track: a_song("t1", "Track A", 0), kind: .Track, created_at: .Some(100) },
+        MixedItem { id: "m_2", track: a_song("t2", "Track B", 0), kind: .Slice { segment: slice }, created_at: .Some(300) },
+        MixedItem { id: "m_3", track: a_song("t3", "Track C", 0), kind: .Track, created_at: .Some(200) },
+    ]
+}
+
+test "Mix rows sort by age, or follow the random order" {
+    assert get_sorted_mixed_items(mix_rows(), .Newest, [], .Root) == [1, 2, 0]
+    assert get_sorted_mixed_items(mix_rows(), .Oldest, [], .Root) == [0, 2, 1]
+    assert get_sorted_mixed_items(mix_rows(), .Random, ["m_3", "m_1", "m_2"], .Root) == [2, 0, 1]
+}
+
+priv fn slice_row(id: str, name: str, created_at: Option<i64>, track_created_at: i64) -> SliceItem {
+    let segment = api.Segment { name: name.clone(), created_at, ..a_segment(id, "t") }
+    let track = api.Track { created_at: .Some(track_created_at), ..a_track("t") }
+    SliceItem { id: id.clone(), segment, track }
+}
+
+test "slices sort by the slice's age, or follow the random order" {
+    let rows = [slice_row("sl_1", "Alpha", .Some(50), 50), slice_row("sl_2", "Beta", .Some(200), 200), slice_row("sl_3", "Gamma", .Some(100), 100)]
+    assert get_sorted_slice_items(rows, .Newest, [], .Root) == [1, 2, 0]
+    assert get_sorted_slice_items(rows, .Oldest, [], .Root) == [0, 2, 1]
+    assert get_sorted_slice_items(rows, .Random, ["sl_3", "sl_1", "sl_2"], .Root) == [2, 0, 1]
+}
+
+test "a slice without an age of its own takes its track's" {
+    let rows = [slice_row("sl_1", "Alpha", .Some(200), 100), slice_row("sl_2", "Beta", .None, 300)]
+    assert get_sorted_slice_items(rows, .Newest, [], .Root) == [1, 0]
+}
+
+test "tracks sort by age, or follow the random order" {
+    let songs = [a_song("tr_1", "A", 10), a_song("tr_2", "B", 30), a_song("tr_3", "C", 20)]
+    assert get_sorted_tracks(songs, .Newest, [], .Root) == [1, 2, 0]
+    assert get_sorted_tracks(songs, .Oldest, [], .Root) == [0, 2, 1]
+    assert get_sorted_tracks(songs, .Random, ["tr_3", "tr_2", "tr_1"], .Root) == [2, 1, 0]
+}
+
+test "tracks of one age sort by title in the given collation" {
+    let songs = [a_song("1", "ơi", 1), a_song("2", "oz", 1)]
+    assert get_sorted_tracks(songs, .Newest, [], .Vietnamese) == [1, 0]
+    assert get_sorted_tracks(songs, .Newest, [], .Root) == [0, 1]
+}
+
+test "shuffling keeps every id once" {
+    let ids: Vec<str> = ["a", "b", "c", "d", "e", "f", "g", "h"]
+    let rng = std.rand.seeded(7)
+    let shuffled = get_shuffled_entity_ids(ids, mut rng)
+    assert shuffled != ids
+    shuffled.sort()
+    assert shuffled == ids
+}
+
+priv fn downloading(id: str, status: api.TrackStatus, download_index: Option<u64>, created_at: Option<i64>) -> api.Track {
+    api.Track { status, download_index, created_at, ..a_track(id) }
+}
+
+test "downloading tracks come first, then queue position, then age" {
+    let queue = [
+        downloading("waiting", .Queued, .Some(1), .None),
+        downloading("old", .Queued, .None, .Some(1)),
+        downloading("new", .Queued, .None, .Some(2)),
+        downloading("active", .Downloading, .Some(5), .None),
+    ]
+    let order: Vec<u64> = [0, 1, 2, 3]
+    order.sort_by { a, b => compare_downloading_tracks(.Root, queue[a], queue[b]) }
+    assert order == [3, 0, 1, 2]
+}
