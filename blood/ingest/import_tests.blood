@@ -1,0 +1,295 @@
+namespace ingest
+
+@timeout(ms: 600_000)
+test "a restore replaces the library and tidies up" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("backup")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        put(path_in(dir, "data/x"), "")?
+        provide {
+            winsqlite.Lib, winsqlite.Open(path_in(dir, "data/music.db"), .{}), media.WaveformJobs.Memory, Announcements, SilentLog,
+            BackupLock.Memory, NoOtherWriters, Ingest.Memory(quiet_config(dir)),
+        } {
+            store.migrate()?
+            fill_old_library()?
+            assert library_text()? == OLD_LIBRARY
+            let archive = path_in(dir, "new.tar.gz")
+            write_new_library(archive, dir)?
+            assert import_library_archive(archive)?.message == "Khôi phục thư viện thành công: 2 bài, 0 lát cắt, 0 playlist."
+            assert library_text()? == NEW_LIBRARY
+            for folder in staging_folders(Ingest.config().paths) { assert !std.sys.Fs.exists(folder)? }
+            assert !Ingest.is_paused()
+            assert !BackupLock.is_restoring()
+        }
+    }
+}
+
+priv fn refusal_text(archive: str) -> str
+    needs { Ingest, BackupLock, LibraryWriters, Log, api.Events, media.WaveformJobs, winsqlite.Lib, winsqlite.Sqlite, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    match (try import_library_archive(archive)) { .Ok(_) => "restored", .Err(e) => e.message() }
+}
+
+@timeout(ms: 600_000)
+test "archives that are damaged or up to no good are refused and change nothing" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("backup")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        put(path_in(dir, "data/x"), "")?
+        provide {
+            winsqlite.Lib, winsqlite.Open(path_in(dir, "data/music.db"), .{}), media.WaveformJobs.Memory, Announcements, SilentLog,
+            BackupLock.Memory, NoOtherWriters, Ingest.Memory(quiet_config(dir)),
+        } {
+            store.migrate()?
+            fill_old_library()?
+            let archive = path_in(dir, "bad.tar.gz")
+            let good = database_with(path_in(dir, "good.db"), track_row("a", "local", "", ""))?
+            let song = entry("cache/audio/shared.opus", b"evil audio")
+            let cases: Vec<(str, Vec<(tar.Header, Vec<u8>)>)> = [
+                ("thiếu file music.db", [song.clone()]),
+                ("File âm thanh không hợp lệ", [song.clone(), entry("music.db", good), entry("cache/audio/../../../evil.mp3", b"x")]),
+                ("File âm thanh không hợp lệ", [entry("cache/audio/a.mp3:stream.mp3", b"x")]),
+                ("File âm thanh không hợp lệ", [entry("cache/audio/NUL.mp3", b"x")]),
+                ("File âm thanh không hợp lệ", [entry("cache/audio/evil.exe", b"x")]),
+                ("File ảnh bìa không hợp lệ", [entry("cache/thumbs/evil.svg", b"x")]),
+                ("File không hợp lệ trong gói lưu trữ: C:/evil.mp3", [entry("C:/evil.mp3", b"x")]),
+                ("File không hợp lệ trong gói lưu trữ: Music.DB", [entry("music.db", good), entry("Music.DB", good)]),
+                ("File không hợp lệ trong gói lưu trữ: cache/audio/SHARED.opus", [song.clone(), entry("cache/audio/SHARED.opus", b"x")]),
+                ("symlink", [(tar.Header.symlink("cache/audio/link.mp3", "C:/Windows/win.ini"), [])]),
+                ("symlink", [(tar.Header.hardlink("cache/audio/link.mp3", "music.db"), [])]),
+                ("vượt quá giới hạn", [song.clone(), entry("music.db", good), entry("cache/thumbs/huge.jpg", Vec.filled(MAX_THUMB_FILE_BYTES + 1, 0u8))]),
+                ("File cơ sở dữ liệu bị lỗi hỏng", [entry("music.db", b"this is not a database, but it is long enough to be taken for one by its size alone")]),
+                ("chứa trigger", [entry("music.db", database_with(path_in(dir, "trigger.db"), "CREATE TRIGGER t AFTER UPDATE ON tracks BEGIN UPDATE tracks SET file_path = 'C:/secret.mp3'; END;")?)]),
+                ("ID không an toàn trong bảng tracks", [entry("music.db", database_with(path_in(dir, "ids.db"), track_row("../../outside", "local", "", ""))?)]),
+                ("YouTube URL không an toàn", [entry("music.db", database_with(path_in(dir, "url.db"), track_row("yt_1", "youtube", "https://evil.example/x", ""))?)]),
+            ]
+            for (reason, entries) in cases {
+                write_archive_of(archive, entries)?
+                let answer = refusal_text(archive)
+                assert answer.contains(reason)
+                assert library_text()? == OLD_LIBRARY
+            }
+
+            write_new_library(archive, dir)?
+            let bytes = std.sys.Fs.read(archive)?
+            std.sys.Fs.write(archive, bytes.slice(0, bytes.len() - 20))?
+            assert refusal_text(archive).contains("Không thể giải nén file backup")
+            bytes[bytes.len() / 2] = bytes[bytes.len() / 2] ^ 1
+            std.sys.Fs.write(archive, bytes)?
+            assert refusal_text(archive) != "restored"
+            assert library_text()? == OLD_LIBRARY
+            assert names_in(path_in(dir, "data")) == ["cache", "cookies.txt", "music.db", "music.db-shm", "music.db-wal", "x"]
+        }
+    }
+}
+
+@timeout(ms: 600_000)
+test "tracks of a restored library can't point at other files of this computer" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("backup")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        put(path_in(dir, "data/x"), "")?
+        provide {
+            winsqlite.Lib, winsqlite.Open(path_in(dir, "data/music.db"), .{}), media.WaveformJobs.Memory, Announcements, SilentLog,
+            BackupLock.Memory, NoOtherWriters, Ingest.Memory(quiet_config(dir)),
+        } {
+            store.migrate()?
+            let archive = path_in(dir, "sneaky.tar.gz")
+            let database = database_with(path_in(dir, "sneaky.db"), "${track_row("a", "local", "C:/secret/diary.mp3", "C:/secret/diary.mp3")}${track_row("b", "local", "C:/x/b.mp3", "")}")?
+            write_archive_of(archive, [entry("music.db", database), entry("cache/audio/b.mp3", b"song")])?
+            assert import_library_archive(archive)?.manifest is .None
+            let a = store.get_track("a")?.get()?
+            assert a.file_path is .None
+            assert a.source_uri == ""
+            assert store.get_track("b")?.get()?.source_uri == path_in(Ingest.config().paths.audio_dir, "b.mp3")
+        }
+    }
+}
+
+@timeout(ms: 600_000)
+test "if a file can't be replaced, every other one is put back and unfinished downloads can be retried" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("backup")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        put(path_in(dir, "data/x"), "")?
+        provide {
+            winsqlite.Lib, winsqlite.Open(path_in(dir, "data/music.db"), .{}), media.WaveformJobs.Memory, Announcements, SilentLog,
+            BackupLock.Memory, NoOtherWriters, Ingest.Memory(quiet_config(dir)),
+        } {
+            store.migrate()?
+            fill_old_library()?
+            let archive = path_in(dir, "new.tar.gz")
+            write_new_library(archive, dir)?
+            let blocked = path_in(Ingest.config().paths.thumbs_dir, "new.jpg")
+            put(path_in(blocked, "keep"), "this folder")?
+            add_track("yt_1", .Youtube, "https://youtu.be/1", .Queued, .None)?
+            let before = library_text()?
+            assert refusal_text(archive).starts_with("Restore destination is not a regular file")
+            assert library_text()? == before
+            assert status_of("yt_1") == .Some(.Error)
+            assert file_text(path_in(blocked, "keep")) == "this folder"
+            assert !std.sys.Fs.exists(journal_path(Ingest.config().paths))?
+        }
+    }
+}
+
+/// A disk that stops for good after a number of changes, as in a power cut.
+priv layer DyingDisk(changes: u64): std.sys.Fs needs { std.sys.Fs } {
+    let left: Shared<Mutex<u64>> = Shared.new_mutex(changes)
+
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        spend(left)?
+        std.sys.Fs.rename(from, to)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        spend(left)?
+        std.sys.Fs.remove(path)?
+    }
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        spend(left)?
+        std.sys.Fs.remove_tree(path)?
+    }
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        spend(left)?
+        std.sys.Fs.make_dir_all(path)?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if !(how is .Read) { spend(left)? }
+        std.sys.Fs.open(path, how)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        spend(left)?
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+priv fn spend(left: Shared<Mutex<u64>>) fails { std.sys.IoError } {
+    let is_dead = left.with_mutex { left =>
+        let is_dead = left == 0
+        if !is_dead { left -= 1 }
+        is_dead
+    }
+    if is_dead { fail std.sys.io(.BrokenPipe, "the power is out") }
+}
+
+@timeout(ms: 600_000)
+test "a power cut at any step of a restore leaves the old library or the new one, never a mix" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("backup")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        put(path_in(dir, "data/x"), "")?
+        provide {
+            winsqlite.Lib, winsqlite.Open(path_in(dir, "data/music.db"), .{}), media.WaveformJobs.Memory, Announcements, SilentLog,
+            BackupLock.Memory, NoOtherWriters, Ingest.Memory(quiet_config(dir)),
+        } {
+            store.migrate()?
+            fill_old_library()?
+            let archive = path_in(dir, "new.tar.gz")
+            write_new_library(archive, dir)?
+            let paths = Ingest.config().paths
+            let changes: u64 = 0
+            let undone: u64 = 0
+            loop {
+                let answer = provide { DyingDisk(changes) } { refusal_text(archive) }
+                winsqlite.Sqlite.close()?
+                let sqlite_journal = "${paths.db_path}-journal"
+                if std.sys.Fs.exists(journal_path(paths))? {
+                    undone += 1
+                    // SQLite could have been writing the new database when the power went. It would
+                    // apply this file to whichever database it finds beside it.
+                    put(sqlite_journal, "pages of the new database")?
+                }
+                // A second cut, in the middle of the recovery.
+                let _ = provide { DyingDisk(changes % 5) } { try recover_interrupted_restore(paths) }
+                recover_interrupted_restore(paths)?
+                assert !std.sys.Fs.exists(sqlite_journal)?
+                open_library(paths.db_path)?
+                for folder in staging_folders(paths) { assert !std.sys.Fs.exists(folder)? }
+                if answer == "restored" { break }
+                assert library_text()? == OLD_LIBRARY
+                changes += 1
+            }
+            assert library_text()? == NEW_LIBRARY
+            // The swap itself was cut at each of its renames.
+            assert undone >= 9
+        }
+    }
+}
+
+@timeout(ms: 600_000)
+test "a journal that can't be read stops the start instead of guessing" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("backup")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let paths = quiet_config(temp.path()).paths
+        put(journal_path(paths), "[{\"place\":")?
+        let previous = path_in(path_in(paths.data_dir, STAGING_FOLDER), "0.previous")
+        put(previous, "the old database")?
+        assert (try recover_interrupted_restore(paths)) is .Err(_)
+        assert file_text(previous) == "the old database"
+    }
+}
+
+@timeout(ms: 600_000)
+test "one export or restore runs at a time" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("backup")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        put(path_in(dir, "data/x"), "")?
+        provide {
+            winsqlite.Lib, winsqlite.Open(path_in(dir, "data/music.db"), .{}), media.WaveformJobs.Memory, Announcements, SilentLog,
+            BackupLock.Memory, NoOtherWriters, Ingest.Memory(quiet_config(dir)),
+        } {
+            store.migrate()?
+            let export = export_library_archive(false)?
+            assert export_refusal() == .Some(.Busy)
+            assert refusal_text(path_in(dir, "any.tar.gz")) == LIBRARY_BUSY_MESSAGE
+            export.discard()
+            assert BackupLock.begin_restore()
+            assert export_refusal() == .Some(.Busy)
+            assert BackupLock.is_restoring()
+            BackupLock.finish()
+            export_library_archive(false)?.discard()
+        }
+    }
+}
+
+priv fn finish_when_cancelled(operation: u64) -> bool needs { Ingest, sql.Db, std.sys.Clock } fails { ExtractionError, sql.Error } {
+    wait_until({ => Ingest.is_cancelled(operation) })?
+    // The restore waits for this ingest, so the old library is still there.
+    let is_old = store.get_track("mine")? is .Some(_)
+    let is_refused = Ingest.begin(.None) is .None
+    Ingest.end(operation)
+    is_old && is_refused
+}
+
+@timeout(ms: 600_000)
+test "a restore waits for a running ingest and lets no new one start" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.with_prefix("backup")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        put(path_in(dir, "data/x"), "")?
+        provide {
+            winsqlite.Lib, winsqlite.Open(path_in(dir, "data/music.db"), .{}), media.WaveformJobs.Memory, Announcements, SilentLog,
+            BackupLock.Memory, NoOtherWriters, Ingest.Memory(quiet_config(dir)),
+        } {
+            store.migrate()?
+            fill_old_library()?
+            let archive = path_in(dir, "new.tar.gz")
+            write_new_library(archive, dir)?
+            let operation = Ingest.begin(.Some("mine")).get()?
+            let (answer, was_held) = all { refusal_text(archive), finish_when_cancelled(operation)? }
+            assert answer == "restored"
+            assert was_held
+            assert library_text()? == NEW_LIBRARY
+        }
+    }
+}

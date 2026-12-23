@@ -1,0 +1,61 @@
+namespace engine
+
+@timeout(ms: 600_000)
+test "a start takes up the work the last run left, and stopping ends it" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let folder = DataFolder.open(path_in(temp.path(), "data"))?
+        defer folder.close()
+        let paths = folder.paths.clone()
+        let song = path_in(paths.audio_dir, "ready_song.wav")
+        let orphan = path_in(paths.audio_dir, "nobody.opus")
+        tone(song, 0.5)?
+        std.sys.write_text(orphan, "audio of a track that is gone")?
+        provide { Program, winsqlite.Open(paths.db_path, .{}), ingest.Ingest.Memory(ingest.IngestConfig { paths: paths.clone() }), Settings.File(folder.settings_path) } {
+            store.migrate()?
+            add_song("ready", .Some(song))?
+            let _ = store.create_track(api.NewTrack {
+                id: "stalled", source_type: .Youtube, source_uri: "https://youtu.be/stalled", title: "x", duration: 60.0, status: .Downloading,
+            })?
+
+            start()?
+            assert track_of(.GetTrack("stalled"))?.status == .Error
+            assert !std.sys.Fs.exists(orphan)?
+            scope {
+                let workers = fork { run_workers() }
+                let measured = try wait_until({ => (true_peak_of("ready") ?? .None) is .Some(_) })
+                stop()
+                std.tasks.Task.join_ok(move workers)
+                measured?
+            }
+
+            assert refusal(.ListTracks) == .Some(.Internal(INTERNAL_ERROR_MESSAGE))
+        }
+    }
+}
+
+@timeout(ms: 600_000)
+test "drawing the waveforms again replaces the peaks and keeps the loudness" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let paths = ingest.LibraryPaths.of(temp.path(), path_in(temp.path(), "music.db"))
+        provide { Program, winsqlite.Open(paths.db_path, .{}), ingest.Ingest.Memory(ingest.IngestConfig { paths: paths.clone() }), Settings.File(path_in(temp.path(), "settings.json")) } {
+            store.migrate()?
+            std.sys.Fs.make_dir_all(paths.audio_dir)?
+            let song = path_in(paths.audio_dir, "song.wav")
+            tone(song, 0.5)?
+            add_song("song", .Some(song))?
+            add_song("lost", .Some(path_in(paths.audio_dir, "gone.opus")))?
+            store.set_track_loudness("song", -20.0, -3.0)?
+
+            assert reanalyze_library_waveforms()? == 1
+
+            let track = track_of(.GetTrack("song"))?
+            assert std.json.decode<Vec<f64>>(track.peaks_json ?? "")?.len() == 1000
+            assert (track.loudness ?? 0.0) == -20.0
+            assert track_of(.GetTrack("lost"))?.peaks_json == .Some("[0.1,0.5]")
+        }
+    }
+}

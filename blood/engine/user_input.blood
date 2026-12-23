@@ -1,0 +1,58 @@
+/// What happens to text and ids from the user before they reach the library.
+namespace engine
+
+const MAX_NAME_CHARS: u64 = 100
+
+/// `raw` on one line, without blanks around it, and cut to `max_chars` characters.
+priv fn clean_line(raw: str, max_chars: u64) -> str {
+    let bytes: Vec<u8> = [if byte < ' ' || byte == 0x7f { ' ' } else { byte } for byte in std.bytes.of_str(raw)]
+    first_chars(without_blanks(std.text.from_utf8_lossy(bytes)), max_chars)
+}
+
+/// `text` without Unicode white space at either end; `str.trim` only knows the ASCII kinds.
+priv fn without_blanks(text: str) -> str {
+    let from = text.len()
+    let to: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        if !std.text.is_whitespace(next.c) {
+            from = std.num.min(from, at)
+            to = at + next.len
+        }
+        at += next.len
+    }
+    if from < to { text[from..to].clone() } else { "" }
+}
+
+priv fn first_chars(text: str, count: u64) -> str {
+    let seen: u64 = 0
+    let at: u64 = 0
+    while at < text.len() && seen < count {
+        at += std.text.decode_char(text, at).len
+        seen += 1
+    }
+    text[0..at].clone()
+}
+
+/// The ids without blanks around them, each once.
+priv fn clean_ids(ids: [str]) -> Vec<str> fails { engine_api.Error } {
+    let seen: Set<str> = Set.new()
+    let clean: Vec<str> = []
+    for raw in ids {
+        let id = without_blanks(raw)
+        if !id.is_empty() && seen.insert(id.clone()) { clean.push(id) }
+    }
+    check_batch(clean.len())?
+    clean
+}
+
+priv fn check_batch(count: u64) fails { engine_api.Error } {
+    if count > engine_api.MAX_BATCH { fail .Invalid("Batch size limit exceeded (max ${engine_api.MAX_BATCH})") }
+}
+
+priv fn playlist_name(raw: str) -> str fails { engine_api.Error } {
+    let name = clean_line(raw, MAX_NAME_CHARS)
+    if name.is_empty() { fail .Invalid("Tên danh sách phát không được để trống") }
+    name
+}

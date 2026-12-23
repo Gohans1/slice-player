@@ -1,0 +1,180 @@
+/// The queue of a library page: what the page lists, less what was taken out of the queue, kept up
+/// with the library as it changes.
+namespace client
+
+pub struct PageQueue {
+    pub items: Vec<text.QueueItem> = [],
+    pub is_shuffled: bool = false,
+    /// Taken out of this queue, so a refresh doesn't bring them back. Playing the whole page does.
+    priv dismissed_segments: Set<str> = Set.new(),
+    priv dismissed_tracks: Set<str> = Set.new(),
+}
+
+priv const PLAYBACK_MODES: [text.PlaybackMode; 3] = [.Mixed, .SlicesOnly, .OriginalOnly]
+
+/// A page's place in `Player.pages`.
+priv fn page_index(mode: text.PlaybackMode) -> u64 {
+    match mode { .Mixed => 0, .SlicesOnly => 1, .OriginalOnly => 2 }
+}
+
+priv fn new_queue_item(mut ids: Ids, move segment: api.Segment, move track: api.Track) -> text.QueueItem {
+    text.QueueItem { queue_item_id: .Some(new_id(mut ids, "qi")), track, segment }
+}
+
+priv fn whole_track_item(mut ids: Ids, track: api.Track, full_track_name: str) -> text.QueueItem {
+    new_queue_item(mut ids, text.create_default_full_segment(track, full_track_name), track.clone())
+}
+
+priv fn whole_track_id(track_id: str) -> str { "fallback_$track_id" }
+
+priv fn is_whole_track(segment: api.Segment) -> bool { segment.id.starts_with("fallback_") }
+
+/// By title, and the slices of a song by where they start.
+priv fn sort_queue_items(mut items: Vec<text.QueueItem>, collation: text.Collation) {
+    items.sort_by { a, b =>
+        text.locale_compare(collation, a.track.title, b.track.title)
+            .then_with { => a.segment.start_time.cmp(b.segment.start_time) }
+    }
+}
+
+/// What the page `mode` plays, by title.
+priv fn page_items(mode: text.PlaybackMode, library: Library, page: PageQueue, rules: QueueRules, mut ids: Ids) -> Vec<text.QueueItem> {
+    let items: Vec<text.QueueItem> = []
+    if mode != .OriginalOnly {
+        for segment in library.segments {
+            if !page.dismissed_segments.contains(segment.id) && !page.dismissed_tracks.contains(segment.track_id) {
+                if playable(library, segment.track_id) is .Some(track) {
+                    items.push(new_queue_item(mut ids, segment.clone(), track.to_owned()))
+                }
+            }
+        }
+    }
+    if mode != .SlicesOnly {
+        for track in library.tracks {
+            if is_playable(track) && !page.dismissed_tracks.contains(track.id)
+                && !page.dismissed_segments.contains(whole_track_id(track.id)) {
+                items.push(whole_track_item(mut ids, track, rules.full_track_name))
+            }
+        }
+    }
+    sort_queue_items(mut items, rules.collation)
+    items
+}
+
+/// What building a queue takes from the interface's language.
+pub struct QueueRules {
+    pub collation: text.Collation,
+    /// The `table.full_track` message, which names the slice standing for a whole song.
+    pub full_track_name: str,
+}
+
+/// Which part of the library a refresh brought: only the tracks, or the slices with them.
+@derive(Copy, Eq)
+priv enum Refreshed { Tracks, Everything }
+
+/// `item` with the library's track and slice, `None` once either is gone or the song can't play. When
+/// only the tracks are new, a queued slice can be newer than the library's, so it stays as it is.
+priv fn refreshed_item(item: text.QueueItem, library: Library, rules: QueueRules, what: Refreshed) -> Option<text.QueueItem> {
+    let track = playable(library, item.track.id) ?? return .None
+    let segment = if is_whole_track(item.segment) {
+        text.create_default_full_segment(track, rules.full_track_name)
+    } else {
+        match what {
+            .Tracks => item.segment.clone(),
+            .Everything => (library.segment(item.segment.id) ?? return .None).to_owned(),
+        }
+    }
+    .Some(text.QueueItem { track: track.to_owned(), segment, ..item.clone() })
+}
+
+/// The items of `items` that can still play, as the library has them now.
+priv fn refreshed_items(items: [text.QueueItem], library: Library, rules: QueueRules, what: Refreshed) -> Vec<text.QueueItem> {
+    let kept = Vec.with_capacity<text.QueueItem>(items.len())
+    for item in items {
+        if refreshed_item(item, library, rules, what) is .Some(fresh) { kept.push(fresh) }
+    }
+    kept
+}
+
+/// Brings the queue up to new tracks: songs that can't play any more go.
+priv fn refresh_page_tracks(mut page: PageQueue, library: Library, rules: QueueRules) {
+    let items = refreshed_items(page.items, library, rules, .Tracks)
+    items.retain { item => !page.dismissed_tracks.contains(item.track.id) }
+    page.items = items
+}
+
+/// What a page's queue is brought up to.
+priv struct PageRefresh {
+    mode: text.PlaybackMode,
+    /// Tracks that couldn't play before: they join every queue, even one they were taken out of.
+    newly_ready: Vec<str>,
+    /// The segment playing in this queue, which stays whatever the page lists.
+    playing: Option<str> = .None,
+}
+
+/// Brings the queue up to the whole library: what's gone goes, songs that became ready and slices cut
+/// since are added at the end. An empty queue is built anew.
+priv fn refresh_page(mut page: PageQueue, library: Library, refresh: PageRefresh, rules: QueueRules, mut ids: Ids, mut rng: std.rand.Rng) {
+    let newly_ready: Set<str> = []
+    for id in refresh.newly_ready {
+        newly_ready.insert(id.clone())
+        page.dismissed_tracks.remove(id)
+        page.dismissed_segments.remove(whole_track_id(id))
+    }
+    for segment in library.segments {
+        if newly_ready.contains(segment.track_id) { page.dismissed_segments.remove(segment.id) }
+    }
+    if page.items.len() == 0 {
+        page.items = page_items(refresh.mode, library, page, rules, mut ids)
+        if page.is_shuffled { rng.shuffle(mut page.items) }
+        return
+    }
+
+    let listed: Set<str> = []
+    let items: Vec<text.QueueItem> = []
+    for item in page.items {
+        if item.user_queued || stays_listed(page, refresh, item) {
+            if refreshed_item(item, library, rules, .Everything) is .Some(fresh) {
+                if fresh.user_queued || listed.insert(fresh.segment.id.clone()) { items.push(fresh) }
+            }
+        }
+    }
+    for id in refresh.newly_ready {
+        if playable(library, id) is .Some(track) {
+            if refresh.mode != .OriginalOnly {
+                for segment in library.segments {
+                    if segment.track_id == id && listed.insert(segment.id.clone()) {
+                        items.push(new_queue_item(mut ids, segment.clone(), track.to_owned()))
+                    }
+                }
+            }
+            if refresh.mode != .SlicesOnly && listed.insert(whole_track_id(id)) {
+                items.push(whole_track_item(mut ids, track, rules.full_track_name))
+            }
+        }
+    }
+    if refresh.mode != .OriginalOnly {
+        for segment in library.segments {
+            if !page.dismissed_segments.contains(segment.id) && !page.dismissed_tracks.contains(segment.track_id)
+                && !listed.contains(segment.id) {
+                if playable(library, segment.track_id) is .Some(track) {
+                    listed.insert(segment.id.clone())
+                    items.push(new_queue_item(mut ids, segment.clone(), track.to_owned()))
+                }
+            }
+        }
+    }
+    page.items = items
+}
+
+/// Whether the page still lists `item`, or it is what plays.
+priv fn stays_listed(page: PageQueue, refresh: PageRefresh, item: text.QueueItem) -> bool {
+    if page.dismissed_tracks.contains(item.track.id) { return false }
+    let is_playing = refresh.playing is .Some(id) && id == item.segment.id
+    let is_of_page = match refresh.mode {
+        .Mixed => true,
+        .SlicesOnly => !is_whole_track(item.segment),
+        .OriginalOnly => is_whole_track(item.segment) || is_playing,
+    }
+    is_of_page && (is_playing || !page.dismissed_segments.contains(item.segment.id))
+}

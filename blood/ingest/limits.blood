@@ -1,0 +1,132 @@
+/// What may be in a backup, and how much of it.
+namespace ingest
+
+pub const MAX_BACKUP_REQUEST_BYTES: u64 = 2 * 1024 * 1024 * 1024
+/// The app uploads a backup as one form field; this leaves ample room for the form around it.
+pub const MAX_EXPORTED_BACKUP_BYTES: u64 = MAX_BACKUP_REQUEST_BYTES - 1024 * 1024
+pub const MAX_COOKIE_FILE_BYTES: u64 = 5 * 1024 * 1024
+pub const MAX_TOTAL_EXTRACTED_BYTES: u64 = 5 * 1024 * 1024 * 1024
+pub const MAX_ARCHIVE_ENTRIES: u64 = 10_000
+pub const MAX_AUDIO_FILE_BYTES: u64 = 350 * 1024 * 1024
+pub const MAX_THUMB_FILE_BYTES: u64 = 15 * 1024 * 1024
+pub const MAX_DB_FILE_BYTES: u64 = 500 * 1024 * 1024
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024
+/// Room for the headers and padding around the content.
+const MAX_DECOMPRESSED_BYTES: u64 = MAX_TOTAL_EXTRACTED_BYTES + 64 * 1024 * 1024
+const MIN_ARCHIVE_BYTES: u64 = 50
+pub const LIBRARY_BUSY_MESSAGE: str = "Một tiến trình xuất hoặc khôi phục thư viện đang diễn ra. Vui lòng đợi trong giây lát."
+
+/// Why a backup wasn't made or restored.
+@derive(Eq, Show)
+pub enum BackupError {
+    /// Another export or restore is running.
+    Busy
+    Refused { reason: str }
+}
+
+/// What the user is told.
+pub fn BackupError.message(e: BackupError) -> str {
+    match e { .Busy => LIBRARY_BUSY_MESSAGE, .Refused(reason) => reason.clone() }
+}
+
+priv fn refusal(reason: str) -> BackupError { .Refused { reason: reason.clone() } }
+
+/// For a failure that isn't the archive's or the user's doing.
+priv fn refusal_of<E: std.Show>(e: E) -> BackupError { .Refused { reason: "$e" } }
+
+/// `e` as the user may see it: without the folders of this computer.
+priv fn presentable(e: BackupError) -> BackupError needs { std.sys.Fs } {
+    match e { .Busy => .Busy, .Refused(reason) => refusal(sanitize_internal_paths(reason)) }
+}
+
+/// A plain file name: no separators, `..`, `:` (NTFS streams), control characters or device names,
+/// so that nothing in an archive can end up outside its folder.
+pub fn is_safe_archive_filename(name: str) -> bool {
+    if name.is_empty() || name == "." || contains_any(name, ["/", "\\", ":", ".."]) { return false }
+    for c in std.text.chars(name) {
+        if c < 0x20 || (c >= 0x7f && c <= 0x9f) { return false }
+    }
+    !media.is_dos_device_name(name)
+}
+
+/// The kinds of file a backup is made of.
+@derive(Eq, Show)
+enum ArchivePart {
+    Manifest
+    Database
+    Cookies
+    Audio { name: str }
+    Cover { name: str }
+}
+
+const AUDIO_FOLDER: str = "cache/audio/"
+const COVER_FOLDER: str = "cache/thumbs/"
+
+fn ArchivePart.path(p: ArchivePart) -> str {
+    match p {
+        .Manifest => "manifest.json",
+        .Database => "music.db",
+        .Cookies => "cookies.txt",
+        .Audio(name) => "$AUDIO_FOLDER$name",
+        .Cover(name) => "$COVER_FOLDER$name",
+    }
+}
+
+fn ArchivePart.max_bytes(p: ArchivePart) -> u64 {
+    match p {
+        .Manifest => MAX_MANIFEST_BYTES,
+        .Database => MAX_DB_FILE_BYTES,
+        .Cookies => MAX_COOKIE_FILE_BYTES,
+        .Audio(_) => MAX_AUDIO_FILE_BYTES,
+        .Cover(_) => MAX_THUMB_FILE_BYTES,
+    }
+}
+
+fn ArchivePart.of(path: str) -> ArchivePart fails { BackupError } {
+    match path {
+        "manifest.json" => return .Manifest,
+        "music.db" => return .Database,
+        "cookies.txt" => return .Cookies,
+        _ => {},
+    }
+    if path.starts_with(AUDIO_FOLDER) {
+        let name = path[AUDIO_FOLDER.len()..path.len()].clone()
+        if is_audio_name(name) { return .Audio { name } }
+        fail refusal("File âm thanh không hợp lệ hoặc định dạng không được hỗ trợ: $name")
+    }
+    if path.starts_with(COVER_FOLDER) {
+        let name = path[COVER_FOLDER.len()..path.len()].clone()
+        if is_cover_name(name) { return .Cover { name } }
+        fail refusal("File ảnh bìa không hợp lệ hoặc định dạng không được hỗ trợ: $name")
+    }
+    fail refusal("File không hợp lệ trong gói lưu trữ: $path")
+}
+
+priv fn is_audio_name(name: str) -> bool { is_safe_archive_filename(name) && media.is_supported_audio_file(name) }
+
+priv fn is_cover_name(name: str) -> bool {
+    is_safe_archive_filename(name) && match media.dotted_extension(name) { ".jpg" | ".jpeg" | ".png" | ".webp" => true, _ => false }
+}
+
+/// Refuses an export that a restore would refuse: too many files, one too large, too much in total,
+/// or an archive over the upload limit once tar and gzip have added theirs.
+priv fn assert_export_fits_restore(entries: [ExportEntry]) fails { BackupError } {
+    if entries.len() > MAX_ARCHIVE_ENTRIES { fail refusal("Backup entry count exceeds restore limits.") }
+    let total: u64 = 0
+    // The two empty blocks at the end of a tar.
+    let tar_bytes: u64 = 1024
+    for entry in entries {
+        total += entry.size
+        let path = entry.part.path()
+        // Padded content, headers and what a long name takes.
+        tar_bytes += (entry.size + 511) / 512 * 512 + 4096 + path.len()
+        if entry.size > entry.part.max_bytes() || total > MAX_TOTAL_EXTRACTED_BYTES {
+            fail refusal("Backup file or total size exceeds restore limits: $path")
+        }
+    }
+    // zlib's `deflateBound` and the gzip wrapper. Stored blocks stay below it.
+    let gzip_bound = tar_bytes + tar_bytes / 4096 + tar_bytes / 16_384 + tar_bytes / 33_554_432 + 25
+    if gzip_bound > MAX_EXPORTED_BACKUP_BYTES {
+        fail refusal("Backup exceeds the 2GB restore upload limit, including archive and multipart overhead.")
+    }
+}

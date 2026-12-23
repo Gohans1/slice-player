@@ -1,0 +1,100 @@
+namespace engine
+
+const TRACK_NOT_FOUND: str = "Track not found"
+const MAX_TITLE_CHARS: u64 = 200
+/// The place of a queued track that the queue doesn't know, after all the others.
+const UNKNOWN_QUEUE_PLACE: u64 = 999_999
+
+priv fn existing_track(id: str) -> api.Track needs { sql.Db } fails { engine_api.Error, sql.Error } {
+    let .Some(track) = store.get_track(id)? else { fail engine_api.Error.NotFound(TRACK_NOT_FOUND) }
+    track
+}
+
+priv fn list_tracks() -> Vec<api.Track> needs { ingest.Ingest, sql.Db } fails { sql.Error } {
+    let tracks = store.list_tracks()?
+    let queue = ingest.download_queue_order()
+    for track in mut tracks {
+        let fallback: u64 = match track.status {
+            .Downloading => 0,
+            .Queued => UNKNOWN_QUEUE_PLACE,
+            .Ready | .Error => continue,
+        }
+        track.download_index = .Some(std.slice.find_index(queue, { id => id == track.id }) ?? fallback)
+    }
+    tracks
+}
+
+priv fn update_track(id: str, title: Option<str>, artist: Option<str>, volume: Option<f64>) -> api.Track
+    needs { sql.Db, api.Events }
+    fails { engine_api.Error, sql.Error }
+{
+    let updates = api.TrackUpdates {}
+    if title is .Some(raw) {
+        let clean = clean_line(raw, MAX_TITLE_CHARS)
+        if clean.is_empty() { fail .Invalid("Title cannot be empty") }
+        updates.title = .Some(clean)
+    }
+    if artist is .Some(raw) { updates.artist = .Some(clean_line(raw, MAX_TITLE_CHARS)) }
+    if volume is .Some(value) {
+        if !store.validate_volume(value) { fail .Invalid("Volume must be a number between 0.0 and 1.0") }
+        updates.volume = .Some(value)
+    }
+    let is_general = title is .Some(_) || artist is .Some(_)
+    if !is_general && volume is .None { return existing_track(id)? }
+
+    let .Some(track) = store.update_track(id, updates)? else { fail engine_api.Error.NotFound(TRACK_NOT_FOUND) }
+    api.Events.emit(.TrackEdited { track: track.clone(), edit: if is_general { .General } else { .Volume } })
+    track
+}
+
+priv fn delete_track(id: str)
+    needs { ingest.Ingest, sql.Db, api.Events, media.WaveformJobs, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { engine_api.Error, sql.Error }
+{
+    // An ingest still running could write the row back after the delete.
+    ingest.cancel_download_if_active(id)
+    let track = existing_track(id)?
+    let playlist_ids = store.get_affected_playlist_ids_for_tracks([id.clone()])?
+    let segments = store.list_segments_by_track(id)?
+    if track.file_path is .Some(path) { media.cancel_waveform_for_file(path) }
+
+    if !store.delete_track(id)? { fail engine_api.Error.NotFound(TRACK_NOT_FOUND) }
+    delete_track_files([store.TrackFile { id: id.clone(), file_path: track.file_path.clone() }])
+
+    api.Events.emit(.TrackDeleted { track_id: id.clone() })
+    for segment in segments { api.Events.emit(.SegmentDeleted { segment: api.SegmentRef { segment_id: segment.id.clone(), track_id: id.clone() } }) }
+    announce_playlists(playlist_ids)
+}
+
+priv fn delete_tracks(raw_ids: [str]) -> api.TracksDeleted
+    needs { ingest.Ingest, sql.Db, api.Events, media.WaveformJobs, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { engine_api.Error, sql.Error }
+{
+    let ids = clean_ids(raw_ids)?
+    if ids.is_empty() { return api.TracksDeleted { count: 0, success: true } }
+    let cached_names = store.read_audio_dir_file_names(ingest.Ingest.config().paths.audio_dir)
+    for id in ids { ingest.cancel_download_if_active_with_entries(id, cached_names) }
+
+    let playlist_ids = store.get_affected_playlist_ids_for_tracks(ids)?
+    let tracks = store.get_tracks_batch(ids)?
+    if tracks.is_empty() { return api.TracksDeleted { count: 0, success: true } }
+    let track_ids: Vec<str> = [track.id.clone() for track in tracks]
+    let segments = store.list_segments_by_track_ids(track_ids)?
+    for track in tracks {
+        if track.file_path is .Some(path) { media.cancel_waveform_for_file(path) }
+    }
+
+    let count = store.delete_tracks_batch(track_ids)?
+    delete_track_files(tracks)
+
+    if !segments.is_empty() { api.Events.emit(.SegmentsDeleted { segments }) }
+    api.Events.emit(.TracksDeleted { track_ids })
+    announce_playlists(playlist_ids)
+    api.TracksDeleted { count, success: true }
+}
+
+/// These playlists changed with the tracks or segments in them, and maybe others.
+priv fn announce_playlists(ids: [str]) needs { api.Events } {
+    for id in ids { api.Events.emit(.PlaylistItemsChanged { playlist_id: .Some(id.clone()) }) }
+    api.Events.emit(.PlaylistItemsChanged { playlist_id: .None })
+}

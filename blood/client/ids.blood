@@ -1,0 +1,14 @@
+/// New ids, for queue entries and log entries made here.
+namespace client
+
+/// A saved queue keeps its ids for later runs, so each run's are told apart by a random number.
+@derive(Copy)
+priv struct Ids {
+    run: u64,
+    count: u64 = 0,
+}
+
+priv fn new_id(mut ids: Ids, prefix: str) -> str {
+    ids.count += 1
+    "${prefix}_${ids.run}_${ids.count}"
+}

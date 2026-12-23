@@ -1,0 +1,31 @@
+/// The task behind `--reanalyze-waveforms`.
+namespace engine
+
+/// Draws the waveform of every playable track again and returns how many it did. Loudness that is
+/// known stays. Each track is stored when it's done, so stopping halfway loses nothing.
+pub fn reanalyze_library_waveforms() -> u64
+    needs { ingest.Ingest, media.WaveformJobs, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { sql.Error }
+{
+    let audio_dir = ingest.Ingest.config().paths.audio_dir
+    let done: u64 = 0
+    for track in store.list_tracks()? {
+        if track.status != .Ready { continue }
+        let .Some(file_path) = track.file_path else { continue }
+        let .Ok(source) = try media.resolve_audio_source(file_path, audio_dir) else { continue }
+        let analysis = media.analyze_audio_file(source, media.WAVEFORM_POINTS) catch {
+            e => {
+                std.sys.Stdio.eprintln("[Waveform] ${e.message()}")
+                continue
+            }
+        }
+        let updates = api.TrackUpdates { peaks_json: .Set(std.json.encode(analysis.peaks)) }
+        if analysis.loudness is .Some(measured) {
+            if track.loudness is .None { updates.loudness = .Set(measured.loudness) }
+            if track.true_peak is .None { updates.true_peak = .Set(measured.true_peak) }
+        }
+        let _ = store.update_track(track.id, updates)?
+        done += 1
+    }
+    done
+}

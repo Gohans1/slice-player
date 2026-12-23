@@ -1,0 +1,90 @@
+/// The files that belong to a track: its audio and its cover.
+namespace engine
+
+/// `.jpeg` covers came from old versions.
+const COVER_EXTENSIONS: [str; 4] = [".jpg", ".jpeg", ".webp", ".png"]
+
+priv fn sized_thumbs_dir() -> str needs { ingest.Ingest } {
+    let flavor = std.path.host_flavor()
+    std.path.join_in(flavor, std.path.join_in(flavor, ingest.Ingest.config().paths.data_dir, "cache"), "thumbs-sized")
+}
+
+/// Deletes the cached files of tracks that are gone. The user's own files stay, and so does a cached
+/// file that another track plays. What can't be deleted now goes at the next start.
+priv fn delete_track_files(tracks: [store.TrackFile]) needs { ingest.Ingest, sql.Db, std.sys.Fs, std.sys.Stdio } {
+    let flavor = std.path.host_flavor()
+    let paths = ingest.Ingest.config().paths
+    let recorded: Vec<str> = []
+    for track in tracks {
+        if track.file_path is .Some(path) { recorded.push(path.clone()) }
+    }
+    let in_use = store.file_paths_in_use(recorded) catch {
+        e => {
+            std.sys.Stdio.eprintln("[Engine] kept the files of deleted tracks: $e")
+            return
+        }
+    }
+    for path in recorded {
+        if !in_use.contains(path) && is_inside(path, paths.audio_dir) { remove_file(media.resolve_abs_path(path)) }
+    }
+
+    let ids: Set<str> = Set.new()
+    for track in tracks {
+        if !media.is_safe_entity_id(track.id) { continue }
+        for extension in COVER_EXTENSIONS { remove_file(std.path.join_in(flavor, paths.thumbs_dir, "${track.id}$extension")) }
+        let _ = ids.insert(track.id.clone())
+    }
+    let _ = store.purge_tracks_cache_files_batch(paths.audio_dir, ids, store.read_audio_dir_file_names(paths.audio_dir))
+    media.remove_thumbnail_variants_batch(ids, sized_thumbs_dir())
+}
+
+priv fn remove_file(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if (try std.sys.Fs.remove(path)) is .Err(e) && !(e.kind is .NotFound) {
+        std.sys.Stdio.eprintln("[Engine] could not delete a file: $e")
+    }
+}
+
+priv fn is_inside(path: str, dir: str) -> bool needs { std.sys.Fs } {
+    std.text.lower(media.resolve_abs_path(path)).starts_with("${std.text.lower(media.resolve_abs_path(dir))}\\")
+}
+
+priv fn locate_audio(track_id: str) -> engine_api.LibraryFile
+    needs { ingest.Ingest, sql.Db, std.sys.Fs }
+    fails { engine_api.Error, sql.Error }
+{
+    let recorded: Option<str> = match store.get_track(track_id)? { .Some(track) => track.file_path.clone(), .None => .None }
+    let .Some(file_path) = recorded else { fail engine_api.Error.NotFound("Audio file not available or not downloaded yet") }
+    let path = media.resolve_audio_source(file_path, ingest.Ingest.config().paths.audio_dir) catch {
+        media.SourceError.Forbidden => fail .Forbidden(media.SourceError.Forbidden.message()),
+        media.SourceError.Missing => fail engine_api.Error.NotFound(media.SourceError.Missing.message()),
+    }
+    engine_api.LibraryFile { mime_type: media.audio_mime_type(media.dotted_extension(path)), path }
+}
+
+/// The cover, or a copy of it scaled to `size`. If that can't be made, the original has to do.
+priv fn locate_thumbnail(track_id: str, size: Option<engine_api.ThumbnailSize>) -> engine_api.LibraryFile
+    needs { ingest.Ingest, media.FileAttributes, media.ThumbnailSlots, std.sys.Fs }
+    fails { engine_api.Error }
+{
+    // The id becomes a file name.
+    if media.is_safe_entity_id(track_id) {
+        for extension in media.THUMBNAIL_EXTENSIONS {
+            let original = std.path.join_in(std.path.host_flavor(), ingest.Ingest.config().paths.thumbs_dir, "$track_id$extension")
+            if !media.is_regular_non_symlink_file(original) { continue }
+            let width: Option<u32> = match size {
+                .Some(.Small) => media.thumbnail_width("small"),
+                .Some(.Large) => media.thumbnail_width("large"),
+                .None => .None,
+            }
+            if width is .Some(w) && media.resized_thumbnail(original, w, sized_thumbs_dir()) is .Some(copy) {
+                return engine_api.LibraryFile { path: copy, mime_type: "image/jpeg" }
+            }
+            return engine_api.LibraryFile { path: original, mime_type: cover_mime_type(extension) }
+        }
+    }
+    fail engine_api.Error.NotFound("Thumbnail not found")
+}
+
+priv fn cover_mime_type(extension: str) -> str {
+    match extension { ".jpg" => "image/jpeg", ".png" => "image/png", _ => "image/webp" }
+}

@@ -1,0 +1,102 @@
+/// Every fixture is the same three seconds: a sweep of `200t + 300t²` turns at half scale on the left and
+/// a quarter on the right, so a decoded frame tells which moment it comes from.
+namespace audio_out
+
+priv const FFMPEG: str = "ffmpeg"
+
+priv fn sweep(t: f64) -> f64 { 0.5 * std.f64.sin(2.0 * std.f64.PI * (200.0 * t + 300.0 * t * t)) }
+
+/// Reads `count` frames of `path` from `start` seconds: the frames, their channel count and rate.
+priv fn read_from(path: str, start: f64, count: u64) -> (Vec<f32>, u32, u32) needs { Win, std.sys.Fs, std.sys.Process } fails { playback.SongError } {
+    let song = song_open(path, start, FFMPEG)?
+    let out: Vec<f32> = []
+    let place: Option<Place> = .None
+    let failure: Option<playback.SongError> = .None
+    // Bounded: ffmpeg may answer `Waiting` for a while on a busy machine.
+    for _ in 0..2000 {
+        let (next, read) = song_read(move song, mut out)
+        song = move next
+        place = song.place
+        if read is .Err(e) { failure = .Some(e) }
+        if place is .Some(p) && out.len() >= count * p.channels.to_u64() { break }
+        if !(read is .Ok(.More) | .Ok(.Waiting)) { break }
+    }
+    song_close(move song)
+    if failure is .Some(e) { fail e }
+    let p = place ?? fail .TimedOut
+    (move out, p.channels, p.rate)
+}
+
+/// How far `path`, read from `start` seconds, is from the sweep at those moments: the RMS of the
+/// difference over a tenth of a second.
+priv fn sweep_error(path: str, start: f64) -> f64 needs { Win, std.sys.Fs, std.sys.Process } fails { playback.SongError } {
+    let (pcm, channels, rate) = read_from(path, start, 4800)?
+    let sum = 0.0f64
+    let count = 4800u64
+    if pcm.len() < count * channels.to_u64() { return 1.0 }
+    for i in 0..count {
+        let t = (frame_at(start, rate).to_f64() + i.to_f64()) / rate.to_f64()
+        let left = pcm[i * channels.to_u64()].to_f64() - sweep(t)
+        let right = pcm[i * channels.to_u64() + 1].to_f64() - sweep(t) / 2.0
+        sum += left * left + right * right
+    }
+    std.f64.sqrt(sum / (2 * count).to_f64())
+}
+
+priv fn fixtures_match(files: [(str, f64)], starts: [f64]) needs { Win, std.sys.Fs, std.sys.Process, std.test.Asserts } {
+    with_com() {
+        for (name, limit) in files {
+            for start in starts {
+                let error = sweep_error("audio_out/fixtures/$name", start) ?? 1.0
+                assert error < limit
+            }
+        }
+    }
+}
+
+test "a song reads as its own sound from the very start and from any moment" {
+    provide { std.Unsafe } {
+        provide { Win, std.sys.Host } {
+            // What is left is the encoders' loss: ffmpeg's own decode of these files differs as much.
+            fixtures_match([
+                ("sweep.opus", 0.01), ("sweep.m4a", 0.03), ("sweep.mp3", 0.02), ("sweep.flac", 0.0001), ("sweep.wav", 0.0001),
+            ], [0.0, 0.5, 1.23456, 2.3])
+        }
+    }
+}
+
+// WebM's clock ticks in milliseconds, so only starts on one can be exact.
+test "ffmpeg reads the formats this package can't" {
+    provide { std.Unsafe } {
+        provide { Win, std.sys.Host } { fixtures_match([("sweep.webm", 0.01), ("sweep.ogg", 0.01)], [0.0, 0.5, 2.3]) }
+    }
+}
+
+test "a song that can't be played says why" {
+    provide { std.Unsafe } {
+        provide { Win, std.sys.Host } {
+            assert (try read_from("audio_out/fixtures/missing.opus", 0.0, 100)).err() == .Some(.Unreadable)
+            assert (try read_from("audio_out/song.blood", 0.0, 100)).err() == .Some(.Unsupported)
+        }
+    }
+}
+
+/// How many frames `path` has after `start` seconds.
+priv fn frames_left(path: str, start: f64) -> Option<u64> needs { Win, std.sys.Fs, std.sys.Process } {
+    let (pcm, channels, _) = (try read_from(path, start, 1_000_000)).ok()?
+    .Some(pcm.len() / channels.to_u64())
+}
+
+test "a song ends with its last frame" {
+    provide { std.Unsafe } {
+        provide { Win, std.sys.Host } {
+            let left: Vec<Option<u64>> = []
+            with_com() {
+                for name in ["sweep.opus", "sweep.m4a", "sweep.mp3", "sweep.flac", "sweep.wav"] {
+                    left.push(frames_left("audio_out/fixtures/$name", 2.5))
+                }
+            }
+            assert left == [.Some(24_000), .Some(22_050), .Some(22_050), .Some(8_000), .Some(4_000)]
+        }
+    }
+}

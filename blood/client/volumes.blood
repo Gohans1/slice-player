@@ -1,0 +1,73 @@
+/// Song volumes: changed at once here, saved when the slider rests.
+namespace client
+
+@derive(Copy, Eq)
+priv enum VolumeSave {
+    /// Saved when `Timer.SaveVolume` runs out, unless it changes again.
+    Waiting,
+    Sent,
+}
+
+/// A volume the library may not have yet, so a refresh keeps the one here.
+@derive(Copy)
+priv struct PendingVolume {
+    volume: f64,
+    /// Numbers the changes, so the timer or answer of an earlier one is told apart.
+    change: u64,
+    save: VolumeSave,
+}
+
+priv const SAVE_VOLUME_MS: u64 = 300
+
+priv fn set_track_volume(mut s: State, mut c: Step, track_id: str, volume: f64) {
+    let safe = playback.safe_volume(volume)
+    if s.library.track_at.lookup(track_id) is .Some(at) { s.library.tracks[at].volume = safe }
+    change_queued_volume(mut s.player, track_id, safe)
+    if std.mem.take(mut s.player.song) is .Some(song) {
+        if song.track.id == track_id {
+            song.track.volume = safe
+            tell_player(mut c, .SetVolume(safe))
+        }
+        s.player.song = .Some(song)
+    }
+    s.volume_changes += 1
+    let change = s.volume_changes
+    s.volumes.insert(track_id.clone(), PendingVolume { volume: safe, change, save: .Waiting })
+    start_timer(mut c, .SaveVolume { track_id: track_id.clone(), change }, SAVE_VOLUME_MS)
+}
+
+priv fn save_volume(mut s: State, mut c: Step, track_id: str, change: u64) {
+    if s.volumes.get_view(track_id) is .Some(pending) && pending.change == change { flush_volume(mut s, mut c, track_id) }
+}
+
+/// Saves a volume that waits for its slider to rest.
+priv fn flush_volume(mut s: State, mut c: Step, track_id: str) {
+    let .Some(pending) = s.volumes.remove(track_id) else { return }
+    if pending.save == .Waiting {
+        ask(mut c, .SavedVolume { track_id: track_id.clone(), change: pending.change }, .UpdateTrack {
+            id: track_id.clone(),
+            volume: .Some(pending.volume),
+        })
+        pending.save = .Sent
+    }
+    s.volumes.insert(track_id.clone(), pending)
+}
+
+priv fn on_volume_saved(mut s: State, at: Moment, track_id: str, change: u64, outcome: Outcome) {
+    if s.volumes.get_view(track_id) is .Some(pending) && pending.change == change { let _ = s.volumes.remove(track_id) }
+    let _ = is_saved(mut s, at, outcome, .TrackVolume)
+}
+
+priv fn change_queued_volume(mut p: Player, track_id: str, volume: f64) {
+    for page in mut p.pages { change_volume(mut page.items, track_id, volume) }
+    let .Some(playlist) = take_playlist(mut p) else { return }
+    change_volume(mut playlist.items, track_id, volume)
+    change_volume(mut playlist.in_order, track_id, volume)
+    p.from = .Playlist(playlist)
+}
+
+priv fn change_volume(mut items: Vec<text.QueueItem>, track_id: str, volume: f64) {
+    for i in 0..items.len() {
+        if items[i].track.id == track_id { items[i].track.volume = volume }
+    }
+}

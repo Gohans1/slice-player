@@ -1,0 +1,171 @@
+namespace ingest
+
+priv fn song(id: str, title: str, seconds: u64) -> str {
+    "{\"id\":\"$id\",\"title\":\"$title\",\"uploader\":\"Channel\",\"duration\":$seconds}"
+}
+
+priv fn add_link_and_wait(url: str, track_id: str, wanted: api.TrackStatus) -> api.IngestResult
+    needs { Ingest, Log, api.Events, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { ExtractionError }
+{
+    defer Ingest.stop_workers()
+    let result = ingest_youtube_url(url)
+    wait_until({ => status_of(track_id) == .Some(wanted) })?
+    result
+}
+
+@timeout(ms: 600_000)
+test "a video is queued, downloaded and becomes a ready track, in a folder with awkward characters" {
+    provide { std.sys.Host, std.tasks.PoolTasks, winsqlite.Lib, winsqlite.Open(":memory:", .{}), media.WaveformJobs.Memory, Announcements, SilentLog } {
+        store.migrate()?
+        let temp = std.test.TempDir.with_prefix("ingest nhạc 100% (x)")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        tone(path_in(dir, "song.opus"), 3)?
+        let program = fake_ytdlp(dir, song("vid00000001", "A Song", 3), .Download)?
+        provide { Ingest.Memory(config_in(dir, program)) } {
+            let (_, result) = all { run_download_worker(), add_link_and_wait("youtube.com/watch?v=vid00000001", "yt_vid00000001", .Ready)? }
+
+            assert result.success
+            assert result.message == .Some("Đã nạp thành công bài hát vào hàng đợi tải.")
+            let queued = (result.tracks ?? [])[0]
+            assert queued.id == "yt_vid00000001"
+            assert queued.artist == "Channel"
+            assert queued.status == .Queued
+            assert queued.thumbnail_url == "https://i.ytimg.com/vi/vid00000001/maxresdefault.jpg"
+            let ready = store.get_track("yt_vid00000001")?.get()?
+            assert ready.file_path == .Some(path_in(Ingest.config().paths.audio_dir, "yt_vid00000001.opus"))
+            assert (ready.duration - 3.0).abs() < 0.2
+            assert ready.peaks_json is .Some(_)
+            assert ready.loudness is .Some(_)
+            assert Announced.announced() == ["created yt_vid00000001", "updated yt_vid00000001", "updated yt_vid00000001"]
+            let calls = calls_of_ytdlp(dir)
+            assert calls.len() == 2
+            assert calls[0].contains(MATCH_FILTER)
+            for call in calls { assert call.slice(call.len() - 2, call.len()) == ["--", if call.contains("-J") { "https://youtube.com/watch?v=vid00000001" } else { "https://www.youtube.com/watch?v=vid00000001" }] }
+        }
+    }
+}
+
+@timeout(ms: 600_000)
+test "a failed download keeps yt-dlp's error line and leaves no file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, winsqlite.Lib, winsqlite.Open(":memory:", .{}), media.WaveformJobs.Memory, Announcements, SilentLog } {
+        store.migrate()?
+        let temp = std.test.TempDir.with_prefix("ingest")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let program = fake_ytdlp(dir, song("vid00000002", "Broken", 60), .Fail)?
+        provide { Ingest.Memory(config_in(dir, program)) } {
+            let _ = all { run_download_worker(), add_link_and_wait("https://youtu.be/vid00000002", "yt_vid00000002", .Error)? }
+            assert store.get_track("yt_vid00000002")?.get()?.error_message == .Some("yt-dlp: ERROR: [youtube] Video unavailable")
+            assert names_in(Ingest.config().paths.audio_dir).is_empty()
+        }
+    }
+}
+
+@timeout(ms: 600_000)
+test "a bot check is answered by the fallback client, without the cookies that failed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, winsqlite.Lib, winsqlite.Open(":memory:", .{}), media.WaveformJobs.Memory, Announcements, SilentLog } {
+        store.migrate()?
+        let temp = std.test.TempDir.with_prefix("ingest")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        tone(path_in(dir, "song.opus"), 1)?
+        let program = fake_ytdlp(dir, song("vid00000003", "Retry", 1), .FailUntilFallback)?
+        provide { Ingest.Memory(config_in(dir, program)) } {
+            put(Ingest.config().paths.cookie_path, "# Netscape HTTP Cookie File\n")?
+            let _ = all { run_download_worker(), add_link_and_wait("https://youtu.be/vid00000003", "yt_vid00000003", .Ready)? }
+            let downloads: Vec<Vec<str>> = [call.clone() for call in calls_of_ytdlp(dir) if !call.contains("-J")]
+            assert downloads.len() == 2
+            assert downloads[0].contains("--cookies")
+            assert !downloads[1].contains("--cookies")
+            assert !youtube_auth_args(YoutubeLogin { cookies: true, fallback_client: false }).contains("--cookies")
+            Ingest.forget_cookie_failure()
+            assert youtube_auth_args(YoutubeLogin { cookies: true, fallback_client: false }).contains("--cookies")
+        }
+    }
+}
+
+@timeout(ms: 600_000)
+test "of a playlist, private, live, too long and invalid videos are left out" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}), media.WaveformJobs.Memory, Announcements, SilentLog } {
+        store.migrate()?
+        let temp = std.test.TempDir.with_prefix("ingest")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let entries = [
+            song("vid0000000a", "Good One", 100), song("vid0000000a", "Duplicate", 100), song("vid0000000b", "[Private video]", 0),
+            r#"{"id":"vid0000000c","title":"Live","is_live":true}"#, song("vid0000000d", "Too Long", 4000),
+            r#"{"id":"../../bad","title":"Bad"}"#, "null", song("vid0000000e", "Good Two", 200),
+        ]
+        let program = fake_ytdlp(dir, "{\"entries\":[${std.text.join([entry.clone() for entry in entries], ",")}]}", .Fail)?
+        provide { Ingest.Memory(config_in(dir, program)) } {
+            let result = ingest_youtube_url("https://www.youtube.com/playlist?list=PL123")
+            assert [track.id.clone() for track in result.tracks ?? []] == ["yt_vid0000000a", "yt_vid0000000e"]
+            assert result.message == .Some("Đã xử lý 2 bài hát từ playlist (2 bài được đưa vào hàng đợi tải).")
+            assert download_queue_order() == ["yt_vid0000000a", "yt_vid0000000e"]
+        }
+    }
+}
+
+@timeout(ms: 600_000)
+test "other links are refused without running yt-dlp, and a missing yt-dlp is reported" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}), media.WaveformJobs.Memory, Announcements, SilentLog } {
+        store.migrate()?
+        let temp = std.test.TempDir.with_prefix("ingest")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        provide { Ingest.Memory(config_in(dir, "no-such-ytdlp")) } {
+            for url in ["https://example.com/not-youtube", "   "] { assert (ingest_youtube_url(url).message ?? "").contains("URL không hợp lệ") }
+            let result = ingest_youtube_url("https://youtu.be/vid00000001")
+            assert result.message == .Some("yt-dlp error (exit code 1): ERROR: cannot run yt-dlp: program not found")
+            assert !is_busy()
+        }
+    }
+}
+
+priv fn cancel_once_downloading(track_id: str, audio_dir: str)
+    needs { Ingest, media.WaveformJobs, sql.Db, std.sys.Fs, std.sys.Clock }
+    fails { ExtractionError }
+{
+    defer Ingest.stop_workers()
+    wait_until({ => names_in(audio_dir).contains("$track_id.opus.part") })?
+    cancel_download_if_active(track_id)
+    // It would have copied the song if it had been left to finish.
+    if !names_in(audio_dir).is_empty() || Ingest.is_ingesting_track(track_id) { fail ExtractionError { message: "the download went on" } }
+}
+
+@timeout(ms: 600_000)
+test "cancelling a download kills yt-dlp and leaves no file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, winsqlite.Lib, winsqlite.Open(":memory:", .{}), media.WaveformJobs.Memory, Announcements, SilentLog } {
+        store.migrate()?
+        let temp = std.test.TempDir.with_prefix("ingest")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        tone(path_in(dir, "song.opus"), 1)?
+        let program = fake_ytdlp(dir, song("vid00000004", "Slow", 60), .Hang)?
+        provide { Ingest.Memory(config_in(dir, program)) } {
+            assert ingest_youtube_url("https://youtu.be/vid00000004").success
+            let _ = all { run_download_worker(), cancel_once_downloading("yt_vid00000004", Ingest.config().paths.audio_dir)? }
+            assert download_queue_order().is_empty()
+            assert calls_of_ytdlp(dir).len() == 2
+        }
+    }
+}
+
+priv layer UnreadableTracks: sql.Db needs { sql.Db } {
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if s.contains("SELECT") { fail sql.Error.Busy }
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    ..
+}
+
+@timeout(ms: 600_000)
+test "a library that can't be read doesn't count as a deleted track" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}) } {
+        store.migrate()?
+        assert is_track_deleted("yt_gone")
+        provide { UnreadableTracks } { assert !is_track_deleted("yt_gone") }
+    }
+}

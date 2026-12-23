@@ -1,0 +1,550 @@
+/// What plays, and what happens next. The engine is a plain state machine: commands, the decoders'
+/// news and the mixer's news go in; orders, mix commands and events come out. It never waits, so a
+/// caller can drive it under a lock, and tests can drive it with a made-up clock.
+namespace audio_out
+
+/// A seek that takes longer than this counts as buffering.
+priv const SLOW_SEEK_MS: u64 = 100
+priv const NS_PER_MS: u64 = 1_000_000
+
+@derive(Copy, Eq, Show)
+priv enum LoadReason {
+    /// A song was asked for.
+    Start
+    /// The song that already played goes on somewhere else.
+    Continue
+}
+
+/// What the deck told after a pause was asked for, but before the pause got to it. It is dealt with when
+/// the song goes on.
+@derive(Copy, Eq, Show)
+priv enum Held {
+    Nothing
+    CrossfadeDue
+    /// The deck is empty: resuming ends the song, or fails it with `flaw`.
+    End { flaw: Option<playback.SongError> }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Phase {
+    Empty
+    /// Waiting for the decoder; plays as soon as there is sound.
+    Loading { reason: LoadReason, since: u64 }
+    /// Waiting for the decoder, to stay paused.
+    Cueing { reason: LoadReason, since: u64 }
+    /// Loaded and never heard: resuming starts it.
+    Cued { reason: LoadReason }
+    Playing
+    Paused { held: Held }
+    Ended
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+priv enum DecoderState {
+    Idle
+    Working { ticket: u64 }
+    /// It came to damage. What it decoded up to there is still played.
+    Broken { ticket: u64, error: playback.SongError }
+    Stopping { ticket: u64 }
+}
+
+/// A deck, its ring and its decoder, which serve one song at a time.
+@derive(Copy)
+priv struct Slot {
+    priv decoder: DecoderState = .Idle
+    /// The mixer has the deck: its ring is being read.
+    priv is_on_deck: bool = false
+}
+
+/// The song the phase is about. Until the first one there is only an empty stand-in.
+priv struct CurrentSong {
+    priv request: u64
+    priv path: str = ""
+    /// The song time of the deck's first frame.
+    priv origin: f64 = 0.0
+    /// The decoding asked for, and where; `None` while every slot is still winding down.
+    priv load: Option<Load> = .None
+    priv slice: playback.Slice
+    /// How long it fades in over the song before it; 0 for a cut.
+    priv cross_in: f64 = 0.0
+}
+
+@derive(Copy, Eq)
+priv struct Load {
+    priv slot: u64
+    priv ticket: u64
+}
+
+priv enum Order {
+    Open { ticket: u64, path: str, start: f64, rate: u32 }
+    Stop
+}
+
+@derive(Copy, Eq, Show)
+priv enum DecoderNews {
+    /// Enough is buffered to start.
+    Ready { slot: u64, ticket: u64 }
+    Failed { slot: u64, ticket: u64, error: playback.SongError }
+    /// The decoder let go of the song and can take another.
+    Idle { slot: u64, ticket: u64 }
+}
+
+/// Where a deck is, as the mixer last said.
+@derive(Copy)
+priv struct Head {
+    /// Frames since the deck's start.
+    priv position: u64 = 0
+    priv is_starved: bool = false
+}
+
+priv struct Engine {
+    priv rate: u32
+    /// Which mixer the decks are in; see [[Desk]].
+    priv mixer: u64 = 0
+    priv output: playback.OutputState = .Opening
+    priv crossfade: f64 = 0.0
+    priv volume: f64 = 0.5
+    priv master: f64 = 0.5
+    priv sound_check: f64 = 1.0
+    priv ticket: u64 = 0
+    priv phase: Phase = .Empty
+    priv song: CurrentSong
+    /// The slot of the song crossing out.
+    priv crossing: Option<u64> = .None
+    priv slots: Vec<Slot>
+    priv heads: Vec<Head>
+    /// Frames mixed but not heard yet at `written_at`.
+    priv queued: u64 = 0
+    priv written_at: u64 = 0
+    priv is_buffering: bool = false
+    priv last_time_event: u64 = 0
+    priv orders: Vec<(u64, Order)> = []
+    priv mix: Vec<(u64, MixCommand)> = []
+    priv events: Vec<playback.Event> = []
+}
+
+/// Queues an event. A progress report replaces the one still waiting before it, so a caller that is
+/// slow to collect them finds the newest and not a pile.
+priv fn emit(mut e: Engine, event: playback.Event) {
+    let is_superseded = event is .Time { .. } && e.events.len() > 0 && e.events[e.events.len() - 1] is .Time { .. }
+    if is_superseded { e.events[e.events.len() - 1] = event } else { e.events.push(event) }
+}
+
+priv fn engine_new(rate: u32) -> Engine {
+    Engine { rate, song: no_song(0), slots: [Slot {} for _ in 0..DECKS], heads: [Head {} for _ in 0..DECKS] }
+}
+
+priv fn no_song(request: u64) -> CurrentSong { CurrentSong { request, slice: playback.Slice { start: 0.0, end: 0.0 } } }
+
+// Slots
+
+priv fn stop_decoder(mut e: Engine, slot: u64) {
+    match e.slots[slot].decoder {
+        .Working { ticket } | .Broken { ticket, .. } => {
+            e.slots[slot].decoder = .Stopping { ticket }
+            e.orders.push((slot, .Stop))
+        }
+        .Idle | .Stopping { .. } => (),
+    }
+}
+
+/// Fades a slot out and gives it back.
+priv fn cut(mut e: Engine, slot: u64, ms: u64) {
+    if e.slots[slot].is_on_deck { e.mix.push((slot, .Leave { ms })) }
+    stop_decoder(mut e, slot)
+}
+
+priv fn cut_crossing(mut e: Engine, ms: u64) {
+    if e.crossing is .Some(slot) { cut(mut e, slot, ms) }
+    e.crossing = .None
+}
+
+priv fn current_slot(e: Engine) -> Option<u64> { if e.song.load is .Some(load) { .Some(load.slot) } else { .None } }
+
+priv fn cut_current(mut e: Engine, ms: u64) {
+    if current_slot(e) is .Some(slot) { cut(mut e, slot, ms) }
+    e.song.load = .None
+}
+
+/// Gives the current song a free slot to decode into, if it needs one and there is one.
+priv fn assign(mut e: Engine) {
+    if !(e.phase is .Loading { .. } | .Cueing { .. }) || e.song.load is .Some(_) { return }
+    for slot in 0..DECKS {
+        if e.slots[slot].decoder is .Idle && !e.slots[slot].is_on_deck {
+            e.ticket += 1
+            let ticket = e.ticket
+            e.slots[slot].decoder = .Working { ticket }
+            e.song.load = .Some(Load { slot, ticket })
+            e.orders.push((slot, .Open { ticket, path: e.song.path.clone(), start: e.song.origin, rate: e.rate }))
+            return
+        }
+    }
+}
+
+/// Decodes the current song again from `seconds` on, after a fade of `fade_ms`.
+priv fn reload(mut e: Engine, seconds: f64, phase: Phase, fade_ms: u64) {
+    cut_current(mut e, fade_ms)
+    e.song.origin = seconds
+    // Only a song's own start crosses in: it goes on at full level from its new place.
+    e.song.cross_in = 0.0
+    e.phase = phase
+    assign(mut e)
+}
+
+// Times
+
+/// Where the current song is, by the last frame mixed.
+priv fn mixed_position(e: Engine) -> f64 { place_of(e, 0) }
+
+/// Where the current song is to the ear: mixed sound waits in the device before it is heard.
+priv fn position(e: Engine, now: u64) -> f64 {
+    let played = now.saturating_sub(e.written_at) / 1000 * e.rate.to_u64() / 1_000_000
+    place_of(e, if e.phase is .Playing { e.queued.saturating_sub(played) } else { 0 })
+}
+
+/// The song time `behind` frames before the last one mixed.
+priv fn place_of(e: Engine, behind: u64) -> f64 {
+    let is_heard = e.phase is .Playing | .Paused { .. } | .Ended
+    if is_heard && e.song.load is .Some(load) {
+        e.song.origin + e.heads[load.slot].position.saturating_sub(behind).to_f64() / e.rate.to_f64()
+    } else {
+        e.song.origin
+    }
+}
+
+/// The slice's end, and the point to ask for the next song at, as frames of the current deck.
+priv fn deck_bounds(e: Engine) -> (u64, Option<u64>) {
+    let ask: Option<u64> = match playback.crossfade_start(e.song.slice, e.crossfade) {
+        .Some(at) => .Some(seek_frame(at - e.song.origin, e.rate)),
+        .None => .None,
+    }
+    (seek_frame(e.song.slice.end - e.song.origin, e.rate), ask)
+}
+
+priv fn level(e: Engine) -> f32 { (playback.output_gain(e.volume, e.master) * e.sound_check).to_f32() }
+
+/// Tells the current deck something, if the song is on one.
+priv fn tell_deck(mut e: Engine, command: MixCommand) {
+    if e.phase is .Playing | .Paused { .. } && e.song.load is .Some(load) { e.mix.push((load.slot, command)) }
+}
+
+priv fn send_bounds(mut e: Engine) {
+    let (end, ask_at) = deck_bounds(e)
+    tell_deck(mut e, .SetBounds { end, ask_at })
+}
+
+priv fn send_level(mut e: Engine) {
+    let gain = level(e)
+    tell_deck(mut e, .SetLevel(gain))
+}
+
+priv fn start_deck(mut e: Engine, reason: LoadReason, now: u64) {
+    let .Some(load) = e.song.load else { return }
+    let (end, ask_at) = deck_bounds(e)
+    let fade = if e.song.cross_in > 0.0 { Fade.Rise { length: seek_frame(e.song.cross_in, e.rate), at: 0 } }
+    else { fade_line(FLOOR, 1.0, e.rate.to_u64() * playback.FADE_IN_MS / 1000) }
+    let gain = level(e)
+    e.mix.push((load.slot, .Start { level: gain, end, ask_at, fade }))
+    e.slots[load.slot].is_on_deck = true
+    e.heads[load.slot] = Head {}
+    e.phase = .Playing
+    report_time_soon(mut e, now)
+    set_buffering(mut e, false)
+    if reason is .Start { e.events.push(.Started { request: e.song.request }) }
+}
+
+/// The first report after a start or a resume is due right away.
+priv fn report_time_soon(mut e: Engine, now: u64) { e.last_time_event = now.saturating_sub(playback.TIME_EVENT_MS * NS_PER_MS) }
+
+priv fn set_buffering(mut e: Engine, is_buffering: bool) {
+    if e.is_buffering != is_buffering {
+        e.is_buffering = is_buffering
+        e.events.push(.Buffering { is_buffering })
+    }
+}
+
+/// All that can happen to an engine, besides the mixer's news.
+priv enum Input {
+    Command(playback.Command)
+    Decoder(DecoderNews)
+    /// Time passed.
+    Tick
+}
+
+/// `now` is a monotonic time in nanoseconds, here and below.
+priv fn engine_input(mut e: Engine, input: Input, now: u64) {
+    match input {
+        .Command(command) => engine_command(mut e, command, now),
+        .Decoder(news) => engine_decoder_news(mut e, news, now),
+        .Tick => engine_tick(mut e, now),
+    }
+}
+
+priv fn engine_snapshot(e: Engine, now: u64) -> playback.Snapshot {
+    playback.Snapshot {
+        state: player_state(e), request: e.song.request, seconds: position(e, now), is_buffering: e.is_buffering, output: e.output,
+    }
+}
+
+// Commands
+
+priv fn engine_command(mut e: Engine, command: playback.Command, now: u64) {
+    match command {
+        .Play { request, segment } => play(mut e, request, segment, now),
+        .Pause => pause(mut e),
+        .Resume => resume(mut e, now),
+        .Seek { seconds } => seek(mut e, seconds, now),
+        .SetSlice(slice) => {
+            if std.f64.is_finite(slice.start) && !std.f64.is_nan(slice.end) {
+                e.song.slice = slice
+                send_bounds(mut e)
+            }
+        }
+        .SetCrossfade { seconds } => {
+            e.crossfade = seconds
+            send_bounds(mut e)
+        }
+        .SetVolume(volume) => {
+            e.volume = playback.safe_volume(volume)
+            send_level(mut e)
+        }
+        .SetMasterVolume(volume) => {
+            e.master = playback.safe_volume(volume)
+            send_level(mut e)
+        }
+        .Unload => {
+            cut_crossing(mut e, playback.CROSS_CUT_MS)
+            cut_current(mut e, playback.CROSS_CUT_MS)
+            e.song = no_song(e.song.request)
+            e.phase = .Empty
+            set_buffering(mut e, false)
+        }
+    }
+}
+
+/// Whatever was starting before is forgotten.
+priv fn play(mut e: Engine, request: u64, segment: playback.Segment, now: u64) {
+    let length = playback.crossfade_length(e.song.slice, e.crossfade)
+    let crosses = segment.transition is .Crossfade && e.phase is .Playing && length > 0.0
+    // One song crosses out at a time.
+    cut_crossing(mut e, playback.CUT_FADE_MS)
+    if crosses && e.song.load is .Some(load) {
+        let seconds = playback.crossfade_out_length(e.song.slice, mixed_position(e))
+        e.mix.push((load.slot, .Cross { frames: seek_frame(seconds, e.rate) }))
+        e.crossing = .Some(load.slot)
+    } else {
+        cut_current(mut e, playback.CUT_FADE_MS)
+    }
+    e.volume = playback.safe_volume(segment.volume)
+    e.sound_check = playback.safe_sound_check_gain(segment.sound_check_gain)
+    e.song = CurrentSong {
+        request,
+        path: segment.source.clone(),
+        // `max` passes over what isn't a number.
+        origin: std.num.max(if std.f64.is_finite(segment.from) { segment.from } else { segment.slice.start }, 0.0),
+        slice: segment.slice,
+        cross_in: if crosses { length } else { 0.0 },
+    }
+    e.phase = .Loading { reason: .Start, since: now }
+    set_buffering(mut e, false)
+    assign(mut e)
+}
+
+priv fn pause(mut e: Engine) {
+    cut_crossing(mut e, playback.CROSS_CUT_MS)
+    match e.phase {
+        .Loading { reason, since } => {
+            e.phase = .Cueing { reason, since }
+            e.song.cross_in = 0.0
+        }
+        .Playing => {
+            tell_deck(mut e, .Pause)
+            e.phase = .Paused { held: .Nothing }
+        }
+        .Empty | .Cueing { .. } | .Cued { .. } | .Paused { .. } | .Ended | .Failed => (),
+    }
+    set_buffering(mut e, false)
+}
+
+priv fn resume(mut e: Engine, now: u64) {
+    match e.phase {
+        .Empty | .Ended | .Failed => e.events.push(.NothingLoaded),
+        .Cueing { reason, .. } => { e.phase = .Loading { reason, since: now } }
+        .Cued { reason } => start_deck(mut e, reason, now),
+        .Paused { held } => {
+            tell_deck(mut e, .Resume)
+            e.phase = .Playing
+            report_time_soon(mut e, now)
+            match held {
+                .Nothing => (),
+                .CrossfadeDue => e.events.push(.CrossfadeDue { request: e.song.request }),
+                .End { flaw } => finish(mut e, flaw),
+            }
+        }
+        .Loading { .. } | .Playing => (),
+    }
+}
+
+priv fn seek(mut e: Engine, seconds: f64, now: u64) {
+    let .Some(target) = playback.seek_target(e.song.slice, seconds) else { return }
+    let phase: Phase = match e.phase {
+        .Loading { reason, .. } => .Loading { reason, since: now },
+        .Playing => .Loading { reason: .Continue, since: now },
+        .Cueing { reason, .. } | .Cued { reason } => .Cueing { reason, since: now },
+        .Paused { .. } | .Ended => .Cueing { reason: .Continue, since: now },
+        .Empty | .Failed => return,
+    }
+    cut_crossing(mut e, playback.CROSS_CUT_MS)
+    reload(mut e, target, phase, playback.SEEK_FADE_MS)
+}
+
+// News
+
+priv fn engine_output(mut e: Engine, output: playback.OutputState) {
+    if e.output != output {
+        e.output = output
+        e.events.push(.Output(output))
+    }
+}
+
+/// The device plays at another rate and got a new mixer, whose decks are all empty. What was decoded
+/// for the old one is useless: the song goes on from where it is, decoded anew.
+priv fn engine_new_mixer(mut e: Engine, mixer: u64, rate: u32, now: u64) {
+    let at = position(e, now)
+    for slot in 0..DECKS {
+        e.slots[slot].is_on_deck = false
+        stop_decoder(mut e, slot)
+    }
+    e.crossing = .None
+    e.mix.clear()
+    e.song.load = .None
+    e.song.origin = at
+    e.mixer = mixer
+    e.rate = rate
+    match e.phase {
+        .Loading { reason, since } => reload(mut e, at, .Loading { reason, since }, 0),
+        .Playing => reload(mut e, at, .Loading { reason: .Continue, since: now }, 0),
+        .Cueing { reason, .. } | .Cued { reason } => reload(mut e, at, .Cueing { reason, since: now }, 0),
+        .Paused { .. } => reload(mut e, at, .Cueing { reason: .Continue, since: now }, 0),
+        .Empty | .Ended | .Failed => (),
+    }
+}
+
+/// Whether the news is about the current song, not one that was dropped since.
+priv fn is_current(e: Engine, slot: u64, ticket: u64) -> bool { e.song.load == .Some(Load { slot, ticket }) }
+
+priv fn fail_song(mut e: Engine, error: playback.SongError) {
+    let at: Option<playback.FailedAt> = match e.phase {
+        .Loading { reason, .. } => .Some(if reason is .Start { .Loading } else { .Playing }),
+        .Playing => .Some(.Playing),
+        // Paused: nobody is waiting for it, and resuming finds nothing loaded.
+        .Empty | .Cueing { .. } | .Cued { .. } | .Paused { .. } | .Ended | .Failed => .None,
+    }
+    let seconds = mixed_position(e)
+    cut_current(mut e, playback.CUT_FADE_MS)
+    e.song.origin = seconds
+    e.phase = .Failed
+    set_buffering(mut e, false)
+    if at is .Some(moment) { e.events.push(.Failed { request: e.song.request, at: moment, error }) }
+}
+
+priv fn engine_decoder_news(mut e: Engine, news: DecoderNews, now: u64) {
+    match news {
+        .Ready { slot, ticket } => {
+            if !is_current(e, slot, ticket) { return }
+            if e.phase is .Loading { reason, .. } {
+                start_deck(mut e, reason, now)
+            } else if e.phase is .Cueing { reason, .. } {
+                e.phase = .Cued { reason }
+            }
+        }
+        .Failed { slot, ticket, error } => {
+            if !is_current(e, slot, ticket) { return }
+            if e.phase is .Loading { .. } | .Cueing { .. } { fail_song(mut e, error) }
+            else { e.slots[slot].decoder = .Broken { ticket, error } }
+        }
+        .Idle { slot, ticket } => {
+            let serving = match e.slots[slot].decoder { .Working { ticket } | .Broken { ticket, .. } | .Stopping { ticket } => ticket, .Idle => 0 }
+            if serving == ticket {
+                e.slots[slot].decoder = .Idle
+                assign(mut e)
+            }
+        }
+    }
+}
+
+/// The song that plays is over: `flaw` is what kept its decoder from getting to the end.
+priv fn finish(mut e: Engine, flaw: Option<playback.SongError>) {
+    if flaw is .Some(error) {
+        fail_song(mut e, error)
+        return
+    }
+    e.phase = .Ended
+    set_buffering(mut e, false)
+    e.events.push(.Ended { request: e.song.request })
+}
+
+priv fn deck_is_done(mut e: Engine, slot: u64, flaw: Option<playback.SongError>) {
+    if current_slot(e) != .Some(slot) { return }
+    if e.phase is .Playing { finish(mut e, flaw) } else if e.phase is .Paused { .. } { e.phase = .Paused { held: .End { flaw } } }
+}
+
+priv fn engine_mix_news(mut e: Engine, slot: u64, news: MixNews) {
+    match news {
+        .CrossfadeDue => {
+            if current_slot(e) != .Some(slot) { return }
+            if e.phase is .Playing { e.events.push(.CrossfadeDue { request: e.song.request }) }
+            else if e.phase is .Paused { .. } { e.phase = .Paused { held: .CrossfadeDue } }
+        }
+        .Ended => deck_is_done(mut e, slot, .None),
+        .RanDry => {
+            let flaw: Option<playback.SongError> = if e.slots[slot].decoder is .Broken { error, .. } { .Some(error) } else { .None }
+            deck_is_done(mut e, slot, flaw)
+        }
+        .Released => {
+            e.slots[slot].is_on_deck = false
+            if e.crossing == .Some(slot) { e.crossing = .None }
+            stop_decoder(mut e, slot)
+            assign(mut e)
+        }
+    }
+}
+
+/// What the passing of time brings: progress, slow seeks, songs that never load.
+priv fn engine_tick(mut e: Engine, now: u64) {
+    let request = e.song.request
+    match e.phase {
+        .Loading { reason, since } => {
+            if now.saturating_sub(since) >= playback.LOAD_TIMEOUT_MS * NS_PER_MS { fail_song(mut e, .TimedOut) }
+            else if reason is .Continue && now.saturating_sub(since) >= SLOW_SEEK_MS * NS_PER_MS { set_buffering(mut e, true) }
+        }
+        .Cueing { since, .. } => if now.saturating_sub(since) >= playback.LOAD_TIMEOUT_MS * NS_PER_MS { fail_song(mut e, .TimedOut) }
+        .Playing => {
+            if current_slot(e) is .Some(slot) { set_buffering(mut e, e.heads[slot].is_starved) }
+            if now.saturating_sub(e.last_time_event) >= playback.TIME_EVENT_MS * NS_PER_MS {
+                e.last_time_event = now
+                emit(mut e, .Time { request, seconds: position(e, now) })
+            }
+        }
+        .Empty | .Cued { .. } | .Paused { .. } | .Ended | .Failed => (),
+    }
+}
+
+/// Whether something is under way that time or news can change.
+priv fn is_active(e: Engine) -> bool {
+    if e.phase is .Loading { .. } | .Cueing { .. } | .Playing { return true }
+    for slot in 0..DECKS { if e.slots[slot].is_on_deck && current_slot(e) != .Some(slot) { return true } }
+    false
+}
+
+priv fn player_state(e: Engine) -> playback.PlayerState {
+    match e.phase {
+        .Empty => .Empty,
+        .Loading { reason, .. } => if reason is .Start { .Loading } else { .Playing },
+        .Playing => .Playing,
+        .Cueing { .. } | .Cued { .. } | .Paused { .. } => .Paused,
+        .Ended => .Ended,
+        .Failed => .Failed,
+    }
+}

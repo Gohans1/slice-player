@@ -1,0 +1,70 @@
+/// Where a library keeps its files, and what the user is told about it.
+namespace ingest
+
+@derive(Eq, Show)
+pub struct LibraryPaths {
+    pub data_dir: str,
+    pub db_path: str,
+    pub audio_dir: str,
+    pub thumbs_dir: str,
+    /// The user's YouTube session. Its contents are never logged, and leave only in a backup the
+    /// user asked to have them in.
+    pub cookie_path: str,
+}
+
+pub fn LibraryPaths.of(data_dir: str, db_path: str) -> LibraryPaths needs { std.sys.Fs } {
+    let data = media.resolve_abs_path(data_dir)
+    LibraryPaths {
+        db_path: media.resolve_abs_path(db_path),
+        audio_dir: path_in(path_in(data, "cache"), "audio"),
+        thumbs_dir: path_in(path_in(data, "cache"), "thumbs"),
+        cookie_path: path_in(data, "cookies.txt"),
+        data_dir: data,
+    }
+}
+
+@derive(Eq, Show)
+pub struct IngestConfig {
+    pub paths: LibraryPaths,
+    /// The yt-dlp program: a name looked up on `PATH`, or a path.
+    pub ytdlp: str = "yt-dlp",
+}
+
+/// The app's log, which the user can read. The engine keeps the latest entries, strips private paths
+/// from them and announces them.
+pub shareable service Log {
+    fn add(level: api.LogLevel, category: api.LogCategory, message: str, details: Option<std.json.Value>)
+}
+
+priv fn log_download(level: api.LogLevel, message: str) needs { Log } { Log.add(level, .Download, message, .None) }
+
+priv fn log_download_with(level: api.LogLevel, message: str, details: [(str, std.json.Value)]) needs { Log } {
+    let object = std.json.object()
+    for (key, value) in details { object.push(key, value) }
+    Log.add(level, .Download, message, .Some(object.finish()))
+}
+
+priv fn json_text(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+priv fn json_number(number: str) -> std.json.Value { .Number { value: std.json.Number { text: number.clone() } } }
+
+priv fn path_in(dir: str, name: str) -> str { std.path.join_in(std.path.host_flavor(), dir, name) }
+
+/// Whether something is at `path`. Only the system's word that nothing is there counts as "no": code
+/// that deletes or replaces files must not take a failed read for a missing file.
+priv fn is_present(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        e => fail e,
+    }
+    true
+}
+
+priv fn is_non_empty_file(path: str) -> bool needs { std.sys.Fs } {
+    let status = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    status.kind is .File && status.len > 0
+}
+
+priv fn remove_quietly(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if (try std.sys.Fs.remove(path)) is .Err(e) && !(e.kind is .NotFound) { std.sys.Stdio.eprintln("[Ingest] could not delete a file: $e") }
+}

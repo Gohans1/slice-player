@@ -1,0 +1,22 @@
+/// The playback engine: song files decoded in-process, mixed with crossfades, and played on the default
+/// Windows device through WASAPI.
+///
+/// Trust boundary: the package calls COM (`ole32`, `mfplat`) and reads the buffers Windows lends it.
+/// Consumers opt in with `Dep { name: "audio_out", allow_ffi: true }` and provide `audio_out.Win`.
+Package {
+    name: "audio_out"
+    caps: [.Clock, .Fs, .Process]
+    test_caps: [.Env, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "audio", source: .Blood, caps: [.Fs] }
+        Dep { name: "flac", source: .Blood }
+        Dep { name: "playback", source: .Path { path: "../playback" } }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "@indirect", "memcpy", "Co*", "MF*", "CreateEventW", "SetEvent", "lstrlenW", "CloseHandle", "WaitForSingleObject",
+            "AvSetMmThreadCharacteristicsW", "AvRevertMmThreadCharacteristics",
+        ]
+        windows: Link { libs: ["ole32", "mfplat", "avrt"] }
+    }
+}

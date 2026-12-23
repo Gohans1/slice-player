@@ -1,0 +1,380 @@
+/// Building and changing the queue. A library page's queue is its `PageQueue`; a playlist's is its own
+/// and leaves the page's alone.
+namespace client
+
+@derive(Copy)
+pub enum QueueMsg {
+    PlayAt { index: u64 },
+    /// Takes one entry out; the same song elsewhere in the queue stays.
+    RemoveAt { index: u64 },
+    Move { from: u64, to: u64 },
+    /// Shuffles, and plays from the new start.
+    Reshuffle,
+}
+
+/// Play Next puts songs right after the current one, Play Later after the rest of the queue.
+@derive(Copy, Eq, Show)
+pub enum Placement { Next, Later }
+
+priv fn update_queue(mut s: State, mut c: Step, msg: QueueMsg) {
+    match msg {
+        .PlayAt(index) => if index < s.player.queue().len() { play_item(mut s, mut c, index, .Cut) },
+        .RemoveAt(index) => remove_queue_item(mut s, mut c, index),
+        .Move { from, to } => move_queue_item(mut s.player, from, to),
+        .Reshuffle => reshuffle(mut s, mut c),
+    }
+}
+
+/// Lifts the queue out of the player, to be changed and put back with `put_queue`.
+priv fn take_queue(mut p: Player) -> Vec<text.QueueItem> {
+    let .Some(playlist) = take_playlist(mut p) else { return std.mem.take(mut p.pages[page_index(p.mode)].items) }
+    let items = std.mem.take(mut playlist.items)
+    p.from = .Playlist(playlist)
+    items
+}
+
+priv fn put_queue(mut p: Player, move items: Vec<text.QueueItem>) {
+    p.is_unsaved = true
+    if take_playlist(mut p) is .Some(playlist) {
+        playlist.items = items
+        p.from = .Playlist(playlist)
+    } else {
+        p.pages[page_index(p.mode)].items = items
+    }
+}
+
+/// Where `entry` is in the queue now: the same entry, else one of its slice, else one of its track. A
+/// playlist lists a song once, so with its entry gone the next one takes over.
+priv fn place_of(p: Player, entry: text.QueueItem) -> Option<u64> {
+    let items = p.queue()
+    if entry.queue_item_id is .Some(id) {
+        let same = items.find_index { item => item.queue_item_id is .Some(other) && other == id }
+        if same is .Some(_) || p.from is .Playlist(_) { return same }
+    }
+    if items.find_index({ item => item.segment.id == entry.segment.id }) is .Some(at) { return .Some(at) }
+    items.find_index { item => item.track.id == entry.track.id }
+}
+
+/// Points `Player.index` at `entry` again after the queue changed around it, or as near to where it was
+/// as the queue still goes.
+priv fn follow_entry(mut p: Player, entry: Option<text.QueueItem>) {
+    let count = p.queue().len()
+    let found: Option<u64> = if entry is .Some(item) { place_of(p, item) } else { .None }
+    p.index = match found {
+        .Some(at) => .Some(at),
+        .None => if p.index is .Some(at) && count > 0 { .Some(std.num.min(at, count - 1)) } else { .None },
+    }
+}
+
+/// The entry playing. Without a place in the queue, the song as an entry to look for.
+priv fn current_entry(p: Player) -> Option<text.QueueItem> {
+    if p.index is .Some(at) {
+        if p.queue().get_cloned(at) is .Some(item) { return .Some(item) }
+    }
+    let song = p.song.clone() ?? return .None
+    .Some(text.QueueItem { track: song.track, segment: song.segment })
+}
+
+priv fn toggle_shuffle(mut s: State) {
+    leave_empty_playlist(mut s.player)
+    let entry = current_entry(s.player)
+    let is_shuffle = if s.player.from is .Playlist(_) {
+        !s.player.is_shuffle
+    } else {
+        !s.player.pages[page_index(s.player.mode)].is_shuffled
+    }
+    set_shuffle(mut s.player, is_shuffle)
+    let items = take_queue(mut s.player)
+    if items.len() > 1 {
+        if is_shuffle {
+            s.rng.shuffle(mut items)
+        } else if s.player.from is .Playlist(playlist) {
+            sort_like(mut items, playlist.in_order)
+        } else {
+            sort_queue_items(mut items, queue_rules(s).collation)
+        }
+    }
+    put_queue(mut s.player, items)
+    follow_entry(mut s.player, entry)
+}
+
+/// A page remembers whether it was shuffled; a playlist doesn't.
+priv fn set_shuffle(mut p: Player, is_shuffle: bool) {
+    p.is_shuffle = is_shuffle
+    p.is_unsaved = true
+    if p.from is .Page {
+        p.pages[page_index(p.mode)].is_shuffled = is_shuffle
+    }
+}
+
+/// Puts `items` in the order of `order`, those not in it last.
+priv fn sort_like(mut items: Vec<text.QueueItem>, order: [text.QueueItem]) {
+    let ids = Vec.with_capacity<str>(order.len())
+    for item in order { ids.push(item.queue_item_id.clone() ?? "") }
+    sort_by_ids(mut items, ids)
+}
+
+priv fn sort_by_ids(mut items: Vec<text.QueueItem>, ids: [str]) {
+    let place = Map.with_capacity<str, u64>(ids.len())
+    for i in 0..ids.len() { place.insert(ids[i].clone(), i) }
+    items.sort_by { a, b =>
+        (place.lookup(a.queue_item_id ?? "") ?? std.u64.MAX).cmp(place.lookup(b.queue_item_id ?? "") ?? std.u64.MAX)
+    }
+}
+
+priv fn reshuffle(mut s: State, mut c: Step) {
+    set_shuffle(mut s.player, true)
+    let items = take_queue(mut s.player)
+    let count = items.len()
+    s.rng.shuffle(mut items)
+    put_queue(mut s.player, items)
+    if count > 1 { play_item(mut s, mut c, 0, .Cut) }
+}
+
+priv fn move_queue_item(mut p: Player, from: u64, to: u64) {
+    let count = p.queue().len()
+    if from >= count || to >= count || from == to { return }
+    let entry = current_entry(p)
+    let items = take_queue(mut p)
+    if items.try_remove(from) is .Some(moved) { items.insert(to, moved) ?? {} }
+    if !p.is_shuffle && take_playlist(mut p) is .Some(playlist) {
+        playlist.in_order = items.clone()
+        p.from = .Playlist(playlist)
+    }
+    put_queue(mut p, items)
+    if p.index is .Some(_) { follow_entry(mut p, entry) }
+}
+
+/// What is taken out of the queue.
+priv enum Removal {
+    Entry { index: u64 },
+    /// The entries with these ids.
+    Entries { ids: Set<str> },
+    Tracks { ids: Set<str> },
+    Segments { ids: Set<str> },
+}
+
+priv fn Removal.takes(r: Removal, index: u64, item: text.QueueItem) -> bool {
+    match r {
+        .Entry { index: removed } => index == removed,
+        .Entries(ids) => item.queue_item_id is .Some(id) && ids.contains(id),
+        .Tracks(ids) => ids.contains(item.track.id),
+        .Segments(ids) => ids.contains(item.segment.id),
+    }
+}
+
+priv fn id_set(ids: [str]) -> Set<str> {
+    let set: Set<str> = Set.with_capacity(ids.len())
+    for id in ids { let _ = set.insert(id.clone()) }
+    set
+}
+
+priv fn remove_queue_item(mut s: State, mut c: Step, index: u64) {
+    let .Some(item) = s.player.queue().get_cloned(index) else { return }
+    // A queued copy isn't the page's own entry of the song, which a refresh may still list
+    if !item.user_queued && s.player.from is .Page {
+        let _ = s.player.pages[page_index(s.player.mode)].dismissed_segments.insert(item.segment.id)
+    }
+    take_out(mut s, mut c, .Entry { index })
+}
+
+/// Tracks that are gone from the library.
+priv fn remove_tracks(mut s: State, mut c: Step, ids: [str]) {
+    if ids.len() == 0 { return }
+    let removal = Removal.Tracks { ids: id_set(ids) }
+    for page in mut s.player.pages {
+        let items = std.mem.take(mut page.items)
+        for item in items {
+            if removal.takes(0, item) { let _ = page.dismissed_segments.insert(item.segment.id.clone()) }
+        }
+        page.items = items
+        for id in ids {
+            let _ = page.dismissed_tracks.insert(id.clone())
+            let _ = page.dismissed_segments.insert(whole_track_id(id))
+        }
+    }
+    take_out(mut s, mut c, removal)
+}
+
+/// Slices that are gone from the library.
+priv fn remove_segments(mut s: State, mut c: Step, ids: [str]) {
+    if ids.len() == 0 { return }
+    for i in 0..s.player.pages.len() {
+        for id in ids { let _ = s.player.pages[i].dismissed_segments.insert(id.clone()) }
+    }
+    take_out(mut s, mut c, .Segments { ids: id_set(ids) })
+}
+
+/// Takes `removal` out of the queue, and out of the pages' queues when it's gone from the library. When the
+/// song playing goes with it, the one that comes to its place takes over.
+priv fn take_out(mut s: State, mut c: Step, removal: Removal) {
+    let is_song_out = match removal {
+        .Tracks(ids) => s.player.song is .Some(song) && ids.contains(song.track.id),
+        .Segments(ids) => s.player.song is .Some(song) && ids.contains(song.segment.id),
+        .Entry { .. } | .Entries { .. } => match s.player.index {
+            .Some(at) => s.player.queue().get_view(at) is .Some(item) && removal.takes(at, item),
+            .None => false,
+        },
+    }
+    let items = take_queue(mut s.player)
+    let kept = Vec.with_capacity<text.QueueItem>(items.len())
+    let removed_before: u64 = 0
+    for i in 0..items.len() {
+        if !removal.takes(i, items[i]) {
+            kept.push(items[i].clone())
+        } else if s.player.index is .Some(at) && i < at {
+            removed_before += 1
+        }
+    }
+    let count = kept.len()
+    take_out_of_order(mut s.player, removal, items)
+    put_queue(mut s.player, kept)
+    if removal is .Tracks { .. } | .Segments { .. } {
+        for page in mut s.player.pages {
+            let listed = std.mem.take(mut page.items)
+            listed.retain { item => !removal.takes(0, item) }
+            page.items = listed
+        }
+    }
+    if s.player.index is .Some(at) {
+        s.player.index = if count > 0 { .Some(std.num.min(at - removed_before, count - 1)) } else { .None }
+    }
+    if is_song_out || count == 0 { replace_removed_song(mut s, mut c) }
+}
+
+/// Takes `removal`, told by places in `queue`, out of the playlist's own order.
+priv fn take_out_of_order(mut p: Player, removal: Removal, queue: Vec<text.QueueItem>) {
+    let .Some(playlist) = take_playlist(mut p) else { return }
+    if removal is .Entry(index) {
+        let removed = queue[index].queue_item_id.clone()
+        playlist.in_order.retain { item => item.queue_item_id is .None || item.queue_item_id != removed }
+    } else {
+        playlist.in_order.retain { item => !removal.takes(0, item) }
+    }
+    p.from = .Playlist(playlist)
+}
+
+/// The song playing was taken out of the queue: the one at its place now plays, or waits if it was
+/// paused.
+priv fn replace_removed_song(mut s: State, mut c: Step) {
+    let .Some(_) = s.player.song else { return }
+    let was_playing = s.player.is_playing()
+    let next = s.player.queue().get_cloned(s.player.index ?? 0)
+    clear_song(mut s.player, mut c)
+    if next is .Some(item) {
+        let index = s.player.index ?? 0
+        if was_playing {
+            play_item(mut s, mut c, index, .Cut)
+        } else {
+            s.player.index = .Some(index)
+            s.player.seconds = item.segment.start_time
+            s.player.song = .Some(Song { track: item.track, segment: item.segment })
+        }
+    } else {
+        s.player.index = .None
+        if s.player.from is .Playlist(_) { s.player.is_unsaved = true }
+    }
+}
+
+priv fn clear_song(mut p: Player, mut c: Step) {
+    stop_playing(mut p)
+    p.song = .None
+    p.seconds = 0.0
+    tell_player(mut c, .Unload)
+}
+
+/// The playlist playing was deleted: back to the page's queue, with nothing playing.
+priv fn leave_playlist(mut p: Player, mut c: Step) {
+    clear_song(mut p, mut c)
+    p.from = .Page
+    p.index = if p.queue().len() > 0 { .Some(0) } else { .None }
+}
+
+/// Play and Shuffle on a library page or a Home shelf: its songs as shown, from the top or shuffled.
+priv fn play_page(mut s: State, mut c: Step, mode: text.PlaybackMode, move items: Vec<text.QueueItem>, is_shuffle: bool, move origin: text.QueueOrigin) {
+    if items.len() == 0 { return }
+    if is_shuffle { s.rng.shuffle(mut items) }
+    let p = page_index(mode)
+    // Playing the whole page brings back songs taken out of its queue earlier
+    s.player.pages[p] = PageQueue { items, is_shuffled: is_shuffle }
+    s.player.is_shuffle = is_shuffle
+    s.player.mode = mode
+    s.player.from = .Page
+    s.player.origin = .Some(origin)
+    play_item(mut s, mut c, 0, .Cut)
+}
+
+/// One song of a library page or a Home shelf, followed by the ones listed after it.
+priv fn play_from_page(mut s: State, mut c: Step, mode: text.PlaybackMode, move items: Vec<text.QueueItem>, index: u64, move origin: text.QueueOrigin) {
+    if index >= items.len() { return }
+    s.player.mode = mode
+    s.player.from = .Page
+    s.player.pages[page_index(mode)].items = items
+    s.player.origin = .Some(origin)
+    play_item(mut s, mut c, index, .Cut)
+}
+
+/// Adds `items` to the queue as copies, so a song queued twice is two entries. False when there is no
+/// queue to follow: then they are to be played instead.
+priv fn enqueue(mut s: State, items: [text.QueueItem], placement: Placement, source: text.QueueSource) -> bool {
+    let queue = take_queue(mut s.player)
+    if queue.len() == 0 { return false }
+    let at = match placement {
+        .Next => if s.player.index is .Some(current) { current + 1 } else { 0 },
+        .Later => queue.len(),
+    }
+    let longer = Vec.with_capacity<text.QueueItem>(queue.len() + items.len())
+    for i in 0..at { longer.push(queue[i].clone()) }
+    for item in items {
+        longer.push(text.QueueItem {
+            user_queued: true,
+            source: .Some(source.clone()),
+            ..new_queue_item(mut s.ids, item.segment.clone(), item.track.clone())
+        })
+    }
+    for i in at..queue.len() { longer.push(queue[i].clone()) }
+    put_queue(mut s.player, longer)
+    true
+}
+
+/// Where a playlist starts playing.
+@derive(Eq, Show)
+pub enum PlaylistStart {
+    First,
+    Item { id: str },
+    /// The song playing goes on, or its track plays, and the rest of the playlist follows it.
+    KeepSong,
+}
+
+/// Plays a playlist. `items` are its playable ones in the order its page lists them.
+priv fn play_playlist(mut s: State, mut c: Step, id: str, move items: Vec<text.QueueItem>, is_shuffle: bool, start: PlaylistStart, move origin: text.QueueOrigin) {
+    if items.len() == 0 { return }
+    let in_order = items.clone()
+    let kept: Option<u64> = if start is .KeepSong && s.player.song is .Some(song) { song_in(items, song) } else { .None }
+    let index: u64 = 0
+    if kept is .Some(at) {
+        if items.try_remove(at) is .Some(first) {
+            if is_shuffle { s.rng.shuffle(mut items) }
+            items.insert(0, first) ?? {}
+        }
+    } else if is_shuffle {
+        s.rng.shuffle(mut items)
+    } else if start is .Item(wanted) {
+        index = items.find_index({ item => item.queue_item_id is .Some(own) && own == wanted }) ?? 0
+    }
+    let goes_on = kept is .Some(_) && s.player.is_playing() && s.player.song is .Some(song)
+        && song.segment.id == items[0].segment.id
+    s.player.from = .Playlist(PlaylistQueue { id: id.clone(), items, in_order })
+    s.player.index = .Some(index)
+    s.player.is_shuffle = is_shuffle
+    s.player.origin = .Some(origin)
+    s.player.is_unsaved = true
+    if !goes_on { play_item(mut s, mut c, index, .Cut) }
+}
+
+/// The song in a playlist: the same slice, else any entry of its track.
+priv fn song_in(items: [text.QueueItem], song: Song) -> Option<u64> {
+    let same = items.find_index { item => item.segment.id == song.segment.id }
+    if same is .Some(_) && !is_whole_track(song.segment) { return same }
+    items.find_index { item => item.track.id == song.track.id }
+}

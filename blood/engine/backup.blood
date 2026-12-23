@@ -1,0 +1,80 @@
+/// Backups of the library to a file, and back.
+namespace engine
+
+const MIN_BACKUP_BYTES: u64 = 50
+const EMPTY_BACKUP: str = "File backup không hợp lệ hoặc bị rỗng"
+
+/// Starts a backup and leaves the writing to the caller, for a program that sends it somewhere:
+/// `ingest.LibraryExport.write_to`.
+pub fn begin_export() -> ingest.LibraryExport
+    needs { ingest.Ingest, ingest.BackupLock, winsqlite.Lib, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { engine_api.Error }
+{
+    ingest.export_library_archive(false) catch {
+        ingest.BackupError.Busy => fail .LibraryBusy(if ingest.BackupLock.is_restoring() {
+            export_failed(ingest.LIBRARY_BUSY_MESSAGE)
+        } else {
+            "Thao tác xuất thư viện đang được xử lý, vui lòng thử lại sau giây lát."
+        }),
+        ingest.BackupError.Refused(reason) => fail .Internal(export_failed(reason)),
+    }
+}
+
+priv fn export_failed(reason: str) -> str { "Lỗi xuất dữ liệu thư viện: $reason" }
+
+/// The name a new backup gets, `slice-player-backup-2026-10-19T17-30-04.tar.gz`, in UTC.
+pub fn backup_file_name(at: std.time.Timestamp) -> str {
+    let time = std.time.utc(at)
+    "slice-player-backup-${std.time.format_date(time.date)}T${std.time.format_time(time.time).replace(":", "-")}.tar.gz"
+}
+
+/// Writes next to `destination` first, so that a backup that fails halfway replaces nothing.
+priv fn export_library(destination: str)
+    needs { ingest.Ingest, ingest.Log, ingest.BackupLock, winsqlite.Lib, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { engine_api.Error }
+{
+    let partial = "$destination.partial"
+    let file = std.sys.Fs.open(partial, .Truncate) catch { e => fail unwritable_backup(e) }
+    errdefer { let _ = try std.sys.Fs.remove(partial) }
+    let written = try write_backup(file)
+    let closed = try std.sys.Fs.close(move file)
+    written?
+    if closed is .Err(e) { fail unwritable_backup(e) }
+    std.sys.Fs.rename(partial, destination) catch { e => fail unwritable_backup(e) }
+}
+
+priv fn write_backup(file: std.os.Fd)
+    needs { ingest.Ingest, ingest.Log, ingest.BackupLock, winsqlite.Lib, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { engine_api.Error }
+{
+    let export = begin_export()?
+    let failure: Option<std.sys.IoError> = .None
+    let sent = try export.write_to({ bytes =>
+        if (try std.sys.Fs.write_all(file, bytes)) is .Err(e) { failure = .Some(e) }
+        failure is .None
+    })
+    if failure is .Some(e) { fail unwritable_backup(e) }
+    if sent is .Err(e) { fail .Internal(export_failed(e.message())) }
+}
+
+priv fn unwritable_backup(e: std.sys.IoError) -> engine_api.Error needs { std.sys.Fs } {
+    .Internal(export_failed(ingest.sanitize_internal_paths("$e")))
+}
+
+priv fn restore_library(file: engine_api.PickedFile) -> api.ImportResult
+    needs {
+        ingest.Ingest, ingest.Log, ingest.BackupLock, ingest.LibraryWriters, api.Events, media.WaveformJobs,
+        winsqlite.Lib, winsqlite.Sqlite, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio,
+    }
+    fails { engine_api.Error }
+{
+    if !ingest.BackupLock.begin_restore() { fail .LibraryBusy(ingest.LIBRARY_BUSY_MESSAGE) }
+    defer ingest.BackupLock.finish()
+    let status = std.sys.Fs.stat(file.source) catch { _ => fail .Invalid(EMPTY_BACKUP) }
+    if status.len < MIN_BACKUP_BYTES { fail .Invalid(EMPTY_BACKUP) }
+    if status.len > ingest.MAX_BACKUP_REQUEST_BYTES { fail .TooLarge("Backup exceeds the 2GB restore upload limit.") }
+    ingest.import_library_archive_with_guard(file.source) catch {
+        ingest.BackupError.Busy => fail .LibraryBusy(ingest.LIBRARY_BUSY_MESSAGE),
+        ingest.BackupError.Refused(reason) => fail .Invalid(reason),
+    }
+}

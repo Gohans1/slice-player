@@ -1,0 +1,164 @@
+/// The one way in for both programs.
+namespace engine
+
+/// What carrying out a request takes, all of it provided by the program (see package.blood).
+pub bundle Services = {
+    ingest.Ingest, ingest.Log, ingest.BackupLock, ingest.LibraryWriters,
+    Changes, Logs, Settings, api.Events,
+    winsqlite.Statements, winsqlite.Sqlite, winsqlite.Lib, sql.Db,
+    media.WaveformJobs, media.ThumbnailSlots, media.FileAttributes,
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio,
+}
+
+const INTERNAL_ERROR_MESSAGE: str = "Đã xảy ra lỗi máy chủ nội bộ."
+
+/// Tells the console what went wrong and the user only that something did.
+priv fn internal(detail: str) -> engine_api.Error needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[Engine] $detail")
+    .Internal(INTERNAL_ERROR_MESSAGE)
+}
+
+@derive(Copy)
+priv enum Access {
+    /// Reads the library, which isn't there while a restore replaces it.
+    Reads,
+    /// Changes the library, which a restore waits for.
+    Changes,
+    /// Works at any time, or takes care of restores by itself.
+    Apart,
+}
+
+priv fn access_of(request: engine_api.Request) -> Access {
+    match request {
+        .ListTracks | .GetTrack(_) | .LocateAudio(_) | .LocateThumbnail { .. }
+            | .ListSegments | .ListTrackSegments(_)
+            | .ListPlaylists | .GetPlaylist(_) | .ListMemberships { .. }
+            | .GetHome | .ListLogs(_) => .Reads,
+        .UpdateTrack { .. } | .DeleteTrack(_) | .DeleteTracks(_)
+            | .CreateSegment { .. } | .UpdateSegment { .. } | .DeleteSegment(_) | .DeleteSegments(_)
+            | .CreatePlaylist { .. } | .CreateMix { .. } | .SetMixSources { .. } | .RenamePlaylist { .. }
+            | .SetPlaylistCover { .. } | .DeletePlaylist { .. } | .AddPlaylistItem { .. } | .AddPlaylistItems { .. }
+            | .RemovePlaylistItem { .. } | .RemovePlaylistItems { .. } | .ReorderPlaylist { .. }
+            | .IngestYoutube(_) | .IngestLocal(_) | .RetryTrack(_) | .RetryTracks(_)
+            | .RecordPlay(_) | .ClearLogs => .Changes,
+        // `UploadBatch` counts as one change from the first byte to the last.
+        .UploadTracks(_) | .ExportLibrary(_) | .RestoreLibrary(_) | .GetSettings | .ChangeSettings(_) => .Apart,
+    }
+}
+
+/// Carries a request out and announces what changed through `api.Events`. It returns when the work
+/// is done, which can take minutes for songs and backups: never call it on the interface's thread.
+pub fn run(request: engine_api.Request) -> engine_api.Reply needs { Services } fails { engine_api.Error } {
+    match access_of(request) {
+        .Reads => if ingest.BackupLock.is_restoring() { fail .Restoring },
+        .Changes => {
+            begin_change()?
+            defer Changes.end()
+            return in_session(request)?
+        }
+        .Apart => (),
+    }
+    in_session(request)?
+}
+
+priv fn in_session(request: engine_api.Request) -> engine_api.Reply needs { Services } fails { engine_api.Error } {
+    provide { winsqlite.Session } {
+        carry_out(request) catch {
+            engine_api.Error.Invalid(message) => fail .Invalid(message),
+            engine_api.Error.NotFound(message) => fail .NotFound(message),
+            engine_api.Error.Forbidden(message) => fail .Forbidden(message),
+            engine_api.Error.TooLarge(message) => fail .TooLarge(message),
+            engine_api.Error.LibraryBusy(message) => fail .LibraryBusy(message),
+            engine_api.Error.Restoring => fail .Restoring,
+            engine_api.Error.IngestFailed(message) => fail .IngestFailed(message),
+            engine_api.Error.Internal(message) => fail .Internal(message),
+            sql.Error.Busy | sql.Error.Timeout => fail database_failure("another program holds the database"),
+            sql.Error.Decode | sql.Error.NotFound => fail database_failure("the database holds something unexpected"),
+            sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint =>
+                fail database_failure("the database refused a change"),
+            sql.Error.Connection | sql.Error.Syntax(_) | sql.Error.Transaction | sql.Error.MigrationMismatch(_)
+                | sql.Error.Usage | sql.Error.Internal => fail database_failure("the database failed"),
+            e => fail refused_by_library(e),
+        }
+    }
+}
+
+priv fn database_failure(what: str) -> engine_api.Error needs { winsqlite.LastError, std.sys.Stdio } {
+    internal("$what: ${winsqlite.LastError.last_error()}")
+}
+
+/// What the library turns down by itself, for the user.
+priv fn refused_by_library(e: store.Error) -> engine_api.Error needs { std.sys.Stdio } {
+    match e {
+        .PlaylistNotFound(_) | .TrackNotFound(_) | .SegmentNotFound { .. } => .NotFound(e.message()),
+        .NoRandomness => internal(e.message()),
+        .EmptyPlaylistName | .ParentNotFound(_) | .ParentIsMix | .ParentIsNested | .TooFewMixSources | .MixIncludesItself
+            | .MixSourceIsMix | .NotAMix | .MixHoldsNoItems | .TrackNotInPlaylist => .Invalid(e.message()),
+    }
+}
+
+priv fn carry_out(request: engine_api.Request) -> engine_api.Reply
+    needs { Services }
+    fails { engine_api.Error, store.Error, sql.Error }
+{
+    match request {
+        .ListTracks => .Tracks(list_tracks()?),
+        .GetTrack(id) => .Track(existing_track(id)?),
+        .UpdateTrack { id, title, artist, volume } => .Track(update_track(id, title, artist, volume)?),
+        .DeleteTrack(id) => done(delete_track(id)?),
+        .DeleteTracks(ids) => .TracksDeleted(delete_tracks(ids)?),
+        .LocateAudio(track_id) => .File(locate_audio(track_id)?),
+        .LocateThumbnail { track_id, size } => .File(locate_thumbnail(track_id, size)?),
+
+        .ListSegments => .Segments(store.list_all_segments()?),
+        .ListTrackSegments(track_id) => .Segments(store.list_segments_by_track(track_id)?),
+        .CreateSegment { track_id, name, start_time, end_time, color, sort_order } =>
+            .Segment(create_segment(track_id, name, start_time, end_time, color, sort_order)?),
+        .UpdateSegment { id, updates } => .Segment(update_segment(id, updates)?),
+        .DeleteSegment(id) => done(delete_segment(id)?),
+        .DeleteSegments(ids) => .EntriesDeleted(delete_segments(ids)?),
+
+        .ListPlaylists => .Playlists(store.list_playlists()?),
+        .GetPlaylist(id) => .PlaylistDetail(api.PlaylistDetail { playlist: existing_playlist(id)?, items: store.get_playlist_items(id)? }),
+        .CreatePlaylist { name, parent_id } => .Playlist(create_playlist(name, parent_id)?),
+        .CreateMix { name, source_ids } => .Playlist(create_mix(name, source_ids)?),
+        .SetMixSources { playlist_id, source_ids } => .Playlist(set_mix_sources(playlist_id, source_ids)?),
+        .RenamePlaylist { id, name } => .Playlist(rename_playlist(id, name)?),
+        .SetPlaylistCover { id, track_id } => .Playlist(set_playlist_cover(id, track_id)?),
+        .DeletePlaylist { id, keep_children } => done(delete_playlist(id, keep_children)?),
+        .AddPlaylistItem { playlist_id, item } => .PlaylistItem(add_playlist_item(playlist_id, item)?),
+        .AddPlaylistItems { playlist_id, items } => .ItemsAdded(add_playlist_items(playlist_id, items)?),
+        .RemovePlaylistItem { playlist_id, item_id } => done(remove_playlist_item(playlist_id, item_id)?),
+        .RemovePlaylistItems { playlist_id, item_ids } => .EntriesDeleted(remove_playlist_items(playlist_id, item_ids)?),
+        .ReorderPlaylist { playlist_id, item_ids } => done(reorder_playlist(playlist_id, item_ids)?),
+        .ListMemberships { track_id, scope } => .Memberships(list_memberships(track_id, scope)?),
+
+        .IngestYoutube(url) => .Ingested(ingest_youtube(url)?),
+        .IngestLocal(paths) => .Ingested(ingest_local(paths)?),
+        .UploadTracks(files) => .Ingested(upload_tracks(files)?),
+        .RetryTrack(id) => .Ingested(retry_track(id)?),
+        .RetryTracks(ids) => .TracksRequeued(api.TracksRequeued { requeued: ingest.requeue_error_tracks(ids)?, success: true }),
+
+        .RecordPlay(play) => {
+            if !store.record_play(play)? { fail engine_api.Error.NotFound(TRACK_NOT_FOUND) }
+            .Done
+        }
+        .GetHome => .Home(store.get_home_summary(std.sys.Clock.wall().ns / 1_000_000_000)?),
+
+        .ListLogs(limit) => .Logs(Logs.recent(std.num.max(limit ?? DEFAULT_LOG_LIMIT, 1))),
+        .ClearLogs => {
+            Logs.clear()
+            api.Events.emit(.LogsCleared)
+            .Done
+        }
+
+        .ExportLibrary(destination) => done(export_library(destination)?),
+        .RestoreLibrary(file) => .Restored(restore_library(file)?),
+
+        .GetSettings => .Settings(Settings.all()),
+        .ChangeSettings(changes) => done(change_settings(changes)?),
+    }
+}
+
+/// The reply of a request that has nothing to say but that it worked.
+priv fn done(_: ()) -> engine_api.Reply { .Done }

@@ -1,0 +1,83 @@
+/// A `.tar.gz` read piece by piece, so that a backup of several GB never has to fit in memory.
+namespace ingest
+
+/// How much of the archive is unpacked at a time, whatever its compressed size promises.
+const UNPACK_STEP: u64 = 256 * 1024
+
+@derive(Copy, Eq, Show)
+enum ArchiveInput {
+    /// The unpacker took a piece and may have more to give for it.
+    Unpacking
+    /// Everything it had is out.
+    Hungry
+    /// The file has been read to its end.
+    Ended
+}
+
+linear struct ArchiveReader {
+    file: std.os.Fd,
+    input: ArchiveInput,
+    piece: std.bytes.Bytes,
+    unpacked: Vec<u8>,
+    gzip: std.compress.gzip.Decoder,
+    tar: tar.Reader,
+}
+
+fn ArchiveReader.open(path: str) -> ArchiveReader needs { std.sys.Fs } fails { BackupError } {
+    ArchiveReader {
+        file: std.sys.Fs.open(path, .Read) catch { e => fail refusal_of(e) },
+        input: .Hungry,
+        piece: std.bytes.Bytes.new(),
+        unpacked: [],
+        gzip: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: MAX_DECOMPRESSED_BYTES }),
+        tar: tar.Reader.with_options(tar.Options.raw()),
+    }
+}
+
+fn ArchiveReader.close(move r: ArchiveReader) needs { std.sys.Fs } {
+    let ArchiveReader { file, .. } = move r
+    std.sys.close_quiet(move file)
+}
+
+/// The next part of the tar, never `NeedMore`. The bytes of a `Data` are in `r.tar.buffer()`.
+fn ArchiveReader.next(mut r: ArchiveReader) -> tar.Step
+    needs { std.sys.Fs }
+    fails { BackupError }
+{
+    loop {
+        let step = r.tar.next() catch { e => fail refusal_of(e) }
+        if !(step is .NeedMore) { return step }
+        r.unpack_more()?
+    }
+}
+
+/// Reads what follows the last entry, so that a damaged archive shows itself by its checksum.
+fn ArchiveReader.read_to_end(mut r: ArchiveReader) needs { std.sys.Fs } fails { BackupError } {
+    while !r.gzip.is_finished() { r.unpack_more()? }
+}
+
+/// Gives the tar reader up to one step more, or tells it that there is no more.
+priv fn ArchiveReader.unpack_more(mut r: ArchiveReader) needs { std.sys.Fs } fails { BackupError } {
+    r.unpacked.clear()
+    match r.input {
+        .Hungry => {
+            r.piece.clear()
+            let count = std.sys.Fs.read_some(r.file, mut r.piece) catch { e => fail refusal_of(e) }
+            if count == 0 {
+                r.input = .Ended
+            } else {
+                let _ = r.gzip.push_bounded(r.piece.view_of(), UNPACK_STEP, mut r.unpacked) catch { e => fail refusal_of(e) }
+                r.input = .Unpacking
+            }
+        }
+        .Unpacking => {
+            let (_, made) = r.gzip.push_bounded(b"", UNPACK_STEP, mut r.unpacked) catch { e => fail refusal_of(e) }
+            if made == 0 { r.input = .Hungry }
+        }
+        .Ended => {
+            let _ = r.gzip.finish_bounded(UNPACK_STEP, mut r.unpacked) catch { e => fail refusal_of(e) }
+        }
+    }
+    r.tar.push(r.unpacked)
+    if r.gzip.is_finished() { r.tar.finish() }
+}

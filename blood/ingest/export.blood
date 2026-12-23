@@ -1,0 +1,274 @@
+/// A backup of the library: a `.tar.gz` of the database, the songs, the covers and, if asked for,
+/// the YouTube cookies.
+///
+/// ```blood
+/// let export = ingest.export_library_archive(false)?
+/// export.write_to({ bytes => send(bytes) })?
+/// ```
+namespace ingest
+
+const COPY_BYTES: u64 = 256 * 1024
+const EXPORT_FOLDER: str = ".slice-export"
+
+enum ExportSource {
+    File { path: str }
+    Text { text: str }
+}
+
+struct ExportEntry { part: ArchivePart, source: ExportSource, size: u64 }
+
+/// A backup ready to be written. Until it's written or discarded, no other backup work can start.
+pub linear struct LibraryExport { entries: Vec<ExportEntry>, summary: str }
+
+@derive(sql.Row)
+struct StoredTrack { id: str, file_path: str, status: str }
+
+/// Takes a consistent snapshot of the library. All that can be refused is refused here, before a
+/// byte is sent.
+pub fn export_library_archive(include_cookies: bool) -> LibraryExport
+    needs { Ingest, BackupLock, winsqlite.Lib, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { BackupError }
+{
+    if !BackupLock.begin_export() { fail .Busy }
+    errdefer finish_export()
+    prepare_export(include_cookies) catch { e => fail presentable(e) }
+}
+
+priv fn finish_export() needs { Ingest, BackupLock, std.sys.Fs, std.sys.Stdio } {
+    remove_folder(path_in(Ingest.config().paths.data_dir, EXPORT_FOLDER))
+    BackupLock.finish()
+}
+
+priv fn remove_folder(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if (try std.sys.Fs.remove_tree(path)) is .Err(e) && !(e.kind is .NotFound) {
+        std.sys.Stdio.eprintln("[backup] could not delete a temporary folder: $e")
+    }
+}
+
+pub fn LibraryExport.discard(move x: LibraryExport) needs { Ingest, BackupLock, std.sys.Fs, std.sys.Stdio } {
+    let LibraryExport { .. } = move x
+    finish_export()
+}
+
+priv fn prepare_export(include_cookies: bool) -> LibraryExport
+    needs { Ingest, winsqlite.Lib, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { BackupError }
+{
+    let paths = Ingest.config().paths
+    let folder = path_in(paths.data_dir, EXPORT_FOLDER)
+    remove_folder(folder)
+    std.sys.Fs.make_dir_all(folder) catch { e => fail refusal_of(e) }
+    let snapshot = path_in(folder, "music.db")
+    // A connection of its own, so that the library stays usable meanwhile.
+    copy_database(paths.db_path, snapshot) catch { e => fail refusal(e.message) }
+    let packed = pack_snapshot(snapshot, paths)?
+    let counts = packed.counts
+    let manifest = counts.manifest(iso8601(std.sys.Clock.wall()))
+    let all: Vec<ExportEntry> = [
+        ExportEntry { part: .Manifest, size: manifest.len(), source: .Text { text: manifest } },
+        file_entry(.Database, snapshot)?,
+    ]
+    if include_cookies && media.is_regular_non_symlink_file(paths.cookie_path) { all.push(file_entry(.Cookies, paths.cookie_path)?) }
+    all.append_move(packed.songs)
+    for name in cover_names(paths.thumbs_dir)? { all.push(file_entry(.Cover { name: name.clone() }, path_in(paths.thumbs_dir, name))?) }
+    assert_export_fits_restore(all)?
+    LibraryExport {
+        entries: move all,
+        summary: "Xuất thư viện thành công: ${counts.tracks} bài, ${counts.segments} lát cắt, ${counts.playlists} playlist",
+    }
+}
+
+priv fn copy_database(from: str, to: str) needs { winsqlite.Lib } fails { winsqlite.Failure } {
+    provide { winsqlite.Open(from, winsqlite.OpenOptions { mode: .ReadOnly, setup: "" }) } { winsqlite.Sqlite.vacuum_into(to)? }
+}
+
+struct PackedLibrary { songs: Vec<ExportEntry>, counts: LibraryCounts }
+
+priv fn pack_snapshot(snapshot: str, paths: LibraryPaths) -> PackedLibrary needs { winsqlite.Lib, std.sys.Fs } fails { BackupError } {
+    try {
+        provide { winsqlite.Open(snapshot, winsqlite.OpenOptions { setup: "" }) } {
+            PackedLibrary { songs: pack_songs(paths)?, counts: count_library() catch { e => fail refusal_of(e) } }
+        }
+    } catch {
+        winsqlite.Failure { message, .. } => fail refusal(message),
+        _ => ?,
+    }
+}
+
+@derive(Copy)
+struct LibraryCounts { tracks: i64, segments: i64, playlists: i64 }
+
+priv fn count_library() -> LibraryCounts needs { sql.Db } fails { sql.Error } {
+    LibraryCounts {
+        tracks: sql.scalar<i64>("SELECT COUNT(*) FROM tracks", [])?,
+        segments: sql.scalar<i64>("SELECT COUNT(*) FROM segments", [])?,
+        playlists: sql.scalar<i64>("SELECT COUNT(*) FROM playlists", [])?,
+    }
+}
+
+fn LibraryCounts.manifest(c: LibraryCounts, exported_at: str) -> str {
+    let manifest = std.json.object()
+    manifest.push("app", json_text("slice-player"))
+    manifest.push("exportedAt", json_text(exported_at))
+    manifest.push("playlistCount", json_number("${c.playlists}"))
+    manifest.push("segmentCount", json_number("${c.segments}"))
+    manifest.push("trackCount", json_number("${c.tracks}"))
+    manifest.push("version", json_number("1"))
+    std.json.encode_pretty(manifest.finish())
+}
+
+priv fn file_entry(part: ArchivePart, path: str) -> ExportEntry needs { std.sys.Fs } fails { BackupError } {
+    let file = std.sys.Fs.stat(path) catch { e => fail refusal_of(e) }
+    ExportEntry { part: part.clone(), source: .File { path: path.clone() }, size: file.len }
+}
+
+/// The covers, by name. A folder that isn't there holds none; one that can't be read fails the
+/// export instead of leaving them out unseen.
+priv fn cover_names(thumbs_dir: str) -> Vec<str> needs { std.sys.Fs } fails { BackupError } {
+    let entries = std.sys.Fs.list(thumbs_dir) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return [],
+        e => fail refusal_of(e),
+    }
+    let names: Vec<str> = [entry.name.clone() for entry in entries if entry.kind is .File && is_cover_name(entry.name)]
+    names.sort()
+    names
+}
+
+/// The songs that tracks play, sorted by name. In the snapshot, which is the open database, their
+/// tracks point at `cache/audio/<name>` from then on.
+priv fn pack_songs(paths: LibraryPaths) -> Vec<ExportEntry> needs { sql.Db, std.sys.Fs } fails { BackupError } {
+    let names: Map<str, str> = Map.new()
+    let taken: Set<str> = Set.new()
+    let entries: Vec<ExportEntry> = []
+    let tracks = sql"SELECT id, file_path, COALESCE(status, '') AS status FROM tracks WHERE file_path IS NOT NULL ORDER BY id".query_as<StoredTrack>() catch { e => fail refusal_of(e) }
+    let packed_paths: Vec<(str, str)> = []
+    for track in tracks {
+        let original_name = media.get_cross_platform_basename(track.file_path)
+        let cached = path_in(paths.audio_dir, original_name)
+        let source = media.resolve_abs_path(track.file_path)
+        if !media.is_regular_non_symlink_file(source) { source = cached.clone() }
+        if !media.is_regular_non_symlink_file(source) {
+            if track.status == "ready" { fail refusal("Cannot back up missing audio for track: ${track.id}") }
+            continue
+        }
+        let key = std.text.lower(source)
+        let name = match names.get_cloned(key) {
+            .Some(name) => name,
+            .None => {
+                if !media.is_supported_audio_file(source) { fail refusal("Unsupported backup audio format for track: ${track.id}") }
+                let is_cached = key == std.text.lower(cached) && is_audio_name(original_name)
+                let name = free_name(if is_cached { original_name } else { packed_name(track.id, source) }, track.id, source, taken)
+                let _ = taken.insert(std.text.lower(name))
+                let _ = names.insert(key, name.clone())
+                entries.push(file_entry(.Audio { name: name.clone() }, source)?)
+                name
+            }
+        }
+        packed_paths.push((track.id.clone(), "$AUDIO_FOLDER$name"))
+    }
+    save_packed_paths(packed_paths) catch { e => fail refusal_of(e) }
+    entries.sort_by { a, b => a.part.path().cmp(b.part.path()) }
+    entries
+}
+
+priv fn save_packed_paths(paths: [(str, str)]) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { tx =>
+        for (track_id, path) in paths { let _ = tx.exec(sql"UPDATE tracks SET file_path = $path WHERE id = $track_id")? }
+    }?
+}
+
+/// A song from outside the cache is named after its track: two folders may each hold a `01.mp3`.
+priv fn packed_name(track_id: str, source: str) -> str {
+    let hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(track_id)))
+    "local_$hash${media.dotted_extension(source)}"
+}
+
+/// `wanted`, or a name for the track that no other song in the archive has, in any case.
+priv fn free_name(wanted: str, track_id: str, source: str, taken: Set<str>) -> str {
+    let name = wanted.clone()
+    let extension = media.dotted_extension(source)
+    let stem = packed_name(track_id, source).strip_suffix(extension) ?? ""
+    let suffix: u64 = 0
+    while taken.contains(std.text.lower(name)) {
+        name = if suffix == 0 { "$stem$extension" } else { "${stem}_$suffix$extension" }
+        suffix += 1
+    }
+    name
+}
+
+/// Writes the archive piece by piece to `send`, which answers whether the receiver still listens.
+/// After a failure, what was sent is not a valid archive.
+pub fn LibraryExport.write_to(move x: LibraryExport, send: ([u8]) -> bool)
+    needs { Ingest, Log, BackupLock, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { BackupError }
+{
+    let LibraryExport { entries, summary } = move x
+    defer finish_export()
+    write_archive(entries, send) catch { e => fail presentable(e) }
+    Log.add(.Info, .System, summary, .None)
+}
+
+priv fn write_archive(entries: [ExportEntry], send: ([u8]) -> bool)
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { BackupError }
+{
+    let mtime = std.sys.Clock.wall().ns / 1_000_000_000
+    let sent: u64 = 0
+    let packed: Vec<u8> = []
+    let zipped: Vec<u8> = []
+    let writer = tar.Writer.for_format(.Gnu, tar.Options {})
+    let gzip = GzipWriter.start(mut zipped)
+    for entry in entries {
+        match entry.source {
+            .Text(text) => {
+                writer.begin_entry(tar.Header { path: entry.part.path(), size: text.len(), mtime }, mut packed) catch { e => fail refusal_of(e) }
+                writer.write_data(std.bytes.of_str(text), mut packed) catch { e => fail refusal_of(e) }
+            }
+            .File(path) => {
+                let file = std.sys.Fs.open(path, .Read) catch { e => fail refusal_of(e) }
+                defer std.sys.close_quiet(move file)
+                // A file may have grown since the export began. The size announced is what is sent.
+                let size = std.sys.Fs.size(file) catch { e => fail refusal_of(e) }
+                if size > entry.part.max_bytes() { fail refusal("Backup file or total size exceeds restore limits: ${entry.part.path()}") }
+                writer.begin_entry(tar.Header { path: entry.part.path(), size, mtime }, mut packed) catch { e => fail refusal_of(e) }
+                let at: u64 = 0
+                let piece: std.bytes.Bytes = std.bytes.Bytes.new()
+                while at < size {
+                    piece.clear()
+                    let count = std.sys.Fs.read_at(file, at, std.num.min(COPY_BYTES, size - at), mut piece) catch { e => fail refusal_of(e) }
+                    if count == 0 { fail refusal("A file became shorter while it was backed up: ${entry.part.path()}") }
+                    writer.write_data(piece.view_of(), mut packed) catch { e => fail refusal_of(e) }
+                    at += count
+                    send_packed(mut gzip, mut packed, mut zipped, mut sent, send)?
+                }
+            }
+        }
+        writer.end_entry(mut packed) catch { e => fail refusal_of(e) }
+        send_packed(mut gzip, mut packed, mut zipped, mut sent, send)?
+    }
+    writer.finish(mut packed) catch { e => fail refusal_of(e) }
+    gzip.write(packed, mut zipped)
+    packed.clear()
+    gzip.finish(mut zipped)
+    send_zipped(mut zipped, mut sent, send)?
+}
+
+priv fn send_packed(mut gzip: GzipWriter, mut packed: Vec<u8>, mut zipped: Vec<u8>, mut sent: u64, send: ([u8]) -> bool) fails { BackupError } {
+    gzip.write(packed, mut zipped)
+    packed.clear()
+    send_zipped(mut zipped, mut sent, send)?
+}
+
+priv fn send_zipped(mut zipped: Vec<u8>, mut sent: u64, send: ([u8]) -> bool) fails { BackupError } {
+    sent += zipped.len()
+    if sent > MAX_EXPORTED_BACKUP_BYTES { fail refusal("Backup exceeds the restore upload limit.") }
+    if !send(zipped) { fail refusal("export download closed") }
+    zipped.clear()
+}
+
+/// `YYYY-MM-DDTHH:MM:SS.mmmZ`, always with three decimals like JavaScript's `toISOString`.
+priv fn iso8601(at: std.time.Timestamp) -> str {
+    let time = std.time.utc(at)
+    let fraction = std.text.fmt_f64_fixed((time.time.nano / 1_000_000).to_f64() / 1000.0, 3)
+    "${std.time.format_date(time.date)}T${std.time.format_time(time.time)}${fraction[1..5]}Z"
+}

@@ -1,0 +1,126 @@
+/// Files sent by the browser. Each is written to a temporary file in the audio cache, then takes a
+/// name made from its content, `loc_<md5>.<ext>`, and is added like a local file.
+///
+/// ```blood
+/// let sink = ingest.begin_upload(name, ingest.MAX_UPLOAD_BYTES)?
+/// // .. sink.write(chunk) for every chunk, sink.discard() if one fails ..
+/// let upload = sink.finish()?
+/// let result = ingest.ingest_spooled_upload(move upload)
+/// ```
+namespace ingest
+
+pub const MAX_UPLOAD_BYTES: u64 = 300 * 1024 * 1024
+const BYTES_PER_MB: f64 = 1_048_576.0
+
+/// What the user is told about a refused file.
+@derive(Eq, Show)
+pub struct UploadError { pub message: str }
+
+/// The parts of an upload that outlive the writing. `operation` keeps a restore from swapping the
+/// library while the upload lies in its cache.
+struct UploadInfo { original_name: str, extension: str, temp_path: str, operation: u64 }
+
+/// An upload being written.
+pub linear struct UploadSink { info: UploadInfo, file: std.os.Fd, size: u64, max_bytes: u64 }
+
+/// An upload written to disk, waiting for its ingest.
+pub linear struct SpooledUpload { info: UploadInfo, content_hash: str }
+
+priv fn upload_failed(e: std.sys.IoError) -> UploadError needs { std.sys.Fs } {
+    UploadError { message: sanitize_internal_paths("Lỗi xử lý file upload: $e") }
+}
+
+priv fn drop_upload(info: UploadInfo) needs { Ingest, std.sys.Fs, std.sys.Stdio } {
+    remove_quietly(info.temp_path)
+    Ingest.end(info.operation)
+}
+
+pub fn begin_upload(original_name: str, max_bytes: u64) -> UploadSink
+    needs { Ingest, std.sys.Fs, std.sys.Random }
+    fails { UploadError }
+{
+    let dot = original_name.rfind(".") ?? original_name.len()
+    let extension = std.text.lower(original_name[dot..original_name.len()])
+    if !std.slice.any(media.SUPPORTED_AUDIO_EXTENSIONS, { known => known == extension }) {
+        let shown = if extension.is_empty() { "không xác định" } else { extension }
+        fail UploadError { message: "Định dạng $shown không được hỗ trợ. Chỉ chấp nhận: ${supported_formats()}" }
+    }
+    let .Some(operation) = Ingest.begin(.None) else { fail UploadError { message: INGEST_PAUSED_MESSAGE } }
+    errdefer Ingest.end(operation)
+    let audio_dir = Ingest.config().paths.audio_dir
+    std.sys.Fs.make_dir_all(audio_dir) catch { e => fail upload_failed(e) }
+    let id = std.Uuid.v4() catch { e => fail UploadError { message: "Lỗi xử lý file upload: $e" } }
+    let temp_path = path_in(audio_dir, "temp_upload_${id.text()}$extension")
+    let file = std.sys.Fs.open(temp_path, .CreateNew) catch { e => fail upload_failed(e) }
+    UploadSink { info: UploadInfo { original_name: original_name.clone(), extension, temp_path, operation }, file: move file, size: 0, max_bytes }
+}
+
+/// Takes the next piece. After a failure the upload can only be discarded.
+pub fn UploadSink.write(mut u: UploadSink, chunk: [u8]) needs { std.sys.Fs } fails { UploadError } {
+    u.size += chunk.len()
+    if u.size > u.max_bytes {
+        let megabytes = std.text.fmt_f64_fixed(u.size.to_f64() / BYTES_PER_MB, 1)
+        fail UploadError { message: "File vượt quá dung lượng tối đa ${u.max_bytes / 1024 / 1024}MB (${megabytes}MB)" }
+    }
+    std.sys.Fs.write_all(u.file, chunk) catch { e => fail upload_failed(e) }
+}
+
+pub fn UploadSink.discard(move u: UploadSink) needs { Ingest, std.sys.Fs, std.sys.Stdio } {
+    let UploadSink { info, file, .. } = move u
+    std.sys.Fs.close_quiet(move file)
+    drop_upload(info)
+}
+
+pub fn UploadSink.finish(move u: UploadSink) -> SpooledUpload needs { Ingest, std.sys.Fs, std.sys.Stdio } fails { UploadError } {
+    let UploadSink { info, file, size, .. } = move u
+    errdefer drop_upload(info)
+    let written = try std.sys.Fs.close(move file)
+    if written is .Err(e) { fail upload_failed(e) }
+    if size == 0 { fail UploadError { message: "File tải lên bị rỗng" } }
+    let content_hash = file_md5(info.temp_path) catch { e => fail upload_failed(e) }
+    SpooledUpload { info, content_hash }
+}
+
+/// The start of the md5 of a file. std hashes md5 in one piece, so the file is mapped, not read.
+priv fn file_md5(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let content = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    let hash = short_md5(content.view_of())
+    content.close() catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+    hash
+}
+
+pub fn SpooledUpload.discard(move u: SpooledUpload) needs { Ingest, std.sys.Fs, std.sys.Stdio } {
+    let SpooledUpload { info, .. } = move u
+    drop_upload(info)
+}
+
+/// Adds an upload to the library. Of a file the cache already holds there stays one copy.
+pub fn ingest_spooled_upload(move upload: SpooledUpload) -> api.IngestResult
+    needs { Ingest, Log, api.Events, sql.Db, media.WaveformJobs, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let SpooledUpload { info, content_hash } = move upload
+    defer drop_upload(info)
+    if Ingest.is_paused() { return refused(INGEST_PAUSED_MESSAGE) }
+
+    let is_video = info.extension == ".mp4"
+    let extension: str = if is_video { ".m4a" } else { info.extension.clone() }
+    let final_path = path_in(Ingest.config().paths.audio_dir, "loc_$content_hash$extension")
+    // When the system can't tell, the file may be one a track plays: use it and never delete it.
+    let was_there = is_present(final_path) ?? true
+    if !was_there {
+        if is_video {
+            if (try extract_audio_from_video(info.temp_path, final_path, { => Ingest.is_cancelled(info.operation) })) is .Err(e) { return refused(e.message) }
+        } else {
+            if (try std.sys.Fs.rename(info.temp_path, final_path)) is .Err(e) { return refused(upload_failed(e).message) }
+        }
+    }
+    let result = ingest_local_file(final_path, .Some(uploaded_title(info.original_name)))
+    if !result.success && !was_there { remove_quietly(final_path) }
+    result
+}
+
+/// The name without its extension and without the folders some browsers put before it.
+priv fn uploaded_title(original_name: str) -> str {
+    let dot = original_name.rfind(".") ?? original_name.len()
+    media.get_cross_platform_basename(original_name[0..dot].clone())
+}

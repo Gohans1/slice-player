@@ -1,0 +1,73 @@
+/// A song's own rate and channels, turned into the mixer's: stereo at the device's rate.
+namespace audio_out
+
+/// Decoding starts this much ahead of where the song is wanted, so the resampler's first frame rests on
+/// real sound instead of silence. A whole number of frames at every common rate.
+priv const LEAD_SECONDS: f64 = 0.04
+
+priv struct Converter {
+    priv left: audio.MonoResampler
+    priv right: audio.MonoResampler
+    /// Frames of the lead still to drop.
+    priv skip: u64
+    priv in_left: Vec<f32> = []
+    priv in_right: Vec<f32> = []
+    priv out_left: Vec<f32>
+    priv out_right: Vec<f32>
+}
+
+/// Output frames converted at a time.
+priv const CONVERT_STEP: u64 = 4096
+
+priv fn converter_new(from: u32, to: u32) -> Converter {
+    Converter {
+        left: audio.MonoResampler.new(from, to), right: audio.MonoResampler.new(from, to),
+        skip: seek_frame(LEAD_SECONDS, to),
+        out_left: Vec.filled(CONVERT_STEP, 0.0), out_right: Vec.filled(CONVERT_STEP, 0.0),
+    }
+}
+
+/// Appends the first `frames` of the output blocks to `out`, interleaved, after dropping the lead.
+priv fn converter_emit(mut c: Converter, frames: u64, mut out: Vec<f32>) {
+    let dropped = std.num.min(c.skip, frames)
+    c.skip -= dropped
+    for i in dropped..frames {
+        out.push(c.out_left[i])
+        out.push(c.out_right[i])
+    }
+}
+
+/// A float file can hold samples that aren't numbers. The mixer's limiter would make them full scale,
+/// whatever the volume.
+priv fn sound_or_silence(sample: f32) -> f32 { if std.f32.is_finite(sample) { sample } else { 0.0 } }
+
+/// Converts whole frames of `pcm`, which has one or two channels, and appends them to `out`.
+priv fn converter_push(mut c: Converter, pcm: [f32], channels: u32, mut out: Vec<f32>) {
+    let step = channels.to_u64()
+    c.in_left.clear()
+    c.in_right.clear()
+    for i in 0..pcm.len() / step {
+        c.in_left.push(sound_or_silence(pcm[i * step]))
+        c.in_right.push(sound_or_silence(pcm[i * step + step - 1]))
+    }
+    let at = 0u64
+    let written = CONVERT_STEP
+    // A full output block may have left frames behind.
+    while written == CONVERT_STEP {
+        let count = c.left.process(c.in_left[at..], mut c.out_left)
+        let _ = c.right.process(c.in_right[at..], mut c.out_right)
+        at += count.consumed
+        written = count.written
+        converter_emit(mut c, written, mut out)
+    }
+}
+
+/// Appends what the resampler still holds once the song is over.
+priv fn converter_finish(mut c: Converter, mut out: Vec<f32>) {
+    let written = CONVERT_STEP
+    while written == CONVERT_STEP {
+        written = c.left.flush(mut c.out_left)
+        let _ = c.right.flush(mut c.out_right)
+        converter_emit(mut c, written, mut out)
+    }
+}

@@ -1,6 +1,16 @@
 Lock {
   deps: [
     LockedDep {
+      name: "audio"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "e586e2d8076a789720155edb95ad0f23c80dc050"
+      hash: "blake3:a8cee9d70481af226bda3608c449b0175a72a278a356f3542c09998589070640"
+      path: "pkg/audio"
+      caps: [.Fs]
+    }
+    LockedDep {
       name: "flac"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -27,6 +37,15 @@ Lock {
       hash: "blake3:f8dac5afdd1ef97c5c37268a975c197de747e30dd63f7f9f62dae0fb2496b1b9"
       path: "pkg/sql"
       caps: [.Clock]
+    }
+    LockedDep {
+      name: "tar"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "e586e2d8076a789720155edb95ad0f23c80dc050"
+      hash: "blake3:81d78e7e3fff268b96bdf0fd55a6330e417460156e7bc88c2439c5ab023e45a9"
+      path: "pkg/tar"
     }
   ]
 }

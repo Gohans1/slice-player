@@ -1,0 +1,122 @@
+/// The default playback device, opened through WASAPI in shared mode.
+namespace audio_out
+
+/// How much sound waits in the device: enough that a busy machine doesn't break it up, little enough
+/// that nobody notices the delay. In units of 100 ns.
+priv const DEVICE_BUFFER: i64 = 300_000
+
+/// `AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUTOCONVERTPCM | SRC_DEFAULT_QUALITY`: Windows signals an event
+/// when it wants more, and spreads our stereo over the speakers there are.
+priv const STREAM_FLAGS: u32 = 0x8804_0000
+
+priv const CLSCTX_ALL: u32 = 0x17
+
+/// Windows' name for a device, only ever compared.
+@derive(Eq)
+priv struct DeviceId { priv units: Vec<u16> }
+
+priv linear struct Device {
+    priv client: u64
+    priv render: u64
+    priv id: DeviceId
+    priv rate: u32
+    /// Frames the buffer holds.
+    priv capacity: u64
+    /// Frames between the buffer and the ear, as far as Windows knows.
+    priv latency: u64
+}
+
+priv fn stereo_format(rate: u32) -> WaveFormat {
+    // 3: WAVE_FORMAT_IEEE_FLOAT.
+    WaveFormat { tag: 3, channels: 2, rate, bytes_per_second: rate * 8, bytes_per_frame: 8, bits: 32 }
+}
+
+/// The device sound goes to by default. Fails when there is none.
+priv fn default_endpoint() -> u64 needs { Win } fails { WinError } {
+    let class = guid(0xBCDE_0395, 0xE52F, 0x467C, 0x8E3D_C457_9291_692E)
+    let iid = guid(0xA956_64D2, 0x9614, 0x4F35, 0xA746_DE8D_B636_17E6)
+    let enumerator = 0u64
+    succeed(Win.co_create(class, 0, CLSCTX_ALL, iid, mut enumerator))?
+    defer com_release(enumerator)
+    let endpoint = 0u64
+    // eRender, eConsole: what a browser plays on too.
+    succeed(Win.get_u64_at2(method(enumerator, 4), enumerator, 0, 0, mut endpoint))?
+    endpoint
+}
+
+/// Windows' name for a device.
+priv fn endpoint_id(endpoint: u64) -> DeviceId needs { Win } fails { WinError } {
+    let text = 0u64
+    succeed(Win.get_u64(method(endpoint, 5), endpoint, mut text))?
+    defer Win.co_free(text)
+    let length = Win.length(text).to_u64()
+    let units: Vec<u16> = Vec.filled(length, 0)
+    let _ = Win.copy_units(mut units, text, length * 2)
+    DeviceId { units: move units }
+}
+
+/// The name of the default device, or nothing when there is none.
+priv fn default_device_id() -> Option<DeviceId> needs { Win } {
+    try {
+        let endpoint = default_endpoint()?
+        defer com_release(endpoint)
+        Option.Some(endpoint_id(endpoint)?)
+    } catch { WinError { .. } => .None }
+}
+
+priv fn mix_rate(client: u64) -> u32 needs { Win } fails { WinError } {
+    let format = 0u64
+    succeed(Win.get_u64(method(client, 8), client, mut format))?
+    defer Win.co_free(format)
+    // WAVEFORMATEX: two 16-bit fields, then the rate.
+    (read_u64(format) >> 32).to_u32()
+}
+
+/// Opens the default device. It signals `pulse` whenever it wants more sound.
+priv fn device_open(pulse: u64) -> Device needs { Win } fails { WinError } {
+    let endpoint = default_endpoint()?
+    defer com_release(endpoint)
+    let id = endpoint_id(endpoint)?
+    let client = 0u64
+    let client_iid = guid(0x1CB9_AD4C, 0xDBFA, 0x4C32, 0xB178_C2F5_68A7_03B2)
+    succeed(Win.activate(method(endpoint, 3), endpoint, client_iid, CLSCTX_ALL, 0, mut client))?
+    errdefer com_release(client)
+    let rate = mix_rate(client)?
+    succeed(Win.initialize(method(client, 3), client, 0, STREAM_FLAGS, DEVICE_BUFFER, 0, stereo_format(rate), 0))?
+    succeed(Win.call_u64(method(client, 13), client, pulse))?
+    let capacity = 0u32
+    succeed(Win.get_u32(method(client, 4), client, mut capacity))?
+    let latency = 0u64
+    succeed(Win.get_u64(method(client, 5), client, mut latency))?
+    let render = 0u64
+    let render_iid = guid(0xF294_ACFC, 0x3146, 0x4483, 0xA7BF_ADDC_A7C2_60E2)
+    succeed(Win.get_service(method(client, 14), client, render_iid, mut render))?
+    Device { client, render, id, rate, capacity: capacity.to_u64(), latency: latency * rate.to_u64() / 10_000_000 }
+}
+
+priv fn device_close(move d: Device) needs { Win } {
+    let Device { client, render, .. } = move d
+    let _ = Win.call(method(client, 11), client)
+    com_release(render)
+    com_release(client)
+}
+
+priv fn device_start(d: Device) needs { Win } fails { WinError } { succeed(Win.call(method(d.client, 10), d.client))? }
+
+priv fn device_stop(d: Device) needs { Win } fails { WinError } { succeed(Win.call(method(d.client, 11), d.client))? }
+
+/// Frames in the buffer that weren't played yet.
+priv fn device_queued(d: Device) -> u64 needs { Win } fails { WinError } {
+    let padding = 0u32
+    succeed(Win.get_u32(method(d.client, 6), d.client, mut padding))?
+    padding.to_u64()
+}
+
+/// Hands the device whole stereo frames, no more than its buffer has room for.
+priv fn device_write(d: Device, pcm: [f32]) needs { Win } fails { WinError } {
+    let frames = (pcm.len() / 2).to_u32()
+    let at = 0u64
+    succeed(Win.get_u64_at(method(d.render, 3), d.render, frames, mut at))?
+    let _ = Win.copy_frames(at, pcm, pcm.len() * 4)
+    succeed(Win.call_u32_u32(method(d.render, 4), d.render, frames, 0))?
+}

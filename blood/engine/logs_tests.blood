@@ -1,0 +1,44 @@
+namespace engine
+
+test "the log keeps the latest 200 entries until it's cleared, and announces each" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Program, winsqlite.Open(":memory:", .{}), ingest.Ingest.Memory(ingest.IngestConfig { paths: ingest.LibraryPaths.of(temp.path(), "") }), Settings.File(path_in(temp.path(), "settings.json")) } {
+            for i in 0..205 { ingest.Log.add(.Info, .System, "log-$i", .None) }
+            assert Announced.announced().len() == 205
+
+            let .Logs(all) = run(.ListLogs(.Some(300)))? else { fail Unexpected { what: "no log" } }
+            assert all.len() == 200
+            assert all[0].message == "log-5"
+            assert all[199].message == "log-204"
+            assert all[0].id < all[1].id
+            let .Logs(latest) = run(.ListLogs(.None))? else { fail Unexpected { what: "no log" } }
+            assert latest.len() == 100
+            assert latest[99].message == "log-204"
+
+            let _ = run(.ClearLogs)?
+            assert Announced.announced() == ["logs cleared"]
+            let .Logs(none) = run(.ListLogs(.None))? else { fail Unexpected { what: "no log" } }
+            assert none.is_empty()
+        }
+    }
+}
+
+test "the log shows no private paths and cuts what is too long" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Program, winsqlite.Open(":memory:", .{}), ingest.Ingest.Memory(ingest.IngestConfig { paths: ingest.LibraryPaths.of(temp.path(), "") }), Settings.File(path_in(temp.path(), "settings.json")) } {
+            let details = std.json.Value.parse("{\"path\":\"C:\\\\Users\\\\Someone\\\\token.txt\",\"deep\":{\"a\":{\"b\":{\"c\":{\"d\":1}}}},\"count\":2}")?
+
+            ingest.Log.add(.Error, .Download, "Failed at C:\\Users\\Someone\\a.mp3 ${"é".repeat(2000)}", .Some(details))
+
+            let .Logs(entries) = run(.ListLogs(.None))? else { fail Unexpected { what: "no log" } }
+            assert entries[0].message.starts_with("Failed at [USER_HOME]\\a.mp3 é")
+            assert entries[0].message.ends_with("é... [truncated]")
+            assert (entries[0].details ?? std.json.Value.Null).encode()
+                == "{\"count\":2,\"deep\":{\"a\":{\"b\":{\"c\":{\"d\":\"[Truncated]\"}}}},\"path\":\"[USER_HOME]\\\\token.txt\"}"
+        }
+    }
+}

@@ -1,0 +1,267 @@
+/// Opus in Ogg (RFC 3533, RFC 7845): the pages of the first stream, found by granule position.
+namespace audio_out
+
+/// Granule positions count 48 kHz frames whatever the song was recorded at.
+priv const OPUS_RATE: u32 = 48_000
+/// Decoding starts this far ahead of a seek target. RFC 7845 asks for 80 ms; after 240 ms the output
+/// differs from an uninterrupted decode by less than -80 dB.
+priv const OPUS_PREROLL: u64 = 11_520
+priv const PAGE_HEADER: u64 = 27
+/// Header, a full segment table and 255 full segments.
+priv const PAGE_MAX: u64 = 65_307
+/// The granule position of a page on which no packet ends.
+priv const NO_GRANULE: u64 = 0xffff_ffff_ffff_ffff
+/// The longest packet of one stream (RFC 7845, section 6).
+priv const OPUS_PACKET_MAX: u64 = 61_440
+
+/// What a page says about the time its last packet ends.
+@derive(Copy)
+priv enum Granule {
+    /// No packet ends on it.
+    Open
+    /// A number no song gets to, as damage leaves.
+    Nonsense
+    At(u64)
+}
+
+@derive(Copy)
+priv struct Page {
+    priv at: u64
+    priv segments: u64
+    priv size: u64
+    priv granule: Granule
+    priv serial: u32
+    priv is_continued: bool
+}
+
+priv struct OpusStream {
+    priv serial: u32
+    priv channels: u32
+    priv pre_skip: u64
+    /// `OpusHead` as the decoder gets it: no pre-skip and no gain, which are applied here.
+    priv header: Vec<u8>
+    priv gain: f32
+    /// The first page with audio.
+    priv audio_at: u64
+    /// The granule position of the song's first frame: zero, unless the file was cut from a longer stream.
+    priv base: u64 = 0
+    /// The granule position the audio ends at, if the last page tells.
+    priv end_granule: Option<u64>
+    priv page: Page
+    priv segment: u64 = 0
+    priv body: u64 = 0
+}
+
+priv fn page_at(mut f: SongFile, at: u64) -> Option<Page> needs { std.sys.Fs } fails { playback.SongError } {
+    let end = f.size
+    let head = file_bytes(mut f, at, PAGE_HEADER + 255)?
+    if head.len() < PAGE_HEADER || !std.bytes.eq(head[0..4], b"OggS") || head[4] != 0 { return .None }
+    let segments = head[26].to_u64()
+    if head.len() < PAGE_HEADER + segments { return .None }
+    let size = PAGE_HEADER + segments
+    for i in 0..segments { size += head[PAGE_HEADER + i].to_u64() }
+    if at + size > end { return .None }
+    let granule = std.bytes.load_u64_le(head, 6)
+    .Some(Page {
+        at, segments, size,
+        granule: if granule == NO_GRANULE { .Open } else if granule > FRAME_MAX.to_u64() { .Nonsense } else { .At(granule) },
+        serial: std.bytes.load_u32_le(head, 14),
+        is_continued: (head[5] & 1) != 0,
+    })
+}
+
+/// The first page of stream `serial` that starts in `[from, to)` and has a packet end on it.
+priv fn find_page(mut f: SongFile, serial: u32, from: u64, to: u64) -> Option<Page> needs { std.sys.Fs } fails { playback.SongError } {
+    let at = from
+    while at < to {
+        let chunk = file_bytes(mut f, at, 4096)?
+        let hit = chunk.len()
+        for i in 0..chunk.len() {
+            if chunk[i] == 'O' && i + 4 <= chunk.len() && std.bytes.eq(chunk[i..i + 4], b"OggS") {
+                hit = i
+                break
+            }
+        }
+        if hit == chunk.len() {
+            if chunk.len() < 4096 { return .None }
+            // The next chunk overlaps this one, so a split capture pattern isn't missed.
+            at += chunk.len() - 3
+            continue
+        }
+        at += hit
+        if at >= to { return .None }
+        match page_at(mut f, at)? {
+            .Some(page) if page.serial == serial && !(page.granule is .Open) => return .Some(page),
+            .Some(page) => { at += page.size },
+            .None => { at += 1 },
+        }
+    }
+    .None
+}
+
+/// Like [[find_page]], past pages whose time is nonsense: the page and its granule position.
+priv fn find_time(mut f: SongFile, serial: u32, from: u64, to: u64) -> Option<(Page, u64)> needs { std.sys.Fs } fails { playback.SongError } {
+    let at = from
+    while find_page(mut f, serial, at, to)? is .Some(page) {
+        if page.granule is .At(granule) { return .Some((page, granule)) }
+        at = page.at + page.size
+    }
+    .None
+}
+
+/// Where the audio ends: the granule position of the stream's last page, or `None` if that is nonsense.
+priv fn last_granule(mut f: SongFile, serial: u32, audio_at: u64) -> Option<u64> needs { std.sys.Fs } fails { playback.SongError } {
+    let span = PAGE_MAX
+    loop {
+        let from = std.num.max(audio_at, f.size.saturating_sub(span))
+        let last: Granule = .Open
+        let at = from
+        while find_page(mut f, serial, at, f.size)? is .Some(page) {
+            last = page.granule
+            at = page.at + page.size
+        }
+        match last {
+            .At(granule) => return .Some(granule),
+            .Nonsense => return .None,
+            .Open => if from == audio_at { fail .Damaged },
+        }
+        span *= 4
+    }
+}
+
+priv fn opus_open(mut f: SongFile) -> OpusStream needs { std.sys.Fs } fails { playback.SongError } {
+    let first = page_at(mut f, 0)? ?? fail .Unsupported
+    let head = file_bytes(mut f, first.at + PAGE_HEADER + first.segments, first.size - PAGE_HEADER - first.segments)?
+    if head.len() < 19 || !std.bytes.eq(head[0..8], b"OpusHead") { fail .Unsupported }
+    // Mapping family 0 is mono or stereo; the others are surround layouts.
+    if head[18] != 0 || head[9] == 0 || head[9] > 2 { fail .Unsupported }
+    let channels = head[9].to_u32()
+    let pre_skip = std.bytes.load_u16_le(head, 10).to_u64()
+    let gain_db = std.bytes.load_u16_le(head, 16).to_i16().to_f64() / 256.0
+    let header = head[0..19].to_vec()
+    for i in [10u64, 11, 16, 17] { header[i] = 0 }
+
+    // OpusTags follows on its own pages; the audio starts on a fresh page after them.
+    let at = first.size
+    let page = page_at(mut f, at)? ?? fail .Damaged
+    loop {
+        at = page.at + page.size
+        let table = file_exactly(mut f, page.at + PAGE_HEADER, page.segments)?
+        let is_complete = page.serial == first.serial && page.segments > 0 && table[page.segments - 1] < 255
+        page = page_at(mut f, at)? ?? fail .Damaged
+        if is_complete { break }
+    }
+    let end_granule = last_granule(mut f, first.serial, at)?
+    let s = OpusStream {
+        serial: first.serial, channels, pre_skip, header,
+        gain: std.f64.pow(10.0, gain_db / 20.0).to_f32(),
+        audio_at: at, end_granule, page,
+    }
+    opus_enter(mut s, page)
+    s.base = opus_base(mut s, mut f)?
+    s
+}
+
+/// The song's length in frames, if the file tells.
+priv fn opus_length(s: OpusStream) -> Option<u64> {
+    if s.end_granule is .Some(end) { .Some(end.saturating_sub(s.base + s.pre_skip)) } else { .None }
+}
+
+priv fn opus_enter(mut s: OpusStream, page: Page) {
+    s.page = page
+    s.segment = 0
+    s.body = page.at + PAGE_HEADER + page.segments
+}
+
+/// Moves to the last packet boundary at least the pre-roll ahead of song frame `frame`. Returns the
+/// song frame the next packet decodes to, negative inside the pre-skip.
+priv fn opus_seek(mut s: OpusStream, mut f: SongFile, frame: u64) -> i64 needs { std.sys.Fs } fails { playback.SongError } {
+    let target = (frame + s.base + s.pre_skip).saturating_sub(OPUS_PREROLL)
+    // The last page that ends at or before the target: what follows it starts at its granule position.
+    let before: Option<(Page, u64)> = .None
+    let low = s.audio_at
+    let high = f.size
+    while low < high {
+        let middle = low + (high - low) / 2
+        match find_time(mut f, s.serial, middle, high)? {
+            .Some((page, granule)) if granule <= target => {
+                before = .Some((page, granule))
+                low = page.at + page.size
+            }
+            _ => { high = middle },
+        }
+    }
+    let .Some((page, granule)) = before else {
+        opus_enter(mut s, page_at(mut f, s.audio_at)? ?? fail .Damaged)
+        return -s.pre_skip.to_i64()
+    }
+    opus_enter(mut s, page)
+    // Every packet that ends on this page is before the target; one that only starts here is not.
+    let table = file_exactly(mut f, page.at + PAGE_HEADER, page.segments)?
+    for i in 0..page.segments {
+        if table[i] < 255 { s.segment = i + 1 }
+    }
+    for i in 0..s.segment { s.body += table[i].to_u64() }
+    granule.to_i64() - (s.base + s.pre_skip).to_i64()
+}
+
+/// The granule position the first packet starts at: its page's less the frames on that page. A page that
+/// is also the last can end earlier than its packets do.
+priv fn opus_base(mut s: OpusStream, mut f: SongFile) -> u64 needs { std.sys.Fs } fails { playback.SongError } {
+    let page = s.page
+    let .At(granule) = page.granule else { return 0 }
+    let frames = 0u64
+    while s.page.at == page.at && s.segment < page.segments {
+        let .Some(packet) = opus_next(mut s, mut f)? else { break }
+        if s.page.at != page.at { break }
+        frames += opus_frames(packet)
+    }
+    let base = granule.saturating_sub(frames)
+    // A first page later than the last one is damaged.
+    if s.end_granule is .Some(end) && end <= base { 0 } else { base }
+}
+
+/// How many frames an Opus packet decodes to (RFC 6716, section 3.1).
+priv fn opus_frames(packet: [u8]) -> u64 {
+    if packet.len() == 0 { return 0 }
+    let config = (packet[0] >> 3).to_u64()
+    let each = if config < 12 {
+        [480u64, 960, 1920, 2880][config % 4]
+    } else if config < 16 {
+        [480u64, 960][config % 2]
+    } else {
+        [120u64, 240, 480, 960][config % 4]
+    }
+    let count = match packet[0] & 3 {
+        0 => 1u64,
+        3 => if packet.len() > 1 { (packet[1] & 63).to_u64() } else { 0 },
+        _ => 2,
+    }
+    each * count
+}
+
+/// The next packet; `None` after the last one.
+priv fn opus_next(mut s: OpusStream, mut f: SongFile) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { playback.SongError } {
+    let packet = std.bytes.Bytes.new()
+    loop {
+        while s.segment < s.page.segments {
+            let size = file_exactly(mut f, s.page.at + PAGE_HEADER + s.segment, 1)?[0].to_u64()
+            packet.push_bytes(file_exactly(mut f, s.body, size)?)
+            s.segment += 1
+            s.body += size
+            if packet.len() > OPUS_PACKET_MAX { fail .Damaged }
+            if size < 255 { return .Some(move packet) }
+        }
+        let next = s.page.at + s.page.size
+        loop {
+            // A file cut off mid-page ends with its last whole page.
+            let .Some(page) = page_at(mut f, next)? else { return .None }
+            if page.serial == s.serial {
+                if packet.len() > 0 && !page.is_continued { packet.clear() }
+                opus_enter(mut s, page)
+                break
+            }
+            next += page.size
+        }
+    }
+}

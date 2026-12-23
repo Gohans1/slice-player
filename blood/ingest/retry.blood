@@ -1,0 +1,74 @@
+/// Second chances for tracks whose download or import failed.
+namespace ingest
+
+@derive(sql.Row)
+struct FailedTrack { id: str, source_type: str, source_uri: str }
+
+/// Queues the failed tracks again, or those of them in `track_ids`, and returns how many.
+pub fn requeue_error_tracks(track_ids: Option<Vec<str>>) -> u64
+    needs { Ingest, api.Events, sql.Db, std.sys.Stdio }
+    fails { sql.Error }
+{
+    if Ingest.is_paused() { return 0 }
+    if track_ids is .Some(ids) && ids.is_empty() { return 0 }
+    Ingest.forget_cookie_failure()
+    let failed: Vec<FailedTrack> = []
+    for track in move sql"SELECT id, source_type, source_uri FROM tracks WHERE status = 'error'".query_as<FailedTrack>()? {
+        let is_wanted = match track_ids { .Some(ids) => ids.contains(track.id), .None => true }
+        if is_wanted { failed.push(track) }
+    }
+    sql.tx_write { tx =>
+        for track in failed { let _ = tx.exec(sql"UPDATE tracks SET status = 'queued', error_message = NULL WHERE id = ${track.id}")? }
+    }?
+
+    let requeued: u64 = 0
+    for track in failed {
+        match api.SourceType.from_text(track.source_type) {
+            .Some(.Youtube) => {
+                if !is_valid_youtube_url(track.source_uri) {
+                    mark_error(track.id, INVALID_LINK_MESSAGE)
+                    continue
+                }
+                let _ = Ingest.queue_download(track.id, track.source_uri)
+            },
+            .Some(.Local) => if !Ingest.queue_retry(track.id, track.source_uri) { continue },
+            .None => continue,
+        }
+        requeued += 1
+        api.Events.emit(.TrackUpdated { track_id: track.id.clone() })
+    }
+    requeued
+}
+
+/// Reads failed local files again, one at a time, until `Ingest.stop_workers`. The engine runs this
+/// on a thread of its own.
+pub fn run_retry_worker()
+    needs { Ingest, Log, api.Events, sql.Db, media.WaveformJobs, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    while Ingest.wait_for_retries() {
+        while Ingest.take_retry() is .Some(retry) { retry_local_file(retry) }
+    }
+}
+
+priv fn retry_local_file(retry: LocalRetry)
+    needs { Ingest, Log, api.Events, sql.Db, media.WaveformJobs, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    defer Ingest.end(retry.operation)
+    if Ingest.is_cancelled(retry.operation) { return }
+    let result = ingest_local_file(retry.source_uri, .None)
+    if result.success || Ingest.is_cancelled(retry.operation) || Ingest.is_paused() { return }
+    if is_track_deleted(retry.track_id) { return }
+    mark_error(retry.track_id, result.message ?? "Tải lại thất bại")
+}
+
+/// Only a library that answers "no such track" says so. A failed read must never lead to deleting a
+/// file or dropping an error.
+priv fn is_track_deleted(track_id: str) -> bool needs { sql.Db, std.sys.Stdio } {
+    let found = store.get_track(track_id) catch {
+        e => {
+            std.sys.Stdio.eprintln("[Ingest] could not look up track $track_id: $e")
+            return false
+        }
+    }
+    found is .None
+}

@@ -1,0 +1,50 @@
+/// A gzip stream written piece by piece. `std.compress.gzip` only compresses what is in memory as a
+/// whole, and the old app reads a single member, so the archive can't be a chain of small ones.
+/// The blocks are stored uncompressed: nearly all of a backup is audio, which doesn't shrink.
+namespace ingest
+
+/// The longest stored block RFC 1951 allows.
+const MAX_STORED_BLOCK: u64 = 65_535
+/// RFC 1952: deflate, no flags, no time, unknown system.
+const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255]
+
+@derive(Copy)
+struct GzipWriter {
+    crc: u32,
+    length: u64,
+}
+
+fn GzipWriter.start(mut out: Vec<u8>) -> GzipWriter {
+    out.push_bytes(GZIP_HEADER)
+    GzipWriter { crc: 0, length: 0 }
+}
+
+fn GzipWriter.write(mut w: GzipWriter, bytes: [u8], mut out: Vec<u8>) {
+    w.crc = std.hash.crc32_from(w.crc, bytes)
+    w.length += bytes.len()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + MAX_STORED_BLOCK, bytes.len())
+        push_block_header((end - at).to_u16(), false, mut out)
+        out.push_bytes(bytes[at..end])
+        at = end
+    }
+}
+
+fn GzipWriter.finish(move w: GzipWriter, mut out: Vec<u8>) {
+    push_block_header(0, true, mut out)
+    push_u32_le(w.crc, mut out)
+    push_u32_le((w.length & 0xffff_ffff).to_u32(), mut out)
+}
+
+fn push_block_header(length: u16, is_last: bool, mut out: Vec<u8>) {
+    out.push(if is_last { 1 } else { 0 })
+    for part in [length, length ^ 0xffff] {
+        out.push((part & 0xff).to_u8())
+        out.push((part >> 8).to_u8())
+    }
+}
+
+fn push_u32_le(value: u32, mut out: Vec<u8>) {
+    for shift in [0u32, 8, 16, 24] { out.push(((value >> shift) & 0xff).to_u8()) }
+}

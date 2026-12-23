@@ -1,0 +1,128 @@
+/// Files copied into the library. All of them are written to disk first and added afterwards, so a
+/// batch that breaks off adds nothing.
+namespace engine
+
+const COPY_BYTES: u64 = 256 * 1024
+const NAMELESS_UPLOAD: str = "audio.flac"
+
+priv linear enum Received {
+    Stored { name: str, upload: ingest.SpooledUpload },
+    Refused { message: str },
+}
+
+/// Uploads on their way in. A restore waits until the batch is finished or discarded.
+///
+/// ```blood
+/// let batch = engine.UploadBatch.begin()?
+/// // for every file part of the request
+/// batch.receive(name) { mut piece => read_more(mut piece)? }?     // on a failure: discard, refuse
+/// let result = batch.finish()?
+/// ```
+pub linear struct UploadBatch { priv files: Vec<Received> }
+
+pub fn UploadBatch.begin() -> UploadBatch needs { Changes, ingest.BackupLock } fails { engine_api.Error } {
+    begin_change()?
+    UploadBatch { files: [] }
+}
+
+/// Stores one file. `read` appends its next piece and returns how many bytes that was, 0 at the end.
+/// A file that can't be used is reported by `finish`, and the rest of it isn't read; a failure of
+/// `read` itself ends the whole batch.
+pub fn UploadBatch.receive<E>(mut b: UploadBatch, raw_name: str, read: (mut std.bytes.Bytes) -> u64 fails E)
+    needs { ingest.Ingest, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    fails { engine_api.Error, E }
+{
+    if b.files.len() >= engine_api.MAX_UPLOAD_FILES { fail .Invalid("Chỉ được tải lên tối đa ${engine_api.MAX_UPLOAD_FILES} file mỗi lần") }
+    let name = if without_blanks(raw_name).is_empty() { NAMELESS_UPLOAD } else { raw_name.clone() }
+    let sink = ingest.begin_upload(name, ingest.MAX_UPLOAD_BYTES) catch {
+        e => {
+            b.files.push(.Refused { message: "$name: ${e.message}" })
+            return
+        }
+    }
+    errdefer sink.discard()
+    let piece = std.bytes.Bytes.new()
+    let is_open = true
+    while is_open {
+        piece.clear()
+        is_open = read(mut piece)? > 0
+        if (try sink.write(piece)) is .Err(e) {
+            sink.discard()
+            b.files.push(.Refused { message: "$name: ${e.message}" })
+            return
+        }
+    }
+    let stored = try sink.finish()
+    match move stored {
+        .Ok(upload) => b.files.push(.Stored { name, upload: move upload }),
+        .Err(e) => b.files.push(.Refused { message: "$name: ${e.message}" }),
+    }
+}
+
+/// Adds the files to the library.
+pub fn UploadBatch.finish(move b: UploadBatch) -> api.IngestResult
+    needs { Changes, ingest.Ingest, ingest.Log, api.Events, sql.Db, media.WaveformJobs, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { engine_api.Error }
+{
+    defer Changes.end()
+    let UploadBatch { files } = move b
+    let total = files.len()
+    let tracks: Vec<api.Track> = []
+    let errors: Vec<str> = []
+    for file in move files {
+        match move file {
+            .Refused { message } => errors.push(message),
+            .Stored { name, upload } => match move outcome_of(ingest.ingest_spooled_upload(move upload), "Lỗi nạp file") {
+                .Added { tracks: found } => tracks.append_move(found),
+                .Failed { message } => errors.push("$name: $message"),
+            },
+        }
+    }
+    if total == 0 { fail .Invalid("Không tìm thấy file tải lên") }
+    let added = "${tracks.len()}/$total"
+    summed_up(tracks, errors, added, "Không thể nạp file")?
+}
+
+pub fn UploadBatch.discard(move b: UploadBatch) needs { Changes, ingest.Ingest, std.sys.Fs, std.sys.Stdio } {
+    let UploadBatch { files } = move b
+    for file in move files {
+        match move file {
+            .Stored { upload, .. } => upload.discard(),
+            .Refused { .. } => (),
+        }
+    }
+    Changes.end()
+}
+
+priv fn upload_tracks(files: [engine_api.PickedFile]) -> api.IngestResult
+    needs { Changes, ingest.BackupLock, ingest.Ingest, ingest.Log, api.Events, sql.Db, media.WaveformJobs, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { engine_api.Error }
+{
+    let batch = UploadBatch.begin()?
+    for file in files {
+        if (try receive_from_disk(mut batch, file)) is .Err(e) {
+            batch.discard()
+            fail e
+        }
+    }
+    batch.finish()?
+}
+
+priv fn receive_from_disk(mut batch: UploadBatch, file: engine_api.PickedFile)
+    needs { ingest.Ingest, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    fails { engine_api.Error }
+{
+    let source = std.sys.Fs.open(file.source, .Read) catch {
+        e => {
+            batch.files.push(.Refused { message: "${file.name}: $e" })
+            return
+        }
+    }
+    defer std.sys.Fs.close_quiet(move source)
+    let at: u64 = 0
+    batch.receive<engine_api.Error>(file.name) { mut piece =>
+        let count = std.sys.Fs.read_at(source, at, COPY_BYTES, mut piece) catch { e => fail ingest_failed("${file.name}: $e") }
+        at += count
+        count
+    }?
+}

@@ -1,0 +1,199 @@
+/// Everything the interface knows, and the one function that changes it.
+namespace client
+
+pub struct State {
+    pub locale: i18n.Locale,
+    /// The languages of the system or the browser, best first.
+    priv languages: Vec<str>,
+    /// The playlist the player bar's Shuffle Playlist played last.
+    pub last_shuffled_playlist: Option<str> = .None,
+    priv collation: text.Collation,
+    /// Shuffles come from it.
+    priv rng: std.rand.Rng,
+    priv ids: Ids,
+    /// Of the user's clock, for the times in System Logs.
+    priv utc_offset_minutes: i64,
+    pub library: Library = Library {},
+    /// The first tracks are on their way.
+    pub is_loading_tracks: bool = false,
+    priv library_load: LibraryLoad = .Idle,
+    /// Numbers the refreshes.
+    priv library_loads: u64 = 0,
+    /// A refresh that was to bring the slices hasn't brought them yet.
+    priv are_slices_due: bool = false,
+    /// The library, slices and all, has been here once.
+    priv is_library_whole: bool = false,
+    pub player: Player = Player {},
+    priv saved_queue: SavedQueue = .Unknown,
+    priv has_refilled: bool = false,
+    priv settings: Settings = Settings {},
+    priv volumes: Map<str, PendingVolume> = Map.new(),
+    /// Numbers the changes of volume.
+    priv volume_changes: u64 = 0,
+    pub view: View = View {},
+    priv search: text.SearchCache = text.SearchCache.new(),
+    pub playlists: Vec<api.Playlist> = [],
+    /// Numbers the times the playlists were asked for.
+    priv playlists_load: u64 = 0,
+    /// Numbers the times a playlist's items were asked for.
+    priv playlist_loads: u64 = 0,
+    priv reopen: Reopen = Reopen {},
+    pub home: Home = Home {},
+    pub selection: Selection = Selection {},
+    pub dialog: Dialog = .Closed,
+    pub menu: Menu = .Closed,
+    /// Numbers the menus opened.
+    priv menus: u64 = 0,
+    pub live: Live = Live {},
+    pub notices: Vec<Notice> = [],
+    pub logs: Logs = Logs {},
+    pub queue_view: QueueView = QueueView {},
+}
+
+/// Where the queue is shown: beside the page when the window is wide enough, else in a sheet over it.
+@derive(Copy)
+pub struct QueueView {
+    pub is_docked: bool = false,
+    pub is_panel_open: bool = true,
+    pub is_sheet_open: bool = false,
+}
+
+/// What the program knows before it starts.
+pub struct Start {
+    /// The language tags of the system or the browser, best first. Titles are sorted by the first.
+    pub languages: Vec<str>,
+    /// Different on every run: shuffles and new ids come from it.
+    pub seed: u64,
+    pub utc_offset_minutes: i64,
+}
+
+pub fn State.new(start: Start) -> State {
+    let rng = std.rand.seeded(start.seed)
+    let ids = Ids { run: rng.next() }
+    let player = Player {}
+    let view = View {}
+    for _ in PLAYBACK_MODES {
+        player.pages.push(PageQueue {})
+        view.page_sorts.push(PageSort {})
+    }
+    State {
+        locale: i18n.detect(.None, start.languages).locale,
+        languages: start.languages.clone(),
+        collation: text.Collation.of(start.languages.get_cloned(0) ?? "en"),
+        rng,
+        ids,
+        utc_offset_minutes: start.utc_offset_minutes,
+        player,
+        view,
+    }
+}
+
+priv fn queue_rules(s: State) -> QueueRules {
+    QueueRules { collation: s.collation, full_track_name: i18n.table.full_track(s.locale) }
+}
+
+pub enum Msg {
+    /// The program is up. Comes first, and once.
+    Started,
+    Player(PlayerMsg),
+    Queue(QueueMsg),
+    /// News of the music player.
+    Playback(playback.Event),
+    /// An `Effect.Ask` was carried out.
+    Answered { asked: Asked, outcome: Outcome },
+    /// An `Effect.StartTimer` ran out.
+    Elapsed(Timer),
+    /// An `Effect.CopyText` was carried out, or refused.
+    Copied(Copied),
+    Live(LiveMsg),
+    View(ViewMsg),
+    Play(PlayMsg),
+    Playlist(PlaylistMsg),
+    Selection(SelectionMsg),
+    Dialog(DialogMsg),
+    Menu(MenuMsg),
+    /// Opens where the queue plays from, at the song.
+    GoToSource,
+    /// Shows the song where it is listed.
+    ShowSong,
+    /// Asks for Home again, after it failed.
+    RefreshHome,
+    Logs(LogsMsg),
+    SetTrackVolume { track_id: str, volume: f64 },
+    DismissNotice(Change),
+    /// The window or the page is about to close.
+    Leaving,
+}
+
+/// Changes the state as `msg` asks. The effects are to be carried out in their order.
+pub fn update(mut s: State, move msg: Msg, at: Moment) -> Vec<Effect> {
+    let c = Step { at }
+    match move msg {
+        .Started => start(mut s, mut c),
+        .Player(player) => update_player(mut s, mut c, player),
+        .Queue(queue) => update_queue(mut s, mut c, queue),
+        .Playback(event) => on_playback(mut s, mut c, event),
+        .Answered { asked, outcome } => on_answer(mut s, mut c, asked, outcome),
+        .Elapsed(timer) => on_timer(mut s, mut c, timer),
+        .Copied(copied) => match copied {
+            .Logs => on_logs_copied(mut s, mut c),
+            .Link(menu) => on_link_copied(mut s, mut c, menu),
+        },
+        .Live(live) => update_live(mut s, mut c, live),
+        .View(view) => update_view(mut s, mut c, view),
+        .Play(play) => update_plays(mut s, mut c, play),
+        .Playlist(playlist) => update_playlists(mut s, mut c, playlist),
+        .Selection(selection) => update_selection(mut s, selection),
+        .Dialog(dialog) => update_dialog(mut s, mut c, dialog),
+        .Menu(menu) => update_menu(mut s, mut c, menu),
+        .GoToSource => go_to_source(mut s, mut c),
+        .ShowSong => show_song(mut s, mut c),
+        .RefreshHome => load_home(mut s, mut c),
+        .Logs(logs) => update_logs(mut s, mut c, logs),
+        .SetTrackVolume { track_id, volume } => set_track_volume(mut s, mut c, track_id, volume),
+        .DismissNotice(change) => dismiss_notice(mut s.notices, change),
+        .Leaving => send_last_settings(mut s, mut c),
+    }
+    refill_queue(mut s)
+    relist(mut s)
+    settle_reveal(mut s, mut c)
+    send_settings(mut s, mut c)
+    c.effects
+}
+
+priv fn on_answer(mut s: State, mut c: Step, move asked: Asked, move outcome: Outcome) {
+    match move asked {
+        .Nothing => {}
+        .Tracks(number) => on_tracks(mut s, mut c, number, outcome),
+        .Slices(number) => on_slices(mut s, mut c, number, outcome),
+        .Settings => on_settings(mut s, mut c, outcome),
+        .SavedSettings => on_settings_saved(mut s.settings, outcome),
+        .SavedVolume { track_id, change } => on_volume_saved(mut s, c.at, track_id, change, outcome),
+        .Logs => if move outcome is .Reply(.Logs { entries }) { merge_logs(mut s.logs, entries) },
+        .Home(number) => on_home(mut s.home, number, outcome),
+        .Playlists(number) => on_playlists(mut s, mut c, number, outcome),
+        .OpenPlaylist(load) => on_open_playlist(mut s, load, outcome),
+        .PlayPlaylist(play) => on_playlist_to_play(mut s, mut c, play, outcome),
+        .ChangedPlaylist(change) => on_playlist_changed(mut s, mut c, change, outcome),
+        .Reordered(before) => on_reordered(mut s, c.at, before, outcome),
+        .AddedToPlaylist { playlist_id, from } => on_added(mut s, mut c, playlist_id, from, outcome),
+        .Memberships(menu) => on_memberships(mut s, menu, outcome),
+        .CreatedPlaylist => on_playlist_created(mut s, mut c, outcome),
+        .SavedMix(mix_id) => on_mix_saved(mut s, mut c, mix_id, outcome),
+        .DeletedPlaylist(gone) => on_playlist_deleted(mut s, mut c, gone, outcome),
+        .Deleted { deletion, from, items_before } => on_deleted(mut s, mut c, deletion, from, items_before, outcome),
+    }
+}
+
+priv fn on_timer(mut s: State, mut c: Step, timer: Timer) {
+    match timer {
+        .SkipFailedSong(request) => skip_failed_song(mut s, mut c, request),
+        .SaveVolume { track_id, change } => save_volume(mut s, mut c, track_id, change),
+        .ForgetCopied(copy) => forget_copied(mut s.logs, copy),
+        .CloseMenu(menu) => close_menu(mut s, menu),
+        .Reconnect => c.effects.push(.Connect),
+        .RefreshLibrary(wait) => on_library_wait_over(mut s, mut c, wait),
+        .RefreshPlaylists(wait) => if wait == s.live.playlists_wait { load_playlists(mut s, mut c) },
+        .PollDownloads => on_poll(mut s, mut c),
+    }
+}

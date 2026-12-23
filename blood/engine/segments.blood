@@ -1,0 +1,127 @@
+namespace engine
+
+const SEGMENT_NOT_FOUND: str = "Segment not found"
+const MIN_SEGMENT_SECONDS: f64 = 0.5
+const MAX_SEGMENT_END: f64 = 1800.0
+const MAX_SORT_ORDER: i64 = 100_000
+/// With more tracks than this, the interface learns of it from the deleted segments alone.
+const MAX_TRACK_ANNOUNCEMENTS: u64 = 10
+
+@derive(Copy)
+priv struct TimeSpan { start: f64, end: f64 }
+
+/// The span in hundredths of a second, inside a track of `duration` seconds. An end up to half a
+/// second past the track's becomes the track's.
+priv fn checked_span(raw_start: f64, raw_end: f64, duration: f64) -> TimeSpan fails { engine_api.Error } {
+    let start = round2(raw_start)
+    let end = round2(raw_end)
+    if end > duration && end <= duration + 0.5 { end = duration }
+    let is_valid = start >= 0.0 && end - start >= MIN_SEGMENT_SECONDS && end <= MAX_SEGMENT_END
+        && end <= duration + 0.1 && start < duration
+    if !is_valid { fail .Invalid("Invalid segment time boundaries (min 0.5s, must be within track duration)") }
+    TimeSpan { start, end }
+}
+
+priv fn round2(seconds: f64) -> f64 { (seconds * 100.0).round() / 100.0 }
+
+/// `#` and 3, 4, 6 or 8 hexadecimal digits.
+priv fn usable_color(color: Option<str>) -> Option<str> {
+    let .Some(text) = color else { return .None }
+    let is_length_right = match text.len() { 4 | 5 | 7 | 9 => true, _ => false }
+    if !is_length_right || text.byte(0) != '#' { return .None }
+    for i in 1..text.len() {
+        if !std.text.is_ascii_hexdigit(text.byte(i)) { return .None }
+    }
+    .Some(text.clone())
+}
+
+priv fn usable_sort_order(sort_order: Option<i64>) -> Option<i64> {
+    match sort_order { .Some(place) if place >= 0 && place <= MAX_SORT_ORDER => .Some(place), _ => .None }
+}
+
+priv fn create_segment(track_id: str, raw_name: str, raw_start: f64, raw_end: f64, color: Option<str>, sort_order: Option<i64>) -> api.Segment
+    needs { sql.Db, api.Events, std.sys.Random, std.sys.Stdio }
+    fails { engine_api.Error, sql.Error }
+{
+    if !raw_start.is_finite() || !raw_end.is_finite() { fail .Invalid("Missing or invalid start_time / end_time") }
+    let track = existing_track(track_id)?
+    if track.status != .Ready { fail .Invalid("Track is not ready for slicing") }
+    if !track.duration.is_finite() || track.duration <= 0.0 { fail .Invalid("Track duration is invalid or unknown") }
+    let span = checked_span(raw_start, raw_end, track.duration)?
+    let name = clean_line(raw_name, MAX_NAME_CHARS)
+    if name.is_empty() { fail .Invalid("Tên đoạn không được để trống") }
+
+    let uuid = std.Uuid.v4() catch { e => fail internal("no random id: $e") }
+    let segment = store.create_segment(api.NewSegment {
+        id: "seg_${uuid.text().replace("-", "")[0..12]}",
+        track_id: track_id.clone(),
+        name,
+        start_time: span.start,
+        end_time: span.end,
+        color: usable_color(color) ?? api.DEFAULT_SEGMENT_COLOR,
+        sort_order: usable_sort_order(sort_order) ?? 0,
+    })?
+    api.Events.emit(.TrackUpdated { track_id: track_id.clone() })
+    segment
+}
+
+priv fn existing_segment(id: str) -> api.Segment needs { sql.Db } fails { engine_api.Error, sql.Error } {
+    let .Some(segment) = store.get_segment(id)? else { fail engine_api.Error.NotFound(SEGMENT_NOT_FOUND) }
+    segment
+}
+
+priv fn update_segment(id: str, wanted: api.SegmentUpdates) -> api.Segment
+    needs { sql.Db, api.Events }
+    fails { engine_api.Error, sql.Error }
+{
+    let existing = existing_segment(id)?
+    let .Some(track) = store.get_track(existing.track_id)? else { fail engine_api.Error.NotFound("Parent track not found") }
+    if track.status != .Ready || !track.duration.is_finite() || track.duration <= 0.0 { fail .Invalid("Bài hát chưa sẵn sàng để chỉnh sửa đoạn") }
+    let raw_start = wanted.start_time ?? existing.start_time
+    let raw_end = wanted.end_time ?? existing.end_time
+    if !raw_start.is_finite() || !raw_end.is_finite() { fail .Invalid("Invalid start_time or end_time") }
+    let span = checked_span(raw_start, raw_end, track.duration)?
+    let name = clean_line(wanted.name ?? "", MAX_NAME_CHARS)
+
+    let updated = store.update_segment(id, api.SegmentUpdates {
+        name: if name.is_empty() { .None } else { .Some(name) },
+        start_time: .Some(span.start),
+        end_time: .Some(span.end),
+        color: usable_color(wanted.color),
+        sort_order: usable_sort_order(wanted.sort_order),
+    })?
+    let .Some(segment) = updated else { fail engine_api.Error.NotFound(SEGMENT_NOT_FOUND) }
+    api.Events.emit(.SegmentUpdated { segment: api.SegmentRef { segment_id: id.clone(), track_id: existing.track_id.clone() } })
+    api.Events.emit(.TrackUpdated { track_id: existing.track_id.clone() })
+    segment
+}
+
+priv fn delete_segment(id: str) needs { sql.Db, api.Events } fails { engine_api.Error, sql.Error } {
+    let existing = existing_segment(id)?
+    let playlist_ids = store.get_affected_playlist_ids_for_segments([id.clone()])?
+    if !store.delete_segment(id)? { fail engine_api.Error.NotFound(SEGMENT_NOT_FOUND) }
+    api.Events.emit(.SegmentDeleted { segment: api.SegmentRef { segment_id: id.clone(), track_id: existing.track_id.clone() } })
+    api.Events.emit(.TrackUpdated { track_id: existing.track_id.clone() })
+    announce_playlists(playlist_ids)
+}
+
+priv fn delete_segments(raw_ids: [str]) -> api.EntriesDeleted needs { sql.Db, api.Events } fails { engine_api.Error, sql.Error } {
+    let ids = clean_ids(raw_ids)?
+    if ids.is_empty() { return api.EntriesDeleted { deleted_count: 0, success: true } }
+    let segments: Vec<api.SegmentRef> = []
+    let track_ids: Vec<str> = []
+    for id in ids {
+        let .Some(segment) = store.get_segment(id)? else { continue }
+        if !track_ids.contains(segment.track_id) { track_ids.push(segment.track_id.clone()) }
+        segments.push(api.SegmentRef { segment_id: id.clone(), track_id: segment.track_id.clone() })
+    }
+    let playlist_ids = store.get_affected_playlist_ids_for_segments(ids)?
+    let deleted_count = store.delete_segments_batch(ids)?
+
+    api.Events.emit(.SelectionDeleted { segment_ids: ids, segments })
+    if track_ids.len() <= MAX_TRACK_ANNOUNCEMENTS {
+        for track_id in track_ids { api.Events.emit(.TrackUpdated { track_id: track_id.clone() }) }
+    }
+    announce_playlists(playlist_ids)
+    api.EntriesDeleted { deleted_count, success: true }
+}

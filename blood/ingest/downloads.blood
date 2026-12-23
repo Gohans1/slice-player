@@ -1,0 +1,182 @@
+/// The download queue: one song at a time through yt-dlp, checked, measured and made playable.
+namespace ingest
+
+const MIN_AUDIO_BYTES: u64 = 1024
+/// YouTube gets a pause between two downloads.
+const BETWEEN_DOWNLOADS_NS: u64 = 1_000_000_000
+const REST_POLL: std.time.Duration = std.time.Duration { ns: 50_000_000 }
+
+/// Downloads what is queued until `Ingest.stop_workers`. The engine runs this on a thread of its own.
+pub fn run_download_worker()
+    needs { Ingest, Log, api.Events, sql.Db, media.WaveformJobs, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+{
+    while Ingest.wait_for_downloads() {
+        while Ingest.take_download() is .Some(download) {
+            let ran_ytdlp = process_download(download.track_id, download.url)
+            let was_cancelled = Ingest.finish_download()
+            if ran_ytdlp && !was_cancelled { rest_between_downloads() }
+        }
+    }
+}
+
+priv fn rest_between_downloads() needs { Ingest, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + BETWEEN_DOWNLOADS_NS
+    while !Ingest.is_paused() && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(REST_POLL) }
+}
+
+/// The user stopped the download or deleted the track: nothing of it may stay.
+priv fn is_unwanted(track_id: str) -> bool needs { Ingest, sql.Db, std.sys.Stdio } {
+    Ingest.is_download_cancelled() || is_track_deleted(track_id)
+}
+
+/// Downloads, checks and measures one queued track. Returns whether yt-dlp ran.
+priv fn process_download(track_id: str, url: str) -> bool
+    needs { Ingest, Log, api.Events, sql.Db, media.WaveformJobs, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+{
+    let found = store.get_track(track_id) catch { e => {
+        mark_error(track_id, "$e")
+        return false
+    } }
+    let .Some(track) = found else { return false }
+    // A file that can't be checked counts as there: downloading over it could lose it.
+    if track.status is .Ready && track.file_path is .Some(path) && (std.sys.Fs.exists(path) ?? true) { return false }
+
+    let audio_dir = Ingest.config().paths.audio_dir
+    std.sys.Fs.make_dir_all(audio_dir) catch { e => {
+        mark_error(track_id, sanitize_internal_paths("$e"))
+        return false
+    } }
+    let _ = store.purge_track_cache_files(audio_dir, track_id)
+    let _ = store.update_track(track_id, api.TrackUpdates { status: .Some(.Downloading) }) catch {
+        e => {
+            std.sys.Stdio.eprintln("[Ingest] could not mark track $track_id as downloading: $e")
+            .None
+        }
+    }
+    log_download_with(.Info, "Bắt đầu tải audio yt-dlp: [${track.title}]", [("trackId", json_text(track_id))])
+    api.Events.emit(.TrackUpdated { track_id: track_id.clone() })
+
+    let out = download_audio(track_id, url, audio_dir)
+    let downloaded = find_downloaded_file(audio_dir, track_id)
+    if is_unwanted(track_id) {
+        if downloaded is .Some(path) { remove_quietly(path) }
+        return true
+    }
+    if !out.success() {
+        let _ = store.purge_track_cache_files(audio_dir, track_id)
+        let message = download_failure(out)
+        log_download(.Error, "Tải audio yt-dlp thất bại cho [${track.title}]: $message")
+        mark_error(track_id, message)
+        return true
+    }
+    let .Some(path) = downloaded else {
+        let message = if is_filtered_out(out.stderr) {
+            "Video không đáp ứng điều kiện tải (vượt quá 30 phút, quá 150MB hoặc livestream)"
+        } else {
+            "Tải thất bại, file vượt quá 30m/150MB hoặc không tìm thấy"
+        }
+        log_download(.Error, "Không tìm thấy file audio tải về cho [${track.title}]: $message")
+        mark_error(track_id, message)
+        return true
+    }
+    finish_download(track, path)
+    true
+}
+
+priv fn download_audio(track_id: str, url: str, audio_dir: str) -> media.ToolOutput
+    needs { Ingest, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+{
+    // yt-dlp reads `%` in the folder's own name as the start of a field.
+    let output_template = path_in(audio_dir.replace("%", "%%"), "$track_id.%(ext)s")
+    let args: Vec<str> = [
+        "--no-playlist", "-f", "ba/b", "-x", "--audio-quality", "0", "--match-filter", MATCH_FILTER,
+        "--max-filesize", "150M", "--socket-timeout", "30", "--retries", "3", "--fragment-retries", "3",
+        "-o", output_template, "--", url.clone(),
+    ]
+    with_client_fallback({ login =>
+        if login.fallback_client { let _ = store.purge_track_cache_files(audio_dir, track_id) }
+        if is_unwanted(track_id) {
+            media.ToolOutput { ending: .Cancelled, stdout: [], stderr: "" }
+        } else {
+            run_ytdlp(login, args, false, { => Ingest.is_download_cancelled() })
+        }
+    })
+}
+
+priv fn download_failure(out: media.ToolOutput) -> str {
+    match out.ending {
+        .TimedOut => "Quá thời gian tải âm thanh (timeout 5 phút)",
+        .Exited(NETWORK_UNREACHABLE) => "Lỗi mạng khi tải âm thanh: Không thể kết nối tới YouTube (Network unreachable / Code 101)",
+        _ => {
+            let reason = out.error_text()
+            if reason.trim().is_empty() { "yt-dlp tải thất bại (exit code: ${out.ending.exit_code()})" } else { "yt-dlp: $reason" }
+        }
+    }
+}
+
+/// `<track id>.<audio extension>` in the cache. yt-dlp's `.part` and `.ytdl` leftovers don't count.
+priv fn find_downloaded_file(audio_dir: str, track_id: str) -> Option<str> needs { std.sys.Fs } {
+    for name in store.read_audio_dir_file_names(audio_dir) {
+        if media.is_supported_audio_file(name) && file_stem(name) == track_id { return .Some(path_in(audio_dir, name)) }
+    }
+    .None
+}
+
+/// Checks and measures a downloaded file, and makes its track ready or an error.
+priv fn finish_download(track: api.Track, path: str)
+    needs { Ingest, Log, api.Events, sql.Db, media.WaveformJobs, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+{
+    let file = try std.sys.Fs.stat(path)
+    if file is .Err(_) || (file is .Ok(status) && status.len < MIN_AUDIO_BYTES) {
+        remove_quietly(path)
+        mark_error(track.id, "Tải thất bại: File âm thanh rỗng hoặc bị hỏng")
+        return
+    }
+
+    // What the file says about its length wins over what YouTube announced.
+    let duration = media.read_local_metadata(path).duration
+    if duration <= 0.0 && track.duration >= MIN_DURATION_SECONDS && track.duration <= MAX_DURATION_SECONDS { duration = track.duration }
+    if duration < MIN_DURATION_SECONDS || duration > MAX_DURATION_SECONDS + DURATION_EPSILON_SECONDS {
+        remove_quietly(path)
+        let message = if duration < MIN_DURATION_SECONDS {
+            "Không thể đọc định dạng âm thanh hoặc file bị hỏng (thời lượng < 0.5s)"
+        } else {
+            "Thời lượng thực tế (${whole(duration)}s) vượt quá giới hạn 30 phút!"
+        }
+        log_download(.Error, "Lỗi thời lượng [${track.title}]: $message")
+        mark_error(track.id, message)
+        return
+    }
+
+    log_download(.Info, "Đang trích xuất waveform: [${track.title}]")
+    let analysed = try measure(path, { => Ingest.is_download_cancelled() })
+    if is_unwanted(track.id) {
+        remove_quietly(path)
+        return
+    }
+    let analysis = match analysed {
+        .Ok(analysis) => analysis,
+        .Err(e) => {
+            let _ = store.purge_track_cache_files(Ingest.config().paths.audio_dir, track.id)
+            let message = e.message()
+            log_download(.Error, "Lỗi khi tải bài hát [${track.id}]: $message")
+            mark_error(track.id, message)
+            return
+        }
+    }
+
+    let kept = std.num.min(MAX_DURATION_SECONDS, round2(duration))
+    reconcile_segments(track.id, kept)
+    let updated = store.update_track(track.id, ready_track(path, kept, analysis)) catch { e => {
+        // The library may refer to the file by now, so it stays. A retry replaces it.
+        log_download(.Error, "Lỗi khi tải bài hát [${track.id}]: $e")
+        mark_error(track.id, "$e")
+        return
+    } }
+    if updated is .None {
+        remove_quietly(path)
+        return
+    }
+    log_download(.Success, "Bài hát sẵn sàng phát: [${track.title}] (${whole(kept)}s)")
+    api.Events.emit(.TrackUpdated { track_id: track.id.clone() })
+}

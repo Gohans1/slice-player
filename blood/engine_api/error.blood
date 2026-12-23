@@ -1,0 +1,44 @@
+/// Why a request was turned down. The messages are for the user, and hold no private paths.
+namespace engine_api
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The request can't be carried out as it is.
+    Invalid { message: str },
+    /// What the request is about is gone.
+    NotFound { message: str },
+    /// The library may not hand this file out.
+    Forbidden { message: str },
+    TooLarge { message: str },
+    /// Another export or restore is running.
+    LibraryBusy { message: str },
+    /// Nothing else works while a backup replaces the library. It takes seconds: ask again.
+    Restoring,
+    /// The request was fine, but no song came of it. A track it was about says so itself.
+    IngestFailed { message: str },
+    /// Not the user's doing.
+    Internal { message: str },
+}
+
+pub const LIBRARY_RESTORING_MESSAGE: str = "Thư viện đang được khôi phục, vui lòng đợi trong giây lát."
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Invalid(message) | .NotFound(message) | .Forbidden(message) | .TooLarge(message)
+            | .LibraryBusy(message) | .IngestFailed(message) | .Internal(message) => message.clone(),
+        .Restoring => LIBRARY_RESTORING_MESSAGE,
+    }
+}
+
+/// The HTTP status of the old API, which the interface shows for a change that didn't save.
+pub fn Error.status(e: Error) -> u16 {
+    match e {
+        .Invalid(_) | .IngestFailed(_) => 400,
+        .Forbidden(_) => 403,
+        .NotFound(_) => 404,
+        .TooLarge(_) => 413,
+        .LibraryBusy(_) => 429,
+        .Internal(_) => 500,
+        .Restoring => 503,
+    }
+}

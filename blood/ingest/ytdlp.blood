@@ -1,0 +1,72 @@
+/// Running yt-dlp: its arguments, the two clients it can pose as and the user's cookies.
+namespace ingest
+
+const YTDLP_TIMEOUT: std.time.Duration = std.time.Duration { ns: 300_000_000_000 }
+/// yt-dlp's exit code when it finds no way to reach YouTube.
+const NETWORK_UNREACHABLE: u8 = 101
+
+/// yt-dlp's `--match-filter`: no livestreams, nothing longer than 30 minutes.
+const MATCH_FILTER: str = "duration <=? 1800 & !is_live & live_status != is_upcoming & live_status != post_live"
+
+/// How one attempt introduces itself to YouTube.
+@derive(Copy, Eq, Show)
+struct YoutubeLogin { cookies: bool, fallback_client: bool }
+
+/// Whether there are cookies that haven't just failed to log in.
+priv fn has_valid_cookies() -> bool needs { Ingest, std.sys.Fs, std.sys.Clock } {
+    let file = std.sys.Fs.stat(Ingest.config().paths.cookie_path) catch { std.sys.IoError { .. } => return false }
+    if !(file.kind is .File) || file.len == 0 { return false }
+    Ingest.may_use_cookies(file.modified, std.sys.Clock.now())
+}
+
+priv fn youtube_auth_args(login: YoutubeLogin) -> Vec<str> needs { Ingest, std.sys.Fs, std.sys.Clock } {
+    let client = if login.fallback_client { "youtube:player_client=mweb,android,ios,web" } else { "youtube:player_client=default,-tv" }
+    let args: Vec<str> = ["--js-runtimes", "bun", "--js-runtimes", "node", "--extractor-args", client]
+    if login.cookies && has_valid_cookies() {
+        args.push("--cookies")
+        args.push(Ingest.config().paths.cookie_path.clone())
+    }
+    args
+}
+
+priv fn run_ytdlp(login: YoutubeLogin, args: [str], capture_stdout: bool, is_cancelled: () -> bool) -> media.ToolOutput
+    needs { Ingest, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let all = youtube_auth_args(login)
+    for arg in args { all.push(arg.clone()) }
+    media.run_tool(Ingest.config().ytdlp, all, YTDLP_TIMEOUT, capture_stdout, is_cancelled) catch {
+        std.sys.IoError { kind: .NotFound, .. } => could_not_run("program not found"),
+        e => could_not_run(e.kind.message()),
+    }
+}
+
+priv fn could_not_run(reason: str) -> media.ToolOutput {
+    media.ToolOutput { ending: .Exited(1), stdout: [], stderr: "ERROR: cannot run yt-dlp: $reason" }
+}
+
+/// A failure that another attempt could turn into a success.
+priv fn is_worth_retrying(out: media.ToolOutput) -> bool {
+    match out.ending {
+        .TimedOut | .Cancelled => false,
+        .Exited(_) | .Crashed => !out.success(),
+    }
+}
+
+/// Runs `attempt`, and again as another client if that fails: without the cookies if YouTube didn't
+/// accept them, else with them and then without.
+priv fn with_client_fallback(attempt: (YoutubeLogin) -> media.ToolOutput) -> media.ToolOutput
+    needs { Ingest, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let cookies = has_valid_cookies()
+    let first = attempt(YoutubeLogin { cookies, fallback_client: false })
+    if !is_worth_retrying(first) { return first }
+    let auth_error = is_youtube_auth_error(first.stderr)
+    if auth_error && cookies { Ingest.cookies_failed(std.sys.Clock.now()) }
+    let reason = if auth_error { "auth/bot challenge" } else { "format/SABR/client restriction" }
+    std.sys.Stdio.eprintln("[Ingest] yt-dlp failed with $reason (exit code ${first.ending.exit_code()}), retrying with fallback client...")
+
+    let keep_cookies = cookies && !auth_error
+    let second = attempt(YoutubeLogin { cookies: keep_cookies, fallback_client: true })
+    if !keep_cookies || !is_worth_retrying(second) { return second }
+    attempt(YoutubeLogin { cookies: false, fallback_client: true })
+}

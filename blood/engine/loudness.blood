@@ -1,0 +1,133 @@
+/// Sound Check's background measuring: ready songs without a loudness are measured one at a time,
+/// newest first. The interface hears about it every 10 seconds and once all are done.
+namespace engine
+
+const ANNOUNCE_EVERY_NS: u64 = 10_000_000_000
+
+/// The measuring that may go on until the next pause.
+@derive(Copy)
+priv struct Turn { pauses: u64 }
+
+priv struct Measuring {
+    pause_depth: u64,
+    /// How often it was paused so far, which tells a turn whether it was interrupted.
+    pauses: u64,
+    is_running: bool,
+    /// Songs nothing could measure. They get another chance after a restart or a restore, not over
+    /// and over.
+    unmeasurable: Set<str>,
+}
+
+pub shareable service Loudness {
+    /// Asks for a look at which songs still need measuring.
+    fn request()
+    /// Interrupts the measuring until `resume`. Pauses nest.
+    fn pause()
+    fn resume()
+    fn is_measuring() -> bool
+
+    /// Makes `run_loudness_worker` return.
+    priv fn stop()
+    /// Waits for a request. `false` once stopped.
+    priv fn wait() -> bool
+    priv fn begin() -> Option<Turn>
+    priv fn end()
+    priv fn is_interrupted(turn: Turn) -> bool
+    priv fn skip(track_id: str)
+    priv fn is_skipped(track_id: str) -> bool
+}
+
+priv fn Measuring.may_go_on(m: Measuring, turn: Turn) -> bool { m.pause_depth == 0 && m.pauses == turn.pauses }
+
+priv fn release_requests(move requests: std.sync.Channel<()>) { requests.release() }
+
+pub layer Loudness.Memory: Loudness {
+    let state: Shared<Mutex<Measuring>> = Shared.new_mutex(Measuring { pause_depth: 0, pauses: 0, is_running: false, unmeasurable: Set.new() })
+    // One waiting request is enough: a look finds every song there is.
+    let requests: std.sync.Channel<()> = std.sync.Channel.new<()>(1)
+    defer release_requests(move requests)
+
+    fn request() { let _ = requests.try_send(()) }
+    fn pause() {
+        state.with_mutex { m =>
+            m.pause_depth += 1
+            m.pauses += 1
+            m.unmeasurable.clear()
+        }
+    }
+    fn resume() {
+        state.with_mutex { m => m.pause_depth -= 1 }
+        let _ = requests.try_send(())
+    }
+    fn is_measuring() -> bool { state.with_mutex { m => m.is_running } }
+    fn stop() { requests.close() }
+    fn wait() -> bool { (try requests.recv()).is_ok() }
+    fn begin() -> Option<Turn> {
+        state.with_mutex { m =>
+            m.is_running = m.pause_depth == 0
+            if m.is_running { .Some(Turn { pauses: m.pauses }) } else { .None }
+        }
+    }
+    fn end() { state.with_mutex { m => m.is_running = false } }
+    fn is_interrupted(turn: Turn) -> bool { state.with_mutex { m => !m.may_go_on(turn) } }
+    fn skip(track_id: str) { state.with_mutex { m => { let _ = m.unmeasurable.insert(track_id.clone()) } } }
+    fn is_skipped(track_id: str) -> bool { state.with_mutex { m => m.unmeasurable.contains(track_id) } }
+}
+
+/// Looks for songs to measure whenever a song may have been added or its file replaced.
+pub layer MeasureNewSongs: api.Events needs { api.Events, Loudness } {
+    fn emit(event: api.Event) {
+        api.Events.emit(event)
+        match event {
+            .TrackCreated { .. } | .TrackUpdated { .. } | .LibraryRestored { .. } => Loudness.request(),
+            _ => (),
+        }
+    }
+}
+
+priv fn run_loudness_worker()
+    needs { Loudness, api.Events, sql.Db, media.WaveformJobs, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+{
+    while Loudness.wait() {
+        let .Some(turn) = Loudness.begin() else { continue }
+        defer Loudness.end()
+        measure_missing_loudness(turn) catch { e => std.sys.Stdio.eprintln("[Loudness] Measuring stopped: $e") }
+    }
+}
+
+priv fn measure_missing_loudness(turn: Turn)
+    needs { Loudness, api.Events, sql.Db, media.WaveformJobs, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { sql.Error }
+{
+    let announced_at = std.sys.Clock.now()
+    let has_news = false
+    for track in store.list_tracks_to_measure()? {
+        if Loudness.is_interrupted(turn) { return }
+        if Loudness.is_skipped(track.id) { continue }
+        let analysis = try media.analyze_audio_file_with(track.file_path ?? "", media.WAVEFORM_POINTS, { => Loudness.is_interrupted(turn) })
+        if Loudness.is_interrupted(turn) { return }
+        match analysis {
+            .Ok(result) => match result.loudness {
+                .Some(measured) => {
+                    store.set_track_loudness(track.id, measured.loudness, measured.true_peak)?
+                    has_news = true
+                }
+                .None => Loudness.skip(track.id),
+            },
+            // The song itself is going away or being replaced, and that asks for another look.
+            .Err(.Cancelled) => (),
+            // It says nothing about the song, so the next look tries it again.
+            .Err(.DecoderUnavailable(reason)) => std.sys.Stdio.eprintln("[Loudness] ffmpeg is not working: $reason"),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("[Loudness] ${e.message()}")
+                Loudness.skip(track.id)
+            }
+        }
+        if has_news && std.sys.Clock.now() - announced_at > ANNOUNCE_EVERY_NS {
+            api.Events.emit(.LoudnessMeasured)
+            has_news = false
+            announced_at = std.sys.Clock.now()
+        }
+    }
+    if has_news { api.Events.emit(.LoudnessMeasured) }
+}

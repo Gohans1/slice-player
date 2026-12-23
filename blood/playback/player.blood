@@ -1,0 +1,120 @@
+/// The language between the interface and a player: [[Command]]s go in, [[Event]]s and [[Snapshot]]s
+/// come out.
+namespace playback
+
+/// How a song starts over the one that plays.
+@derive(Copy, Eq, Show)
+pub enum Transition {
+    /// What plays is cut off with a short fade.
+    Cut
+    /// The song that plays fades out to its end while this one fades in. That needs a crossfade to be
+    /// set and a song to be playing, as one is on [[Event.CrossfadeDue]]; if not, it is a [[Transition.Cut]].
+    Crossfade
+}
+
+/// A song or a slice of it, and the level it plays at.
+@derive(Eq, Show)
+pub struct Segment {
+    /// What the player opens: a file's path for a native player, a URL for a browser's.
+    pub source: str
+    /// Where playing starts, in seconds of the song. It can lie further into the slice.
+    pub from: f64
+    pub slice: Slice
+    /// The song's own volume, 0 to 1.
+    pub volume: f64
+    /// Sound Check's gain, which can raise a quiet song past unity.
+    pub sound_check_gain: f64 = 1.0
+    pub transition: Transition = .Cut
+}
+
+@derive(Eq, Show)
+pub enum Command {
+    /// Starts a segment. The caller numbers its requests, and events name the one they are about, so
+    /// late news of a song that was replaced is told apart.
+    Play { request: u64, segment: Segment }
+    Pause
+    /// Goes on after a pause; [[Event.NothingLoaded]] answers when there is nothing to go on with.
+    Resume
+    /// Moves within the slice; a paused song stays paused.
+    Seek { seconds: f64 }
+    /// The playing slice was edited.
+    SetSlice(Slice)
+    /// How long songs cross into each other; 0 for never.
+    SetCrossfade { seconds: f64 }
+    /// The playing song's own volume.
+    SetVolume(f64)
+    SetMasterVolume(f64)
+    Unload
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlayerState {
+    /// Nothing is loaded.
+    Empty
+    /// A song was asked to play and isn't heard yet.
+    Loading
+    Playing
+    Paused
+    /// The song played to its end.
+    Ended
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+pub enum OutputState {
+    /// The device is being opened.
+    Opening
+    Ready
+    /// There is no device to play on. Songs go on in silence until there is one.
+    Silent
+}
+
+/// Why a song can't be played.
+@derive(Copy, Eq, Show)
+pub enum SongError {
+    /// The source is missing or can't be read.
+    Unreadable
+    Damaged
+    /// The format is not one the player can decode.
+    Unsupported
+    /// Nothing was heard within [[LOAD_TIMEOUT_MS]].
+    TimedOut
+}
+
+/// Whether a song failed before or after it was heard.
+@derive(Copy, Eq, Show)
+pub enum FailedAt { Loading, Playing }
+
+/// `request` is the number the song's [[Command.Play]] carried.
+@derive(Copy, Eq, Show)
+pub enum Event {
+    /// The song starts to be heard: once per [[Command.Play]], and for one that was paused while it
+    /// loaded, when it is resumed.
+    Started { request: u64 }
+    /// Every [[TIME_EVENT_MS]] while a song plays.
+    Time { request: u64, seconds: f64 }
+    /// Asked once per song: playing the next one now with [[Transition.Crossfade]] crosses into it. If
+    /// nothing is played, the song goes on to its end.
+    CrossfadeDue { request: u64 }
+    Ended { request: u64 }
+    Failed { request: u64, at: FailedAt, error: SongError }
+    /// A resume found nothing to go on with: the song has to be played again.
+    NothingLoaded
+    Buffering { is_buffering: bool }
+    Output(OutputState)
+}
+
+/// What is heard at one moment; cheap enough to ask for every frame a playhead is drawn.
+@derive(Copy, Eq, Show)
+pub struct Snapshot {
+    pub state: PlayerState
+    pub request: u64
+    /// Seconds into the song.
+    pub seconds: f64
+    pub is_buffering: bool
+    pub output: OutputState
+}
+
+pub const TIME_EVENT_MS: u64 = 100
+/// A song that isn't heard this long after it was asked for has failed.
+pub const LOAD_TIMEOUT_MS: u64 = 15_000

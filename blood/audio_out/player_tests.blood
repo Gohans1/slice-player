@@ -1,0 +1,101 @@
+namespace audio_out
+
+/// Copies events to `told` until one that `is_last`, for at most ten seconds.
+priv fn record(told: std.sync.Channel<playback.Event>, is_last: |playback.Event| -> bool) needs { Player } {
+    for _ in 0..200 {
+        for event in Player.events(50_000_000) ?? [] {
+            let _ = told.send(event)
+            if is_last(event) { return }
+        }
+    }
+}
+
+priv fn slice_of(request: u64, name: str, start: f64, end: f64) -> playback.Command {
+    .Play { request, segment: playback.Segment {
+        source: "audio_out/fixtures/$name", from: start, slice: playback.Slice { start, end }, volume: 0.0,
+    } }
+}
+
+test "the native player plays a slice to its end on its own threads, with or without a device" {
+    provide { std.Unsafe } {
+        provide { Win, std.sys.Host, std.tasks.PoolTasks, Player.Native("ffmpeg") } {
+            let told = std.sync.Channel.new<playback.Event>(0)
+            std.tasks.for_n_unordered(ROLES + 1, ROLES + 1) { i =>
+                if i < ROLES { Player.run(i) } else {
+                    Player.send(slice_of(7, "sweep.opus", 0.5, 1.0))
+                    record(told, { e => e == .Ended { request: 7 } })
+                    Player.send(slice_of(8, "missing.opus", 0.0, 1.0))
+                    record(told, { e => e is .Failed { .. } })
+                    // A seek bar dragged about, far faster than songs load.
+                    Player.send(slice_of(9, "sweep.flac", 0.0, 3.0))
+                    for k in 0..100 {
+                        Player.send(.Seek { seconds: (k * 37 % 28).to_f64() / 10.0 })
+                        std.sys.Clock.sleep(std.time.millis(5))
+                    }
+                    Player.send(.Seek { seconds: 2.8 })
+                    record(told, { e => e == .Ended { request: 9 } })
+                    Player.stop()
+                }
+            }
+            assert Player.events(0) is .None
+            let events = std.sync.Channel.into_vec(move told)
+            let strays = events.filter { e => e is .Time { request: 7, seconds } && (seconds < 0.5 || seconds > 1.0) }
+            assert strays == []
+            let news = events.filter { e => !(e is .Time { .. } | .Output(_) | .Buffering { .. }) }
+            assert news == [
+                .Started { request: 7 }, .Ended { request: 7 }, .Failed { request: 8, at: .Loading, error: .Unreadable },
+                .Started { request: 9 }, .Ended { request: 9 },
+            ]
+        }
+    }
+}
+
+test "damage right behind the start is told at once" {
+    provide { std.Unsafe } {
+        provide { Win, std.sys.Host, std.tasks.PoolTasks } {
+            let whole = fixture("sweep.flac")?
+            let (at, header) = flac_frame_at(whole, 5)
+            let dir = std.r#test.TempDir.with_prefix("audio_out")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = dir.join("broken.flac")?
+            std.sys.Fs.write(path, patched(whole, at + header + 100, Vec.filled(200, 0x55u8)))?
+            let told = std.sync.Channel.new<playback.Event>(0)
+            provide { Player.Native(NO_FFMPEG.clone()) } {
+                std.tasks.for_n_unordered(ROLES + 1, ROLES + 1) { i =>
+                    if i < ROLES { Player.run(i) } else {
+                        // Ten milliseconds of the good frame are left.
+                        let from = 5.0 * 1024.0 / 16_000.0 - 0.01
+                        Player.send(.Play { request: 1, segment: playback.Segment {
+                            source: path.clone(), from, slice: playback.Slice { start: 0.0, end: 3.0 }, volume: 0.0,
+                        } })
+                        record(told, { e => e is .Failed { .. } })
+                        Player.stop()
+                    }
+                }
+            }
+            let news = std.sync.Channel.into_vec(move told).filter { e => !(e is .Output(_)) }
+            assert news == [.Failed { request: 1, at: .Loading, error: .Damaged }]
+        }
+    }
+}
+
+test "the fake player keeps the rules without a sound, a thread or a wait" {
+    provide { Player.Fake } {
+        FakeControl.add_song("a", FakeSong { seconds: 180.0 })
+        FakeControl.add_song("b", FakeSong { seconds: 180.0, error: .Some(.Damaged) })
+        let play = playback.Command.Play { request: 1, segment: playback.Segment {
+            source: "a", from: 170.0, slice: playback.Slice { start: 0.0, end: 180.0 }, volume: 0.5,
+        } }
+        Player.send(play)
+        FakeControl.advance(5000)
+        assert (Player.snapshot().seconds - 175.0).abs() < 0.02
+        FakeControl.advance(5000)
+        assert Player.events(0) is .Some(events) && events[events.len() - 1] == .Ended { request: 1 }
+        Player.send(.Play { request: 2, segment: playback.Segment {
+            source: "b", from: 0.0, slice: playback.Slice { start: 0.0, end: 180.0 }, volume: 0.5,
+        } })
+        assert Player.events(0) == .Some([.Failed { request: 2, at: .Loading, error: .Damaged }])
+        let commands = FakeControl.take_commands()
+        assert commands.len() == 2 && commands[0] == play
+    }
+}

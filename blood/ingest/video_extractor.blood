@@ -1,0 +1,65 @@
+/// The audio track of an `.mp4`: copied as it is where possible, else transcoded to AAC.
+namespace ingest
+
+const PROBE_TIMEOUT: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+const COPY_TIMEOUT: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
+const TRANSCODE_TIMEOUT: std.time.Duration = std.time.Duration { ns: 60_000_000_000 }
+
+/// What the user is told when a video gives no audio.
+@derive(Eq, Show)
+pub struct ExtractionError { pub message: str }
+
+pub fn has_audio_stream(path: str, is_cancelled: () -> bool) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let probe = media.run_tool(
+        "ffprobe",
+        ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_type", "-of", "default=noprint_wrappers=1:nokey=1", path.clone()],
+        PROBE_TIMEOUT,
+        true,
+        is_cancelled,
+    ) catch { std.sys.IoError { .. } => return false }
+    std.text.from_utf8_lossy(probe.stdout).contains("audio")
+}
+
+/// Writes the audio of the video `input` to `output`, an absolute `.m4a` path. `output` appears only
+/// once it is complete: a half-written one would pass for the finished file at the next import.
+pub fn extract_audio_from_video(input: str, output: str, is_cancelled: () -> bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { ExtractionError }
+{
+    if !media.is_regular_non_symlink_file(input) { fail ExtractionError { message: sanitize_internal_paths("File không tồn tại: $input") } }
+    if !has_audio_stream(input, is_cancelled) { fail ExtractionError { message: "File MP4 không chứa luồng âm thanh nào." } }
+
+    let id = std.Uuid.v4() catch { e => fail ExtractionError { message: "Lỗi trích xuất audio: $e" } }
+    // Starts with the track's id, so whatever cleans up after the track finds it too.
+    let partial = "${output.strip_suffix(".m4a") ?? output}.${id.text()}.m4a"
+    errdefer remove_quietly(partial)
+    write_audio(input, partial, is_cancelled)?
+    std.sys.Fs.rename(partial, output) catch { e => fail ExtractionError { message: sanitize_internal_paths("Lỗi trích xuất audio: $e") } }
+}
+
+priv fn write_audio(input: str, output: str, is_cancelled: () -> bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { ExtractionError }
+{
+    let copied = try run_ffmpeg(input, ["-c:a", "copy"], output, COPY_TIMEOUT, is_cancelled)
+    if copied is .Ok(out) && out.success() && is_non_empty_file(output) { return }
+    if is_cancelled() { fail ExtractionError { message: "Lỗi trích xuất audio: Yêu cầu đã bị hủy." } }
+
+    // The stream can't go into an .m4a as it is.
+    let transcoded = run_ffmpeg(input, ["-c:a", "aac", "-b:a", "256k"], output, TRANSCODE_TIMEOUT, is_cancelled) catch {
+        e => fail ExtractionError { message: sanitize_internal_paths("Lỗi trích xuất audio: $e") }
+    }
+    if transcoded.success() && is_non_empty_file(output) { return }
+    let reason = sanitize_internal_paths(transcoded.stderr.trim())
+    fail ExtractionError { message: if reason.is_empty() { "Không thể trích xuất âm thanh từ file MP4." } else { "Lỗi trích xuất audio: $reason" } }
+}
+
+priv fn run_ffmpeg(input: str, codec: [str], output: str, timeout: std.time.Duration, is_cancelled: () -> bool) -> media.ToolOutput
+    needs { std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let args: Vec<str> = ["-v", "error", "-y", "-i", input.clone(), "-vn"]
+    for arg in codec { args.push(arg.clone()) }
+    args.push(output.clone())
+    media.run_tool("ffmpeg", args, timeout, false, is_cancelled)?
+}

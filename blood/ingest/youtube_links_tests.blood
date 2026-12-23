@@ -1,0 +1,61 @@
+namespace ingest
+
+test "only links to YouTube itself are accepted" {
+    for url in [
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "http://youtu.be/dQw4w9WgXcQ", "HTTPS://Music.YouTube.com/playlist?list=PL1",
+    ] { assert is_valid_youtube_url(url) }
+    for url in [
+        "", "https://youtube.com", "https://youtube.com/", "https://evil.example/youtube.com/x", "https://youtube.com.evil.example/x",
+        "https://evilyoutube.com/x", "https://user@youtube.com/x", "https://.youtube.com/x", "https://youtube.com:80/x",
+        "ftp://youtube.com/x", "--exec=calc https://youtube.com/x", "https://youtube.com/a b", "https://youtube.com/a\n--exec",
+    ] { assert !is_valid_youtube_url(url) }
+}
+
+test "failures a login can fix are told apart from those of one video" {
+    for stderr in [
+        "ERROR: [youtube] KLZgIuTQDA4: Sign in to confirm you’re not a bot.",
+        "ERROR: [youtube] KLZgIuTQDA4: Sign in to confirm you're not a bot.",
+        "ERROR: unable to download video data: HTTP Error 403: Forbidden",
+        "ERROR: [youtube] abc: HTTP Error 401: Unauthorized",
+        "ERROR: [youtube] abc: HTTP Error 429: Too Many Requests",
+        "429 Too Many Requests", "403 Forbidden", "A PO Token is required to download this video",
+        "Proof of origin token missing", "po_token validation failed", "ERROR: cookies file expired",
+        "ERROR: Invalid cookies provided", "ERROR: cookie error occurred", "The session needs to be reloaded",
+    ] { assert is_youtube_auth_error(stderr) }
+    for stderr in [
+        "ERROR: [youtube] This is a private video", "ERROR: [youtube] Join this channel to view members-only video",
+        "ERROR: Confirm your age to watch this video", "Stream reloaded successfully", "General network error",
+        "loaded cookies from file\nERROR: Video unavailable",
+    ] { assert !is_youtube_auth_error(stderr) }
+}
+
+test "missing formats and SABR streaming are recognised" {
+    assert is_youtube_format_or_sabr_error("ERROR: [youtube] doN4GrGoVpA: Requested format is not available. Use --list-formats")
+    assert is_youtube_format_or_sabr_error("YouTube is forcing SABR streaming for this client.")
+    assert is_youtube_format_or_sabr_error("WARNING: Only images are available for download. use --list-formats to see them")
+    assert !is_youtube_format_or_sabr_error("403 Forbidden")
+}
+
+priv fn best_of(id: str, thumbnails: str, default_thumbnail: Option<str>) -> str fails { std.json.Bad } {
+    let list = std.json.Value.parse(thumbnails)?
+    let listed: Vec<std.json.Value> = match list { .List { items } => [item.clone() for item in items.view_of()], _ => [] }
+    resolve_best_youtube_thumbnail(id, listed, default_thumbnail)
+}
+
+test "the best listed thumbnail wins, by size or by name" {
+    assert best_of("abc", r#"[{"url":"https://i.ytimg.com/vi/abc/hqdefault.jpg","width":480,"height":360},{"url":"https://i.ytimg.com/vi/abc/maxresdefault.jpg","width":1280,"height":720}]"#, .None)? == "https://i.ytimg.com/vi/abc/maxresdefault.jpg"
+    assert best_of("abc", r#"[{"url":"https://i.ytimg.com/vi/abc/hqdefault.jpg","width":480,"height":360},{"url":"https://i.ytimg.com/vi/abc/sddefault.jpg","width":640,"height":480}]"#, .None)? == "https://i.ytimg.com/vi/abc/sddefault.jpg"
+    assert best_of("abc", r#"[{"url":"https://i.ytimg.com/vi/abc/mqdefault.jpg"},{"url":"https://i.ytimg.com/vi/abc/HQDEFAULT.jpg?x=1"}]"#, .None)? == "https://i.ytimg.com/vi/abc/HQDEFAULT.jpg?x=1"
+    assert best_of("abc", r#"[{"url":"//i.ytimg.com/vi/abc/maxresdefault.jpg"}]"#, .None)? == "https://i.ytimg.com/vi/abc/maxresdefault.jpg"
+    assert best_of("hq720_abc", r#"[{"url":"https://i.ytimg.com/vi/hq720_abc/default.jpg","width":120,"height":90}]"#, .None)? == "https://i.ytimg.com/vi/hq720_abc/maxresdefault.jpg"
+}
+
+test "without a good listed thumbnail, the clean default or the usual address is used" {
+    let usual = "https://i.ytimg.com/vi/xyz/maxresdefault.jpg"
+    assert best_of("xyz", "[]", .None)? == usual
+    assert best_of("xyz", "[]", .Some("//i.ytimg.com/vi/xyz/clean.jpg"))? == "https://i.ytimg.com/vi/xyz/clean.jpg"
+    assert best_of("xyz", "[]", .Some("https://i.ytimg.com/vi/xyz/hq.jpg?sqp=small"))? == usual
+    assert best_of("xyz", "[]", .Some("data:image/png;base64,AAAA"))? == usual
+    assert best_of("xyz", r#"[{"url":"https://i.ytimg.com/vi/xyz/hq720.jpg?sqp=small","width":720,"height":404}]"#, .None)? == usual
+    assert best_of("xyz", r#"[{"url":"https://i.ytimg.com/vi/xyz/tiny.jpg","width":"wide","height":-5}]"#, .None)? == usual
+}

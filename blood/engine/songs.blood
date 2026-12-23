@@ -1,0 +1,110 @@
+/// Songs on their way into the library. `ingest` does the work; this decides what is asked of it at
+/// once and sums up what came of it.
+namespace engine
+
+const MAX_TRACKS_AT_ONCE: u64 = 50
+const RETRY_FAILED: str = "Tải lại thất bại"
+
+/// The songs an ingest found, or why there are none.
+priv enum Outcome {
+    Added { tracks: Vec<api.Track> },
+    Failed { message: str },
+}
+
+priv fn outcome_of(move result: api.IngestResult, unknown: str) -> Outcome {
+    if result.success && result.tracks is .Some(tracks) { return .Added { tracks: tracks.clone() } }
+    .Failed { message: result.message ?? unknown }
+}
+
+priv fn ingest_failed(message: str) -> engine_api.Error needs { std.sys.Fs } { .IngestFailed(ingest.sanitize_internal_paths(message)) }
+
+/// The result of a single ingest as it is, or its message as a refusal.
+priv fn accepted_result(move result: api.IngestResult) -> api.IngestResult needs { std.sys.Fs } fails { engine_api.Error } {
+    if !result.success { fail ingest_failed(result.message ?? "") }
+    result
+}
+
+/// The result of several, which succeeded if any of them did.
+priv fn summed_up(move tracks: Vec<api.Track>, errors: Vec<str>, added: str, nothing_added: str) -> api.IngestResult
+    needs { std.sys.Fs }
+    fails { engine_api.Error }
+{
+    if tracks.is_empty() { fail ingest_failed("$nothing_added: ${std.text.join(errors, "; ")}") }
+    let failed = if errors.is_empty() { "" } else { " (${errors.len()} bài lỗi)" }
+    api.IngestResult { success: true, message: .Some("Đã nạp thành công $added bài hát.$failed"), tracks: .Some(tracks) }
+}
+
+priv fn ingest_youtube(url: str) -> api.IngestResult
+    needs { ingest.Ingest, ingest.Log, api.Events, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { engine_api.Error }
+{
+    if url.is_empty() { fail .Invalid("Missing YouTube URL") }
+    accepted_result(ingest.ingest_youtube_url(url))?
+}
+
+priv fn ingest_local(raw_paths: [str]) -> api.IngestResult
+    needs { ingest.Ingest, ingest.Log, api.Events, sql.Db, media.WaveformJobs, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { engine_api.Error }
+{
+    let paths: Vec<str> = []
+    for raw in raw_paths {
+        let path = ingest.clean_input(raw)
+        if !without_blanks(path).is_empty() && !paths.contains(path) { paths.push(path) }
+    }
+    if paths.is_empty() { fail .Invalid("Missing file path") }
+    if paths.len() > engine_api.MAX_LOCAL_PATHS { fail .Invalid("Chỉ được nạp tối đa ${engine_api.MAX_LOCAL_PATHS} đường dẫn mỗi lần") }
+    // All of them before the first look at the disk: a network path alone makes Windows send the
+    // user's NetNTLM hash to whoever runs that share.
+    for path in paths { media.validate_safe_local_audio_path(path) catch { e => fail .IngestFailed(e.message()) } }
+
+    let tracks: Vec<api.Track> = []
+    let errors: Vec<str> = []
+    for path in paths {
+        if tracks.len() >= MAX_TRACKS_AT_ONCE {
+            errors.push("Đã đạt giới hạn tối đa $MAX_TRACKS_AT_ONCE bài nạp trong một lượt.")
+            break
+        }
+        let name = media.get_cross_platform_basename(path)
+        let full_path = media.resolve_abs_path(path)
+        let kind = std.sys.Fs.stat(full_path) catch {
+            std.sys.IoError { .. } => {
+                errors.push("$name: File hoặc thư mục không tồn tại")
+                continue
+            }
+        }
+        let is_folder = kind.kind is .Dir
+        let result = if is_folder { ingest.ingest_local_directory(full_path) } else { ingest.ingest_local_file(full_path, .None) }
+        match move outcome_of(result, "$name: Lỗi nạp file") {
+            .Added { tracks: found } => {
+                let room = MAX_TRACKS_AT_ONCE - tracks.len()
+                if found.len() > room { errors.push("Thư mục \"$name\" có nhiều file hơn số lượng cho phép trong lượt này.") }
+                for track in move found {
+                    if tracks.len() < MAX_TRACKS_AT_ONCE { tracks.push(track) }
+                }
+            }
+            .Failed { message } => errors.push(message),
+        }
+    }
+    let added = "${tracks.len()}"
+    summed_up(tracks, errors, added, "Không thể nạp bài hát nào")?
+}
+
+priv fn retry_track(id: str) -> api.IngestResult
+    needs { ingest.Ingest, ingest.Log, api.Events, sql.Db, media.WaveformJobs, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { engine_api.Error, sql.Error }
+{
+    let track = existing_track(id)?
+    let result = match track.source_type {
+        .Youtube => {
+            ingest.Ingest.forget_cookie_failure()
+            ingest.ingest_youtube_url(track.source_uri)
+        },
+        .Local => ingest.ingest_local_file(track.source_uri, .None),
+    }
+    if !result.success {
+        let message = (result.message ?? RETRY_FAILED).clone()
+        let _ = store.update_track(id, api.TrackUpdates { status: .Some(.Error), error_message: .Set(message) })?
+        api.Events.emit(.TrackUpdated { track_id: id.clone() })
+    }
+    accepted_result(result)?
+}

@@ -1,0 +1,214 @@
+/// Local files and folders.
+namespace ingest
+
+const MAX_DIR_FILES: u64 = 100
+const HASH_CHARS: u64 = 12
+
+/// Why an ingest gave up. `Cancelled` has its own case because nobody is told about it.
+@derive(Eq, Show)
+enum IngestFailure {
+    Cancelled
+    Library { error: sql.Error }
+    Analysis { error: media.AnalysisError }
+    File { error: std.sys.IoError }
+}
+
+fn IngestFailure.message(e: IngestFailure) -> str {
+    match e {
+        .Cancelled => media.AnalysisError.Cancelled.message(),
+        .Library(error) => "$error",
+        .Analysis(error) => error.message(),
+        .File(error) => "$error",
+    }
+}
+
+/// `loc_` and the start of the md5 of the absolute path, which Windows doesn't tell apart by case. So
+/// the same file always becomes the same track.
+pub fn local_track_id(full_path: str) -> str {
+    let normalized = if std.path.host_flavor() is .Windows { std.text.lower(full_path) } else { full_path.clone() }
+    "loc_${short_md5(normalized)}"
+}
+
+priv fn short_md5(bytes: [u8]) -> str {
+    let hash = std.enc.hex_str(std.crypto.md5(bytes))
+    hash[0..HASH_CHARS].clone()
+}
+
+priv fn supported_formats() -> str { std.text.join([extension.clone() for extension in media.SUPPORTED_AUDIO_EXTENSIONS], ", ") }
+
+/// Adds a file of this computer to the library where it is; only the audio of a video is copied. A
+/// file that a track already plays updates that track.
+pub fn ingest_local_file(raw_path: str, preferred_title: Option<str>) -> api.IngestResult
+    needs { Ingest, Log, api.Events, sql.Db, media.WaveformJobs, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let path = clean_input(raw_path)
+    log_download(.Info, "Bắt đầu nạp file từ máy: ${media.get_cross_platform_basename(path)}")
+    if (try media.validate_safe_local_audio_path(path)) is .Err(unsafe_path) { return refused(unsafe_path.message()) }
+    if !media.is_supported_audio_file(path) {
+        let extension = media.dotted_extension(path)
+        let shown = if extension.is_empty() { "không có phần mở rộng" } else { extension }
+        return refused("Định dạng file không được hỗ trợ ($shown). Chỉ chấp nhận: ${supported_formats()}")
+    }
+    let full_path = media.resolve_abs_path(path)
+    if !media.is_regular_non_symlink_file(full_path) {
+        return refused(sanitize_internal_paths("File không tồn tại hoặc không phải là file hợp lệ: $full_path"))
+    }
+
+    // A file a track already plays stays that track even when its id came from another path, as
+    // after the library moved here from another machine. Two tracks would share one file.
+    let known = store.find_local_track_id_by_file_path(full_path) catch {
+        e => return failed_local_ingest(.Library(e))
+    }
+    let track_id = known ?? local_track_id(full_path)
+    let .Some(operation) = Ingest.begin(.Some(track_id.clone())) else { return refused(INGEST_PAUSED_MESSAGE) }
+    defer Ingest.end(operation)
+    add_local_file(full_path, track_id, preferred_title, operation) catch { e => failed_local_ingest(e) }
+}
+
+priv fn failed_local_ingest(failure: IngestFailure) -> api.IngestResult needs { Log, std.sys.Fs } {
+    let message = sanitize_internal_paths(failure.message())
+    log_download(.Error, "Lỗi nạp file local: $message")
+    refused("Lỗi đọc file local: $message")
+}
+
+priv fn file_stem(path: str) -> str {
+    let name = media.get_cross_platform_basename(path)
+    let dot = name.rfind(".") catch { NotFound {} => return name }
+    if dot == 0 { name } else { name[0..dot].clone() }
+}
+
+priv fn add_local_file(full_path: str, track_id: str, preferred_title: Option<str>, operation: u64) -> api.IngestResult
+    needs { Ingest, Log, api.Events, sql.Db, media.WaveformJobs, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { IngestFailure }
+{
+    let metadata = media.read_local_metadata(full_path)
+    if Ingest.is_cancelled(operation) { fail .Cancelled }
+    if metadata.duration < MIN_DURATION_SECONDS { return refused("Thời lượng bài hát quá ngắn (tối thiểu 0.5 giây)!") }
+    if metadata.duration > MAX_DURATION_SECONDS + DURATION_EPSILON_SECONDS {
+        return refused("File vượt quá thời lượng tối đa 30 phút (${whole(metadata.duration)}s > ${whole(MAX_DURATION_SECONDS)}s)!")
+    }
+
+    let audio_path = full_path.clone()
+    let extracted: Option<str> = .None
+    if media.dotted_extension(full_path) == ".mp4" {
+        let audio_dir = Ingest.config().paths.audio_dir
+        std.sys.Fs.make_dir_all(audio_dir) catch { e => fail .File(e) }
+        audio_path = path_in(audio_dir, "$track_id.m4a")
+        if !is_non_empty_file(audio_path) {
+            if (try extract_audio_from_video(full_path, audio_path, { => Ingest.is_cancelled(operation) })) is .Err(e) { return refused(e.message) }
+            extracted = .Some(audio_path.clone())
+        }
+    }
+    save_local_track(full_path, audio_path, track_id, preferred_title, metadata, operation) catch {
+        e => {
+            if extracted is .Some(path) { remove_quietly(path) }
+            fail e
+        }
+    }
+}
+
+priv fn save_local_track(
+    full_path: str,
+    audio_path: str,
+    track_id: str,
+    preferred_title: Option<str>,
+    metadata: media.LocalMetadata,
+    operation: u64,
+) -> api.IngestResult
+    needs { Ingest, Log, api.Events, sql.Db, media.WaveformJobs, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { IngestFailure }
+{
+    let duration = std.num.min(MAX_DURATION_SECONDS, round2(metadata.duration))
+    let title = metadata.title.clone() ?? given_title(preferred_title) ?? file_stem(full_path)
+    let artist = metadata.artist.clone() ?? "Unknown Artist"
+    let thumbnail_url = match metadata.picture {
+        .Some(picture) => media.save_cover_art(track_id, picture, Ingest.config().paths.thumbs_dir) ?? "",
+        .None => "",
+    }
+    let analysis = measure(audio_path, { => Ingest.is_cancelled(operation) }) catch {
+        e => fail .Analysis(e)
+    }
+    if Ingest.is_cancelled(operation) { fail .Cancelled }
+
+    let updates = ready_track(audio_path, duration, analysis)
+    updates.title = .Some(title.clone())
+    updates.artist = .Some(artist.clone())
+    if !thumbnail_url.is_empty() { updates.thumbnail_url = .Some(thumbnail_url.clone()) }
+    let known = store.get_track(track_id) catch { e => fail .Library(e) }
+    // A file imported again may have become shorter.
+    if known is .Some(_) { reconcile_segments(track_id, duration) }
+    let updated = store.update_track(track_id, updates) catch { e => fail .Library(e) }
+    let track = match updated {
+        .Some(track) => {
+            api.Events.emit(.TrackUpdated { track_id: track_id.clone() })
+            track
+        }
+        .None => {
+            let (loudness, true_peak) = measured_loudness(analysis)
+            let created = store.create_track(api.NewTrack {
+                id: track_id.clone(),
+                source_type: .Local,
+                source_uri: full_path.clone(),
+                title: title.clone(),
+                artist,
+                duration,
+                thumbnail_url,
+                file_path: .Some(audio_path.clone()),
+                peaks_json: peaks_json(analysis),
+                loudness,
+                true_peak,
+            }) catch { e => fail .Library(e) }
+            api.Events.emit(.TrackCreated { track_id: track_id.clone() })
+            created
+        }
+    }
+    log_download_with(.Success, "Nạp file local thành công: [$title] (${whole(duration)}s)", [("duration", json_number("$duration")), ("trackId", json_text(track_id))])
+    accepted([track], "Đã nạp file local \"$title\" thành công.")
+}
+
+priv fn given_title(title: Option<str>) -> Option<str> {
+    match title {
+        .Some(text) if !text.trim().is_empty() => .Some(text.trim()),
+        _ => .None,
+    }
+}
+
+/// Adds up to 100 audio files of a folder, in the order of their names. Folders inside it are left
+/// alone.
+pub fn ingest_local_directory(raw_dir: str) -> api.IngestResult
+    needs { Ingest, Log, api.Events, sql.Db, media.WaveformJobs, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let dir = clean_input(raw_dir)
+    if (try media.validate_safe_local_audio_path(dir)) is .Err(unsafe_path) { return refused(unsafe_path.message()) }
+    let .Some(operation) = Ingest.begin(.None) else { return refused(INGEST_PAUSED_MESSAGE) }
+    defer Ingest.end(operation)
+
+    let full_dir = media.resolve_abs_path(dir)
+    if !is_dir(full_dir) { return refused(sanitize_internal_paths("Thư mục không tồn tại: $full_dir")) }
+    let entries = std.sys.Fs.list(full_dir) catch { e => return refused(sanitize_internal_paths("Lỗi đọc thư mục: $e")) }
+    let names: Vec<str> = [entry.name.clone() for entry in entries if entry.kind is .File && media.is_supported_audio_file(entry.name)]
+    if names.is_empty() { return refused("Không tìm thấy file audio được hỗ trợ (${supported_formats()}) trong thư mục.") }
+    std.slice.sort(mut names)
+
+    let count = std.num.min(names.len(), MAX_DIR_FILES)
+    let tracks: Vec<api.Track> = []
+    let errors: Vec<str> = []
+    for name in names[0..count] {
+        if Ingest.is_cancelled(operation) { return refused(CANCELLED_MESSAGE) }
+        let result = ingest_local_file(path_in(full_dir, name), .None)
+        if result.success { for track in result.tracks ?? [] { tracks.push(track.clone()) } } else { errors.push("$name: ${result.message ?? ""}") }
+    }
+    if tracks.is_empty() {
+        errors.truncate(3)
+        return refused("Không nạp được bài hát nào: ${std.text.join(errors, "; ")}")
+    }
+    let message = "Đã nạp thành công ${tracks.len()}/$count bài hát."
+    if !errors.is_empty() { message.push(" (${errors.len()} bài lỗi)") }
+    if names.len() > MAX_DIR_FILES { message.push(" (Giới hạn tối đa $MAX_DIR_FILES bài)") }
+    accepted(tracks, message)
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let status = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    status.kind is .Dir
+}

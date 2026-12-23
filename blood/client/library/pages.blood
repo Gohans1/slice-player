@@ -1,0 +1,356 @@
+/// What the user looks at: a page of the library or a playlist, sorted and searched.
+namespace client
+
+@derive(Copy, Eq, Show)
+pub enum Category {
+    Home,
+    Playlists,
+    /// Mix, Slices or Tracks.
+    Library { mode: text.PlaybackMode },
+    Downloading,
+    Errors,
+}
+
+/// A row by the places of what it shows.
+@derive(Copy, Eq, Show)
+pub enum Row {
+    /// In `Library.tracks`.
+    Track { track: u64 },
+    /// In `Library.segments` and `Library.tracks`.
+    Slice { segment: u64, track: u64 },
+    /// In `OpenPlaylist.items`.
+    Item { item: u64 },
+}
+
+pub struct OpenPlaylist {
+    pub id: str,
+    /// As the engine lists them.
+    pub items: Vec<api.PlaylistItemWithDetails> = [],
+    /// Numbers the times it was asked for: only the last answer counts.
+    priv load: u64 = 0,
+}
+
+/// How a library page is sorted.
+pub struct PageSort {
+    pub mode: text.PlaylistSortMode = .Newest,
+    /// The order `Random` shows, by the ids of `row_key`.
+    priv random_order: Vec<str> = [],
+}
+
+/// What of `View.rows` and `View.shown` no longer holds.
+@derive(Copy, Eq)
+priv enum Outdated { Nothing, Search, Rows }
+
+pub struct View {
+    /// The page shown when no playlist is open.
+    pub category: Category = .Home,
+    pub playlist: Option<OpenPlaylist> = .None,
+    pub query: str = "",
+    /// As cards rather than rows.
+    pub is_grid: bool = false,
+    /// Everything the page or playlist lists, in its order.
+    pub rows: Vec<Row> = [],
+    /// The rows the search leaves, best first.
+    pub shown: Vec<Row> = [],
+    /// One for each of `PLAYBACK_MODES`, in that order.
+    pub page_sorts: Vec<PageSort> = [],
+    /// Of the playlist open, and of a playlist played without being open. Opening another one goes back to
+    /// `Manual`.
+    pub playlist_sort: text.PlaylistSortMode = .Manual,
+    /// The `Random` orders by playlist.
+    priv playlist_orders: Map<str, Vec<str>> = Map.new(),
+    priv outdated: Outdated = .Rows,
+    priv last_click: Option<RowClick> = .None,
+    priv reveal: Option<Reveal> = .None,
+}
+
+pub enum ViewMsg {
+    Show(Category),
+    OpenPlaylist { id: str },
+    Search { query: str },
+    /// Picking `Random` again shuffles anew.
+    Sort(text.PlaylistSortMode),
+    SetGrid { is_grid: bool },
+    /// Moves a row of the open playlist, by the places in `View.shown`.
+    MoveRow { from: u64, to: u64 },
+}
+
+priv fn update_view(mut s: State, mut c: Step, msg: ViewMsg) {
+    match msg {
+        .Show(category) => show_category(mut s, mut c, category),
+        .OpenPlaylist(id) => open_playlist(mut s, mut c, id),
+        .Search(query) => {
+            s.view.query = query.clone()
+            if s.view.outdated == .Nothing { s.view.outdated = .Search }
+            // Home lists no songs, so a search there looks through the whole library
+            if is_searching(s.view) && s.view.playlist is .None && s.view.category == .Home {
+                show_category(mut s, mut c, .Library { mode: .Mixed })
+            }
+        }
+        .Sort(mode) => sort_view(mut s, mode),
+        .SetGrid(is_grid) => {
+            s.view.is_grid = is_grid
+            save_setting(mut s, VIEW_KEY, if is_grid { "grid" } else { "list" })
+        }
+        .MoveRow { from, to } => move_row(mut s, mut c, from, to),
+    }
+}
+
+priv fn show_category(mut s: State, mut c: Step, category: Category) {
+    let was_home = s.view.category == .Home && s.view.playlist is .None
+    s.view.category = category
+    s.view.playlist = .None
+    s.view.outdated = .Rows
+    // Picks up what was played since the last visit
+    if category == .Home && !was_home { load_home(mut s, mut c) }
+}
+
+/// Opening the playlist already open changes nothing.
+priv fn open_playlist(mut s: State, mut c: Step, id: str) {
+    if s.view.playlist_id() == .Some(id.clone()) { return }
+    s.view.playlist = .Some(OpenPlaylist { id: id.clone() })
+    s.view.playlist_sort = .Manual
+    s.view.outdated = .Rows
+    reload_playlist(mut s, mut c)
+}
+
+/// Asks for the items of the open playlist again; the ones here stay until the answer.
+priv fn reload_playlist(mut s: State, mut c: Step) {
+    let .Some(open) = std.mem.take(mut s.view.playlist) else { return }
+    s.playlist_loads += 1
+    open.load = s.playlist_loads
+    ask(mut c, .OpenPlaylist { load: open.load }, .GetPlaylist { id: open.id.clone() })
+    s.view.playlist = .Some(open)
+}
+
+priv fn on_open_playlist(mut s: State, load: u64, move outcome: Outcome) {
+    if !(s.view.playlist is .Some(open) && open.load == load) { return }
+    if move outcome is .Reply(.PlaylistDetail { detail }) { set_open_items(mut s.view, detail.items) }
+}
+
+priv fn set_open_items(mut view: View, move items: Vec<api.PlaylistItemWithDetails>) {
+    let .Some(open) = std.mem.take(mut view.playlist) else { return }
+    open.items = items
+    view.playlist = .Some(open)
+    view.outdated = .Rows
+}
+
+priv fn close_playlist(mut s: State, mut c: Step) {
+    let category = s.view.category
+    s.view.playlist = .None
+    s.view.playlist_sort = .Manual
+    s.view.outdated = .Rows
+    if category == .Home { load_home(mut s, mut c) }
+}
+
+pub fn View.playlist_id(view: View) -> Option<str> {
+    if view.playlist is .Some(open) { .Some(open.id.clone()) } else { .None }
+}
+
+priv fn is_searching(view: View) -> bool { text.trim(view.query) != "" }
+
+/// How the page shown is sorted, `None` for one that has a single order.
+pub fn View.sort(view: View) -> Option<text.PlaylistSortMode> {
+    if view.playlist is .Some(_) { return .Some(view.playlist_sort) }
+    if view.category is .Library(mode) { .Some(view.page_sorts[page_index(mode)].mode) } else { .None }
+}
+
+priv fn sort_view(mut s: State, mode: text.PlaylistSortMode) {
+    let is_again = s.view.sort() == .Some(.Random)
+    if s.view.playlist is .Some(open) {
+        let has_order = s.view.playlist_orders.contains(open.id)
+        if mode == .Random && (is_again || !has_order) {
+            let ids: Vec<str> = []
+            for item in open.items { ids.push(item.id.clone()) }
+            s.view.playlist_orders.insert(open.id.clone(), text.get_shuffled_entity_ids(ids, mut s.rng))
+        }
+        s.view.playlist_sort = mode
+    } else if s.view.category is .Library(page) {
+        let at = page_index(page)
+        if mode == .Random && (is_again || s.view.page_sorts[at].random_order.len() == 0) {
+            let ids: Vec<str> = []
+            for row in s.view.rows { ids.push(row_key(s.library, page, row)) }
+            s.view.page_sorts[at].random_order = text.get_shuffled_entity_ids(ids, mut s.rng)
+        }
+        s.view.page_sorts[at].mode = mode
+    }
+    s.view.outdated = .Rows
+}
+
+/// What a row of the library page `mode` is told by among its rows, and its song in the queue by.
+priv fn row_key(library: Library, mode: text.PlaybackMode, row: Row) -> str {
+    match row {
+        .Track(track) => {
+            let id = library.tracks[track].id
+            if mode == .Mixed { "track_$id" } else { id.clone() }
+        }
+        .Slice { segment, .. } => {
+            let id = library.segments[segment].id
+            if mode == .Mixed { "slice_$id" } else { id.clone() }
+        }
+        .Item(_) => "",
+    }
+}
+
+/// Lists the page again when something it lists has changed.
+priv fn relist(mut s: State) {
+    if s.view.outdated == .Nothing { return }
+    if s.view.outdated == .Rows { s.view.rows = view_rows(s) }
+    s.view.shown = searched_rows(mut s.search, s.library, s.view, s.view.rows)
+    s.view.outdated = .Nothing
+    prune_selection(mut s)
+}
+
+priv fn view_rows(s: State) -> Vec<Row> {
+    if s.view.playlist is .Some(open) {
+        return playlist_order(s, open.id, open.items).map({ item => Row.Item { item } })
+    }
+    match s.view.category {
+        .Library(mode) => library_rows(s, mode),
+        .Downloading => downloading_rows(s),
+        .Errors => track_rows(s.library, .Error),
+        .Home | .Playlists => [],
+    }
+}
+
+priv fn track_rows(library: Library, status: api.TrackStatus) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for i in 0..library.tracks.len() {
+        if library.tracks[i].status == status { rows.push(.Track { track: i }) }
+    }
+    rows
+}
+
+/// The one downloading first, then the queue in its order.
+priv fn downloading_rows(s: State) -> Vec<Row> {
+    let places: Vec<u64> = []
+    for i in 0..s.library.tracks.len() {
+        if is_pending(s.library.tracks[i]) { places.push(i) }
+    }
+    places.sort_by { a, b => text.compare_downloading_tracks(s.collation, s.library.tracks[a], s.library.tracks[b]) }
+    places.map { track => Row.Track { track } }
+}
+
+priv fn is_pending(track: api.Track) -> bool { track.status is .Downloading | .Queued }
+
+/// What a library page lists: songs on their way first, then the ready ones sorted.
+priv fn library_rows(s: State, mode: text.PlaybackMode) -> Vec<Row> {
+    if mode == .SlicesOnly { return slice_rows(s) }
+    let ready = track_rows(s.library, .Ready)
+    if mode == .Mixed { ready.append_move(slice_rows(s)) }
+    let rows = downloading_rows(s)
+    rows.append_move(sorted_rows(s, mode, ready))
+    rows
+}
+
+priv fn slice_rows(s: State) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for segment in 0..s.library.segments.len() {
+        if s.library.track_at.lookup(s.library.segments[segment].track_id) is .Some(track) {
+            if s.library.tracks[track].status == .Ready { rows.push(.Slice { segment, track }) }
+        }
+    }
+    sorted_rows(s, .SlicesOnly, rows)
+}
+
+priv fn sorted_rows(s: State, mode: text.PlaybackMode, rows: Vec<Row>) -> Vec<Row> {
+    let sort = s.view.page_sorts[page_index(mode)]
+    let library = s.library
+    let order = match mode {
+        .Mixed => {
+            let items = rows.map { row => mixed_item(library, row) }
+            text.get_sorted_mixed_items(items, sort.mode, sort.random_order, s.collation)
+        }
+        .SlicesOnly => {
+            let items = rows.map { row => slice_item(library, row) }
+            text.get_sorted_slice_items(items, sort.mode, sort.random_order, s.collation)
+        }
+        .OriginalOnly => {
+            let tracks = rows.map { row => library.tracks[row_track(row)].clone() }
+            text.get_sorted_tracks(tracks, sort.mode, sort.random_order, s.collation)
+        }
+    }
+    order.map { at => rows[at] }
+}
+
+/// The place in `Library.tracks` of the song of a library page's row.
+priv fn row_track(row: Row) -> u64 {
+    match row { .Track(track) | .Slice { track, .. } => track, .Item(item) => item }
+}
+
+priv fn mixed_item(library: Library, row: Row) -> text.MixedItem {
+    let track = library.tracks[row_track(row)]
+    let id = row_key(library, .Mixed, row)
+    if row is .Slice { segment, .. } {
+        let slice = library.segments[segment]
+        text.MixedItem { id, track: track.clone(), kind: .Slice { segment: slice.clone() }, created_at: slice.created_at }
+    } else {
+        text.MixedItem { id, track: track.clone(), kind: .Track, created_at: track.created_at }
+    }
+}
+
+priv fn slice_item(library: Library, row: Row) -> text.SliceItem {
+    let segment = match row { .Slice { segment, .. } => segment, .Track(at) | .Item(at) => at }
+    let slice = library.segments[segment]
+    text.SliceItem { id: slice.id.clone(), segment: slice.clone(), track: library.tracks[row_track(row)].clone() }
+}
+
+/// The places of `items` in the order the playlist `id` shows them.
+priv fn playlist_order(s: State, id: str, items: [api.PlaylistItemWithDetails]) -> Vec<u64> {
+    let is_custom_ordered = find_playlist(s.playlists, id) is .Some(playlist) && playlist.is_custom_ordered
+    text.get_sorted_playlist_items(items, s.view.playlist_sort, s.view.playlist_orders.lookup(id) ?? [], is_custom_ordered, s.collation)
+}
+
+priv fn searched_rows(mut cache: text.SearchCache, library: Library, view: View, rows: [Row]) -> Vec<Row> {
+    let found = text.search_items(mut cache, rows, view.query, { (row: Row) -> text.SearchableFields => row_fields(library, view, row) })
+    found.map { at => rows[at] }
+}
+
+priv fn row_fields(library: Library, view: View, row: Row) -> text.SearchableFields {
+    match row {
+        .Track(at) => {
+            let track = library.tracks[at]
+            text.SearchableFields { title: track.title.clone(), artist: track.artist.clone(), created_at: track.created_at ?? 0 }
+        }
+        .Slice { segment, track: at } => {
+            let slice = library.segments[segment]
+            let track = library.tracks[at]
+            text.SearchableFields {
+                title: slice.name.clone(),
+                artist: track.artist.clone(),
+                segment_name: track.title.clone(),
+                created_at: slice.created_at ?? 0,
+            }
+        }
+        .Item(at) => if view.playlist is .Some(open) { item_fields(open.items[at]) } else { text.SearchableFields {} },
+    }
+}
+
+priv fn item_fields(item: api.PlaylistItemWithDetails) -> text.SearchableFields {
+    let slice = item.segment
+    text.SearchableFields {
+        title: item_title(item),
+        artist: item.track.artist.clone(),
+        segment_name: if slice is .Some(_) { item.track.title.clone() } else { "" },
+        created_at: item.added_at,
+    }
+}
+
+/// The name a playlist item goes by: its slice's, else its song's.
+pub fn item_title(item: api.PlaylistItemWithDetails) -> str {
+    if item.segment is .Some(slice) && slice.name != "" { slice.name.clone() } else { item.track.title.clone() }
+}
+
+/// Moves a row of the open playlist. Only the playlist's own order can be changed, unsearched.
+priv fn move_row(mut s: State, mut c: Step, from: u64, to: u64) {
+    let count = s.view.shown.len()
+    if is_searching(s.view) || s.view.playlist_sort != .Manual || from >= count || to >= count || from == to { return }
+    let .Some(open) = s.view.playlist else { return }
+    let playlist_id = open.id.clone()
+    let ids: Vec<str> = []
+    for row in s.view.shown {
+        if row is .Item(item) { ids.push(open.items[item].id.clone()) }
+    }
+    if ids.try_remove(from) is .Some(moved) { ids.insert(to, moved) ?? {} }
+    reorder_playlist(mut s, mut c, playlist_id, ids)
+}

@@ -1,0 +1,201 @@
+/// What ingest is doing right now: the operations in flight, the download queue and who works on it.
+/// Deletes, restores and the shutdown rely on it to wait for ingests instead of racing them.
+namespace ingest
+
+pub const INGEST_PAUSED_MESSAGE: str = "Thư viện đang tạm dừng nạp nhạc, vui lòng thử lại sau."
+pub const CANCELLED_MESSAGE: str = "Yêu cầu đã bị hủy"
+
+const MAX_CONCURRENT_METADATA: u64 = 2
+const MAX_METADATA_QUEUE_DEPTH: u64 = 20
+const COOKIE_COOLDOWN_NS: u64 = 5 * 60 * 1_000_000_000
+/// How often waiting code looks whether what it waits for has happened.
+const POLL: std.time.Duration = std.time.Duration { ns: 10_000_000 }
+
+/// Something that may still write to the library or its files.
+@derive(Eq, Show)
+struct Operation { id: u64, track_id: Option<str>, cancelled: bool }
+
+@derive(Eq, Show)
+struct Download { track_id: str, url: str }
+
+/// A failed local file to read again. Its operation has been open since it was asked for.
+@derive(Eq, Show)
+struct LocalRetry { track_id: str, source_uri: str, operation: u64 }
+
+@derive(Eq, Show)
+enum DownloadWorker {
+    Idle
+    Downloading { track_id: str, operation: u64 }
+    /// Between two downloads.
+    Resting
+}
+
+@derive(Copy, Eq, Show)
+enum MetadataTurn { Now, Later, LineIsFull }
+
+/// Cookies that failed to log in are left alone for a while, or until the file is replaced.
+@derive(Copy, Eq, Show)
+struct CookieStatus { failed_at: Option<u64>, written: Option<std.time.Timestamp> }
+
+struct IngestState {
+    pause_depth: u64,
+    last_operation: u64,
+    operations: Vec<Operation>,
+    /// The operations that want yt-dlp's metadata, in order. The first `MAX_CONCURRENT_METADATA` run.
+    metadata_line: Vec<u64>,
+    downloads: Vec<Download>,
+    worker: DownloadWorker,
+    retries: Vec<LocalRetry>,
+    cookies: CookieStatus,
+}
+
+fn IngestState.new() -> IngestState {
+    IngestState {
+        pause_depth: 0,
+        last_operation: 0,
+        operations: [],
+        metadata_line: [],
+        downloads: [],
+        worker: .Idle,
+        retries: [],
+        cookies: CookieStatus { failed_at: .None, written: .None },
+    }
+}
+
+fn IngestState.is_paused(s: IngestState) -> bool { s.pause_depth > 0 }
+
+fn IngestState.begin(mut s: IngestState, track_id: Option<str>) -> Option<u64> {
+    if s.is_paused() { return .None }
+    s.last_operation += 1
+    s.operations.push(Operation { id: s.last_operation, track_id: track_id.clone(), cancelled: false })
+    .Some(s.last_operation)
+}
+
+fn IngestState.end(mut s: IngestState, operation: u64) {
+    s.operations.retain { op => op.id != operation }
+    s.leave_metadata_line(operation)
+}
+
+fn IngestState.is_cancelled(s: IngestState, operation: u64) -> bool {
+    std.slice.any(s.operations, { op => op.id == operation && op.cancelled })
+}
+
+fn IngestState.is_ingesting_track(s: IngestState, track_id: str) -> bool {
+    std.slice.any(s.operations, { op => op.track_id is .Some(id) && id == track_id })
+}
+
+/// Takes a track out of the queues and cancels what already runs for it.
+fn IngestState.cancel_track(mut s: IngestState, track_id: str) {
+    s.downloads.retain { download => download.track_id != track_id }
+    s.drop_retries({ retry => retry.track_id == track_id })
+    for op in mut s.operations {
+        if op.track_id is .Some(id) && id == track_id { op.cancelled = true }
+    }
+}
+
+/// Empties the queues and cancels everything that runs.
+fn IngestState.cancel_all(mut s: IngestState) {
+    s.downloads.clear()
+    s.drop_retries({ _ => true })
+    for op in mut s.operations { op.cancelled = true }
+}
+
+fn IngestState.drop_retries(mut s: IngestState, is_dropped: (LocalRetry) -> bool) {
+    let dropped: Vec<u64> = [retry.operation for retry in s.retries if is_dropped(retry)]
+    s.retries.retain { retry => !dropped.contains(retry.operation) }
+    s.operations.retain { op => !dropped.contains(op.id) }
+}
+
+fn IngestState.is_settled(s: IngestState) -> bool { s.operations.is_empty() && s.worker is .Idle }
+
+fn IngestState.is_busy(s: IngestState) -> bool {
+    s.is_paused() || !s.is_settled() || !s.downloads.is_empty()
+}
+
+fn IngestState.downloading_track(s: IngestState) -> Option<str> {
+    match s.worker {
+        .Downloading { track_id, .. } => .Some(track_id.clone()),
+        .Idle | .Resting => .None,
+    }
+}
+
+/// Whether the track was added: not while paused, and not twice.
+fn IngestState.queue_download(mut s: IngestState, track_id: str, url: str) -> bool {
+    if s.is_paused() || s.downloading_track() == .Some(track_id.clone()) { return false }
+    if std.slice.any(s.downloads, { waiting => waiting.track_id == track_id }) { return false }
+    s.downloads.push(Download { track_id: track_id.clone(), url: url.clone() })
+    true
+}
+
+/// Also what lets the worker go idle: it does so in the same step that finds nothing to do.
+fn IngestState.take_download(mut s: IngestState) -> Option<Download> {
+    s.worker = .Idle
+    if s.downloads.is_empty() { return .None }
+    let .Some(operation) = s.begin(.Some(s.downloads[0].track_id.clone())) else { return .None }
+    let next = s.downloads.remove(0) catch { std.NotFound { .. } => return .None }
+    s.worker = .Downloading { track_id: next.track_id.clone(), operation }
+    .Some(next)
+}
+
+/// Whether the download that just ended had been cancelled.
+fn IngestState.finish_download(mut s: IngestState) -> bool {
+    let operation = match s.worker {
+        .Downloading { operation, .. } => operation,
+        .Idle | .Resting => return false,
+    }
+    let cancelled = s.is_cancelled(operation)
+    s.end(operation)
+    s.worker = .Resting
+    cancelled
+}
+
+fn IngestState.is_download_cancelled(s: IngestState) -> bool {
+    match s.worker {
+        .Downloading { operation, .. } => s.is_cancelled(operation),
+        .Idle | .Resting => false,
+    }
+}
+
+/// The track being downloaded, then the queue.
+fn IngestState.download_order(s: IngestState) -> Vec<str> {
+    let order: Vec<str> = []
+    if s.downloading_track() is .Some(id) { order.push(id) }
+    for waiting in s.downloads {
+        if order.is_empty() || order[0] != waiting.track_id { order.push(waiting.track_id.clone()) }
+    }
+    order
+}
+
+fn IngestState.queue_retry(mut s: IngestState, track_id: str, source_uri: str) -> bool {
+    let .Some(operation) = s.begin(.Some(track_id.clone())) else { return false }
+    s.retries.push(LocalRetry { track_id: track_id.clone(), source_uri: source_uri.clone(), operation })
+    true
+}
+
+fn IngestState.take_retry(mut s: IngestState) -> Option<LocalRetry> {
+    if s.is_paused() || s.retries.is_empty() { return .None }
+    (try s.retries.remove(0)).ok()
+}
+
+/// Where `operation` stands in the metadata line, which it joins if there is room.
+fn IngestState.metadata_turn(mut s: IngestState, operation: u64) -> MetadataTurn {
+    let place = s.metadata_line.find_index { id => id == operation } ?? s.metadata_line.len()
+    if place == s.metadata_line.len() {
+        if place >= MAX_CONCURRENT_METADATA + MAX_METADATA_QUEUE_DEPTH { return .LineIsFull }
+        s.metadata_line.push(operation)
+    }
+    if place < MAX_CONCURRENT_METADATA { .Now } else { .Later }
+}
+
+fn IngestState.leave_metadata_line(mut s: IngestState, operation: u64) { s.metadata_line.retain { id => id != operation } }
+
+fn IngestState.may_use_cookies(mut s: IngestState, written: std.time.Timestamp, now: u64) -> bool {
+    if s.cookies.written != .Some(written) {
+        s.cookies = CookieStatus { failed_at: .None, written: .Some(written) }
+        return true
+    }
+    match s.cookies.failed_at {
+        .Some(at) => now - at > COOKIE_COOLDOWN_NS,
+        .None => true,
+    }
+}

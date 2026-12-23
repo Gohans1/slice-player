@@ -1,0 +1,8 @@
+/// What the interface asks of the engine and what it gets back (`namespace engine_api`): one
+/// `Request` for every operation of the old HTTP API, answered by a `Reply` or refused with an
+/// `Error`. The `engine` package carries them out.
+Package {
+    name: "engine_api"
+    caps: []
+    deps: [Dep { name: "api" }]
+}

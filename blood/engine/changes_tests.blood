@@ -1,0 +1,58 @@
+namespace engine
+
+test "while a backup replaces the library only the settings can be used" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Program, winsqlite.Open(":memory:", .{}), ingest.Ingest.Memory(ingest.IngestConfig { paths: ingest.LibraryPaths.of(temp.path(), "") }), Settings.File(path_in(temp.path(), "settings.json")) } {
+            fill_library(1)?
+            assert ingest.BackupLock.begin_restore()
+            for request in [
+                engine_api.Request.ListTracks, .GetHome, .DeleteTrack("t1"), .CreatePlaylist { name: "x" }, .IngestLocal(["C:/x.mp3"]),
+                .UploadTracks([]),
+            ] {
+                assert refusal(request) == .Some(.Restoring)
+            }
+            assert refusal(.ExportLibrary(path_in(temp.path(), "backup.tar.gz"))) is .Some(.LibraryBusy(_))
+            assert refusal(.RestoreLibrary(engine_api.PickedFile { name: "x", size: 1, source: "x" })) is .Some(.LibraryBusy(_))
+            assert run(.GetSettings)? is .Settings(_)
+
+            ingest.BackupLock.finish()
+            assert run(.DeleteTrack("t1"))? is .Done
+        }
+    }
+}
+
+test "a restore that is getting ready refuses changes and waits for one under way" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Program, winsqlite.Open(":memory:", .{}), ingest.Ingest.Memory(ingest.IngestConfig { paths: ingest.LibraryPaths.of(temp.path(), "") }), Settings.File(path_in(temp.path(), "settings.json")) } {
+            fill_library(1)?
+            begin_change()?
+
+            ingest.LibraryWriters.pause()
+            assert refusal(.DeleteTrack("t1")) == .Some(.Restoring)
+            assert run(.GetTrack("t1"))? is .Track(_)
+            let drained = std.sync.Atomic.new(false)
+            let too_early = scope {
+                let restore = fork { drain_and_note(drained) }
+                std.sys.Clock.sleep(std.time.seconds(1))
+                let is_drained = drained.load(.SeqCst)
+                Changes.end()
+                std.tasks.Task.join_ok(move restore)
+                is_drained
+            }
+            assert !too_early
+            assert drained.load(.SeqCst)
+
+            ingest.LibraryWriters.resume()
+            assert run(.DeleteTrack("t1"))? is .Done
+        }
+    }
+}
+
+priv fn drain_and_note(drained: std.sync.Atomic<bool>) needs { ingest.LibraryWriters } {
+    ingest.LibraryWriters.drain_requests()
+    drained.store(true, .SeqCst)
+}

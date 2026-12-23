@@ -1,0 +1,120 @@
+namespace engine
+
+test "songs added to a sub-playlist also change its parent, and a mix shows its sources" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Program, winsqlite.Open(":memory:", .{}), ingest.Ingest.Memory(ingest.IngestConfig { paths: ingest.LibraryPaths.of(temp.path(), "") }), Settings.File(path_in(temp.path(), "settings.json")) } {
+            fill_library(3)?
+            let parent = playlist_of(.CreatePlaylist { name: " Parent\t", parent_id: .Some(" ") })?
+            assert parent.name == "Parent"
+            assert parent.parent_id is .None
+            let child = playlist_of(.CreatePlaylist { name: "Child", parent_id: .Some(parent.id.clone()) })?.id
+            let other = playlist_of(.CreatePlaylist { name: "Other" })?.id
+            let mix = playlist_of(.CreateMix { name: "Mix", source_ids: [other.clone(), parent.id.clone()] })?.id
+            assert Announced.announced() == ["playlist created Parent", "playlist created Child", "playlist created Other", "playlist created Mix"]
+
+            let .ItemsAdded(added) = run(.AddPlaylistItems { playlist_id: child.clone(), items: [
+                api.BatchPlaylistItemInput { track_id: " t1 ", segment_id: .Some("") },
+                api.BatchPlaylistItemInput { track_id: " " },
+                api.BatchPlaylistItemInput { track_id: "gone" },
+                api.BatchPlaylistItemInput { track_id: "t2" },
+            ] })? else { fail Unexpected { what: "no items" } }
+            assert added.count == 2
+            assert Announced.announced() == ["items changed $child", "items changed ${parent.id}"]
+            let _ = add_item(other, "t3", .None)?
+
+            assert items_of(child)? == ["t1", "t2"]
+            assert items_of(mix)? == ["t3", "t1", "t2"]
+        }
+    }
+}
+
+test "what a playlist can't hold is refused with the reason" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Program, winsqlite.Open(":memory:", .{}), ingest.Ingest.Memory(ingest.IngestConfig { paths: ingest.LibraryPaths.of(temp.path(), "") }), Settings.File(path_in(temp.path(), "settings.json")) } {
+            fill_library(2)?
+            let one = playlist_of(.CreatePlaylist { name: "One" })?.id
+            let two = playlist_of(.CreatePlaylist { name: "Two", parent_id: .Some(one.clone()) })?.id
+            let of_t2 = segment_of(.CreateSegment { track_id: "t2", name: "x", start_time: 1.0, end_time: 5.0 })?.id
+            let _ = Announced.announced()
+
+            assert refusal(.CreatePlaylist { name: " " }) == .Some(.Invalid("Tên danh sách phát không được để trống"))
+            assert refusal(.CreatePlaylist { name: "Three", parent_id: .Some(two) }) == .Some(.Invalid("Invalid parent_id: cannot nest beyond 1 level"))
+            assert refusal(.CreateMix { name: "Mix", source_ids: [one.clone(), one.clone()] })
+                == .Some(.Invalid("A mix playlist needs at least 2 different source playlists"))
+            assert refusal(.RenamePlaylist { id: "gone", name: "x" }) == .Some(.NotFound("Playlist không tồn tại"))
+            assert refusal(.SetPlaylistCover { id: one.clone(), track_id: .Some("t1") }) == .Some(.Invalid("Track is not in this playlist"))
+            assert refusal(.AddPlaylistItem { playlist_id: one.clone(), item: api.BatchPlaylistItemInput { track_id: "gone" } })
+                == .Some(.NotFound("Bài hát không tồn tại"))
+            assert refusal(.AddPlaylistItem { playlist_id: one.clone(), item: api.BatchPlaylistItemInput { track_id: "t1", segment_id: .Some(of_t2) } })
+                == .Some(.Invalid("Lát cắt không tồn tại hoặc không thuộc bài hát này"))
+            assert Announced.announced().is_empty()
+        }
+    }
+}
+
+test "the items of a playlist are put in a new order only if all of them are named once" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Program, winsqlite.Open(":memory:", .{}), ingest.Ingest.Memory(ingest.IngestConfig { paths: ingest.LibraryPaths.of(temp.path(), "") }), Settings.File(path_in(temp.path(), "settings.json")) } {
+            fill_library(2)?
+            let list = playlist_of(.CreatePlaylist { name: "List" })?.id
+            let first = add_item(list, "t1", .None)?.id
+            let second = add_item(list, "t2", .None)?.id
+            assert items_of(list)? == ["t2", "t1"]
+
+            assert run(.ReorderPlaylist { playlist_id: list.clone(), item_ids: [first.clone(), second.clone()] })? is .Done
+            assert items_of(list)? == ["t1", "t2"]
+            assert refusal(.ReorderPlaylist { playlist_id: list.clone(), item_ids: [first.clone(), first.clone()] })
+                == .Some(.Invalid("itemIds không được chứa ID trùng lặp"))
+            assert refusal(.ReorderPlaylist { playlist_id: list.clone(), item_ids: [first.clone()] })
+                == .Some(.Invalid("Không thể cập nhật thứ tự mục hoặc danh sách ID không hợp lệ"))
+            assert items_of(list)? == ["t1", "t2"]
+        }
+    }
+}
+
+test "a deleted playlist takes its sub-playlists along unless they are to be kept" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Program, winsqlite.Open(":memory:", .{}), ingest.Ingest.Memory(ingest.IngestConfig { paths: ingest.LibraryPaths.of(temp.path(), "") }), Settings.File(path_in(temp.path(), "settings.json")) } {
+            store.migrate()?
+            let kept_parent = playlist_of(.CreatePlaylist { name: "A" })?.id
+            let _ = playlist_of(.CreatePlaylist { name: "Kept", parent_id: .Some(kept_parent.clone()) })?
+            let parent = playlist_of(.CreatePlaylist { name: "B" })?.id
+            let child = playlist_of(.CreatePlaylist { name: "Lost", parent_id: .Some(parent.clone()) })?.id
+            let _ = Announced.announced()
+
+            let _ = run(.DeletePlaylist { id: kept_parent.clone(), keep_children: true })?
+            assert Announced.announced() == ["playlist deleted $kept_parent", "playlist updated Kept"]
+            let _ = run(.DeletePlaylist { id: parent.clone(), keep_children: false })?
+            assert Announced.announced() == ["playlist deleted $parent", "playlist deleted $child"]
+
+            let .Playlists(left) = run(.ListPlaylists)? else { fail Unexpected { what: "no playlists" } }
+            assert [playlist.name.clone() for playlist in left] == ["Kept"]
+        }
+    }
+}
+
+test "a listen shows on Home, unless its track is gone" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Program, winsqlite.Open(":memory:", .{}), ingest.Ingest.Memory(ingest.IngestConfig { paths: ingest.LibraryPaths.of(temp.path(), "") }), Settings.File(path_in(temp.path(), "settings.json")) } {
+            fill_library(1)?
+            let list = playlist_of(.CreatePlaylist { name: "List" })?.id
+
+            let _ = run(.RecordPlay(api.PlayRecord { track_id: "t1", segment_id: .None, source: .Playlist(list), via_home: false }))?
+
+            let .Home(home) = run(.GetHome)? else { fail Unexpected { what: "no home" } }
+            assert home.heavy_rotation == [api.HeavyRotationItem { track_id: "t1", plays: 1 }]
+            assert refusal(.RecordPlay(api.PlayRecord { track_id: "gone", segment_id: .None, source: .Mixed, via_home: false }))
+                == .Some(.NotFound("Track not found"))
+        }
+    }
+}

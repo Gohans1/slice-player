@@ -1,0 +1,41 @@
+namespace playback
+
+priv fn is_near(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.000001 }
+
+test "volume follows the perceptual curve and survives nonsense" {
+    assert is_near(output_gain(0.5, 1.0), 0.25)
+    assert is_near(output_gain(0.5, 0.5), 0.0625)
+    assert volume_to_gain(7.0) == 1.0
+    assert volume_to_gain(-1.0) == 0.0
+    assert volume_to_gain(std.f64.NAN) == 0.25
+    assert safe_sound_check_gain(0.0) == 1.0
+    assert safe_sound_check_gain(1.9) == 1.9
+}
+
+test "a crossfade keeps the summed power even" {
+    for step in 0..=10 {
+        let progress = step.to_f64() / 10.0
+        let rising = crossfade_in(progress)
+        let falling = crossfade_out(progress)
+        assert is_near(rising * rising + falling * falling, 1.0)
+    }
+    assert is_near(crossfade_in(0.0), 0.0)
+    assert is_near(crossfade_out(1.0), 0.0)
+}
+
+test "songs cross for at most half of a short slice" {
+    assert crossfade_start(Slice { start: 10.0, end: 70.0 }, 5.0) == .Some(65.0)
+    assert crossfade_start(Slice { start: 0.0, end: 4.0 }, 5.0) == .Some(2.0)
+    assert crossfade_start(Slice { start: 0.0, end: 60.0 }, 0.0) is .None
+    assert crossfade_start(Slice { start: 0.0, end: 60.0 }, std.f64.NAN) is .None
+    assert crossfade_start(Slice { start: 9.0, end: 3.0 }, 5.0) is .None
+}
+
+test "a seek stays inside the slice" {
+    let slice = Slice { start: 10.0, end: 20.0 }
+    assert seek_target(slice, 12.5) == .Some(12.5)
+    assert seek_target(slice, 3.0) == .Some(10.0)
+    assert seek_target(slice, 99.0) == .Some(20.0)
+    assert seek_target(slice, -1.0) is .None
+    assert seek_target(slice, std.f64.NAN) is .None
+}

@@ -1,0 +1,40 @@
+/// The library as the engine last told it.
+namespace client
+
+/// Tracks newest first, slices newest first, and where to find each by its id.
+pub struct Library {
+    pub tracks: Vec<api.Track> = [],
+    pub segments: Vec<api.Segment> = [],
+    priv track_at: Map<str, u64> = Map.new(),
+    priv segment_at: Map<str, u64> = Map.new(),
+}
+
+pub fn Library.track(library: Library, id: str) -> Option<view api.Track> {
+    let at = library.track_at.lookup(id) ?? return .None
+    library.tracks.get_view(at)
+}
+
+pub fn Library.segment(library: Library, id: str) -> Option<view api.Segment> {
+    let at = library.segment_at.lookup(id) ?? return .None
+    library.segments.get_view(at)
+}
+
+priv fn set_tracks(mut library: Library, move tracks: Vec<api.Track>) {
+    library.track_at = Map.with_capacity(tracks.len())
+    for i in 0..tracks.len() { library.track_at.insert(tracks[i].id.clone(), i) }
+    library.tracks = tracks
+}
+
+priv fn set_segments(mut library: Library, move segments: Vec<api.Segment>) {
+    library.segment_at = Map.with_capacity(segments.len())
+    for i in 0..segments.len() { library.segment_at.insert(segments[i].id.clone(), i) }
+    library.segments = segments
+}
+
+priv fn is_playable(track: api.Track) -> bool { track.status == .Ready && track.duration > 0.0 }
+
+/// The track when it can play.
+priv fn playable(library: Library, id: str) -> Option<view api.Track> {
+    let track = library.track(id) ?? return .None
+    if is_playable(track) { .Some(track) } else { .None }
+}

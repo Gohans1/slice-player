@@ -1,0 +1,113 @@
+/// Bindings to COM, Media Foundation and WASAPI. A COM interface is held as its address; a method is
+/// called through its slot in the interface's table, so no C source is needed.
+namespace audio_out
+
+@repr(C) @derive(Copy, Eq)
+priv struct Guid { priv lo: u64, priv hi: u64 }
+
+/// The layout Windows gives `XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX`; `rest` is its last 16 digits.
+priv fn guid(a: u32, b: u16, c: u16, rest: u64) -> Guid {
+    Guid { lo: a.to_u64() | (b.to_u64() << 32) | (c.to_u64() << 48), hi: rest.swap_bytes() }
+}
+
+/// `MFT_OUTPUT_DATA_BUFFER`.
+@repr(C) @derive(Copy)
+priv struct MftOutput { priv stream: u32, priv pad: u32 = 0, priv sample: u64, priv status: u64 = 0, priv events: u64 = 0 }
+
+/// `MFT_OUTPUT_STREAM_INFO`.
+@repr(C) @derive(Copy)
+priv struct MftOutputInfo { priv flags: u32, priv size: u32, priv alignment: u32 }
+
+/// `WAVEFORMATEX`.
+@repr(C) @derive(Copy)
+priv struct WaveFormat {
+    priv tag: u16
+    priv channels: u16
+    priv rate: u32
+    priv bytes_per_second: u32
+    priv bytes_per_frame: u16
+    priv bits: u16
+    priv extra: u16 = 0
+}
+
+/// Every op is package-private: other packages only pass the service on. `shareable` holds because the
+/// roles join COM's multithreaded apartment and each interface stays with the role that opened it.
+pub shareable extern service Win {
+    priv fn co_initialize(reserved: u64, model: u32) -> i32 = "CoInitializeEx";
+    priv fn co_uninitialize() = "CoUninitialize";
+    priv fn co_create(class: Guid, outer: u64, context: u32, iid: Guid, mut out: u64) -> i32 = "CoCreateInstance";
+    priv fn co_free(p: u64) = "CoTaskMemFree";
+    priv fn mf_startup(version: u32, flags: u32) -> i32 = "MFStartup";
+    priv fn mf_shutdown() -> i32 = "MFShutdown";
+    priv fn mf_media_type(mut out: u64) -> i32 = "MFCreateMediaType";
+    priv fn mf_sample(mut out: u64) -> i32 = "MFCreateSample";
+    priv fn mf_memory_buffer(size: u32, mut out: u64) -> i32 = "MFCreateMemoryBuffer";
+    priv fn create_event(attributes: u64, manual: i32, initial: i32, name: u64) -> u64 = "CreateEventW";
+    priv fn set_event(h: u64) -> i32 = "SetEvent";
+    priv fn close_handle(h: u64) -> i32 = "CloseHandle";
+    priv fn wait(h: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    priv fn mmcss_enter(@ptr task: [u16], mut index: u32) -> u64 = "AvSetMmThreadCharacteristicsW";
+    priv fn mmcss_leave(h: u64) -> i32 = "AvRevertMmThreadCharacteristics";
+    priv fn copy_in(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy";
+    priv fn copy_out(@ptr mut dst: [f32], src: u64, n: u64) -> u64 = "memcpy";
+    priv fn copy_frames(dst: u64, @ptr src: [f32], n: u64) -> u64 = "memcpy";
+    priv fn copy_units(@ptr mut dst: [u16], src: u64, n: u64) -> u64 = "memcpy";
+    priv fn length(text: u64) -> i32 = "lstrlenW";
+    priv fn peek_u64(mut out: u64, src: u64, n: u64) -> u64 = "memcpy";
+
+    @indirect priv fn call(f: u64, this: u64) -> i32;
+    @indirect priv fn call_u32(f: u64, this: u64, a: u32) -> i32;
+    @indirect priv fn call_u32_u32(f: u64, this: u64, a: u32, b: u32) -> i32;
+    @indirect priv fn call_u32_u64(f: u64, this: u64, a: u32, b: u64) -> i32;
+    @indirect priv fn call_u64(f: u64, this: u64, a: u64) -> i32;
+    @indirect priv fn call_u32_u64_u32(f: u64, this: u64, a: u32, b: u64, c: u32) -> i32;
+    @indirect priv fn get_u32(f: u64, this: u64, mut out: u32) -> i32;
+    @indirect priv fn get_u64(f: u64, this: u64, mut out: u64) -> i32;
+    @indirect priv fn get_u64_at(f: u64, this: u64, a: u32, mut out: u64) -> i32;
+    @indirect priv fn get_u64_at2(f: u64, this: u64, a: u32, b: u32, mut out: u64) -> i32;
+    @indirect priv fn get_service(f: u64, this: u64, iid: Guid, mut out: u64) -> i32;
+    @indirect priv fn set_guid(f: u64, this: u64, key: Guid, value: Guid) -> i32;
+    @indirect priv fn set_u32(f: u64, this: u64, key: Guid, value: u32) -> i32;
+    @indirect priv fn set_blob(f: u64, this: u64, key: Guid, @ptr value: [u8], size: u32) -> i32;
+    @indirect priv fn get_guid(f: u64, this: u64, key: Guid, mut out: Guid) -> i32;
+    @indirect priv fn get_key_u32(f: u64, this: u64, key: Guid, mut out: u32) -> i32;
+    @indirect priv fn lock_buffer(f: u64, this: u64, mut data: u64, max: u64, mut size: u32) -> i32;
+    @indirect priv fn output_info(f: u64, this: u64, stream: u32, mut out: MftOutputInfo) -> i32;
+    @indirect priv fn process_output(f: u64, this: u64, flags: u32, count: u32, mut out: MftOutput, mut status: u32) -> i32;
+    @indirect priv fn activate(f: u64, this: u64, iid: Guid, context: u32, params: u64, mut out: u64) -> i32;
+    @indirect priv fn initialize(f: u64, this: u64, mode: u32, flags: u32, buffer: i64, period: i64, format: WaveFormat, session: u64) -> i32;
+}
+
+/// What a Windows call answered when it didn't succeed.
+@derive(Copy, Eq, Show)
+priv struct WinError { priv code: u32 }
+
+priv fn succeed(result: i32) fails { WinError } {
+    if result < 0 { fail WinError { code: result.to_u32() } }
+}
+
+/// The function in slot `index` of the interface at `this`.
+priv fn method(this: u64, index: u64) -> u64 needs { Win } { read_u64(read_u64(this) + index * 8) }
+
+/// The word at address `at`, which must be readable memory that Windows handed out.
+priv fn read_u64(at: u64) -> u64 needs { Win } {
+    let word = 0u64
+    let _ = Win.peek_u64(mut word, at, 8)
+    word
+}
+
+/// `IUnknown.Release`. A zero address is an interface that was never opened.
+priv fn com_release(this: u64) needs { Win } {
+    if this == 0 { return }
+    let _ = Win.call(method(this, 2), this)
+}
+
+/// Readies the calling thread for COM, and Media Foundation with it, for as long as `work` runs. A
+/// thread that already lives in an apartment of its own stays there.
+priv fn with_com(work: || -> () from { work }) needs { Win } {
+    let is_entered = Win.co_initialize(0, 0) >= 0
+    let is_started = Win.mf_startup(MF_VERSION, MF_LITE) >= 0
+    work()
+    if is_started { let _ = Win.mf_shutdown() }
+    if is_entered { Win.co_uninitialize() }
+}

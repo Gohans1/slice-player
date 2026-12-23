@@ -1,0 +1,57 @@
+namespace audio_out
+
+/// A second of a 997 Hz sine at half scale, converted, and what of it isn't that sine any more, in dB:
+/// THD+N. The left channel is measured, the right one carries silence.
+priv fn sine_error(from: u32, to: u32) -> f64 {
+    let turn = 2.0 * std.f64.PI * 997.0
+    let lead = seek_frame(LEAD_SECONDS, from)
+    let pcm: Vec<f32> = []
+    for i in 0..lead + from.to_u64() * 2 {
+        pcm.push((0.5 * std.f64.sin(turn * (i.to_f64() - lead.to_f64()) / from.to_f64())).to_f32())
+        pcm.push(0.0)
+    }
+    let out: Vec<f32> = []
+    let c = converter_new(from, to)
+    // Packets of an awkward size: where one ends must not be heard.
+    let at = 0u64
+    while at < pcm.len() {
+        let end = std.num.min(at + 2 * 1153, pcm.len())
+        converter_push(mut c, pcm[at..end], 2, mut out)
+        at = end
+    }
+    converter_finish(mut c, mut out)
+    assert out.len() == to.to_u64() * 4
+    let noise = 0.0f64
+    for i in 0..to.to_u64() {
+        let error = out[i * 2].to_f64() - 0.5 * std.f64.sin(turn * i.to_f64() / to.to_f64())
+        noise += error * error
+        assert out[i * 2 + 1] == 0.0
+    }
+    10.0 * std.f64.log10(noise / to.to_f64() / 0.125)
+}
+
+test "resampling adds less than a 16-bit file's own noise, from the first frame on" {
+    // Measured against the ideal sine, so a gain or a delay would count too.
+    assert sine_error(44_100, 48_000) < -100.0
+    assert sine_error(48_000, 44_100) < -100.0
+    assert sine_error(96_000, 48_000) < -100.0
+    assert sine_error(48_000, 48_000) < -100.0
+}
+
+test "one channel is heard on both sides" {
+    let out: Vec<f32> = []
+    let c = converter_new(48_000, 48_000)
+    converter_push(mut c, Vec.filled(4800, 0.25f32), 1, mut out)
+    assert out.len() == (4800 - 1920) * 2
+    assert out[0] == 0.25 && out[1] == 0.25
+}
+
+test "samples that aren't numbers are silence, and the ones after them are heard" {
+    for from in [48_000u32, 44_100] {
+        let out: Vec<f32> = []
+        let c = converter_new(from, 48_000)
+        for x in [std.f32.NAN, std.f32.INFINITY, 0.25f32] { converter_push(mut c, Vec.filled(9600, x), 1, mut out) }
+        for x in out { assert x.abs() < 0.5 }
+        assert (out[out.len() - 1] - 0.25).abs() < 0.001
+    }
+}

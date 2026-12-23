@@ -1,0 +1,19 @@
+namespace ingest
+
+test "a gzip stream written in pieces is one member that holds all of them" {
+    let first = Vec.filled(200_000, 7u8)
+    let out: Vec<u8> = []
+    let writer = GzipWriter.start(mut out)
+    writer.write(first, mut out)
+    writer.write(b"", mut out)
+    writer.write(b"end", mut out)
+    writer.finish(mut out)
+
+    let decoder = std.compress.gzip.Decoder.new()
+    let content: Vec<u8> = []
+    let _ = decoder.push_bounded(out, 0, mut content)?
+    let _ = decoder.finish(mut content)?
+    assert decoder.members() == 1
+    assert content.len() == 200_003
+    assert content[199_997..200_003] == b"\x07\x07\x07end"
+}

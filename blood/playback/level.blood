@@ -1,0 +1,41 @@
+/// How loud: the volume curve, the crossfade curve, and the short fades that keep every cut from
+/// clicking.
+namespace playback
+
+/// A volume setting as a player uses it. What isn't a number counts as half.
+pub fn safe_volume(volume: f64) -> f64 { if std.f64.is_finite(volume) { std.num.clamp(volume, 0.0, 1.0) } else { 0.5 } }
+
+/// The perceptual volume curve: the setting, squared.
+pub fn volume_to_gain(volume: f64) -> f64 {
+    let safe = safe_volume(volume)
+    safe * safe
+}
+
+/// A song's own level and the master level, each on the perceptual curve.
+pub fn output_gain(track_volume: f64, master_volume: f64) -> f64 { volume_to_gain(track_volume) * volume_to_gain(master_volume) }
+
+/// Sound Check's gain as a player uses it: what isn't a gain changes nothing.
+pub fn safe_sound_check_gain(gain: f64) -> f64 { if std.f64.is_finite(gain) && gain > 0.0 { gain } else { 1.0 } }
+
+/// The next song's gain, `progress` (0 to 1) into a crossfade. With [[crossfade_out]] it keeps the
+/// summed power even, with no dip halfway as straight lines have (Boris Smus, Web Audio API, ch. 3).
+pub fn crossfade_in(progress: f64) -> f64 { std.f64.sin(progress * (std.f64.PI / 2.0)) }
+
+pub fn crossfade_out(progress: f64) -> f64 { std.f64.cos(progress * (std.f64.PI / 2.0)) }
+
+/// What a fade-out ends on: silent, without the click of a sample that jumps to zero.
+pub const SILENT_GAIN: f64 = 0.0001
+
+/// The fade that starts or resumes a song.
+pub const FADE_IN_MS: u64 = 15
+/// The fade that cuts off a song for another one.
+pub const CUT_FADE_MS: u64 = 15
+/// The fade of a pause; the song runs on for [[PAUSE_MS]], so all of it is heard.
+pub const PAUSE_FADE_MS: u64 = 12
+pub const PAUSE_MS: u64 = 15
+/// The fade before a seek jumps; [[FADE_IN_MS]] follows.
+pub const SEEK_FADE_MS: u64 = 10
+/// The fade that takes a slice to its end.
+pub const END_FADE_MS: u64 = 60
+/// The fade of a song crossing out when a pause or a seek comes in between.
+pub const CROSS_CUT_MS: u64 = 12

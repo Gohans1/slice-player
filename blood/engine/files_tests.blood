@@ -1,0 +1,134 @@
+namespace engine
+
+priv fn picked(path: str) -> engine_api.PickedFile {
+    engine_api.PickedFile { name: media.get_cross_platform_basename(path), size: 0, source: path.clone() }
+}
+
+@timeout(ms: 600_000)
+test "uploaded files become tracks, and the ones that aren't songs are only counted" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let paths = ingest.LibraryPaths.of(path_in(temp.path(), "data"), "")
+        provide { Program, winsqlite.Open(":memory:", .{}), ingest.Ingest.Memory(ingest.IngestConfig { paths: paths.clone() }), Settings.File(path_in(temp.path(), "settings.json")) } {
+            store.migrate()?
+            std.sys.Fs.make_dir_all(paths.audio_dir)?
+            std.sys.Fs.make_dir_all(paths.thumbs_dir)?
+            let song = path_in(temp.path(), "Bài hát.wav")
+            let program = path_in(temp.path(), "program.exe")
+            tone(song, 0.5)?
+            std.sys.write_text(program, "MZ")?
+
+            let .Ingested(result) = run(.UploadTracks([picked(song), picked(program)]))? else { fail Unexpected { what: "nothing ingested" } }
+
+            assert result.message == .Some("Đã nạp thành công 1/2 bài hát. (1 bài lỗi)")
+            let track = (result.tracks ?? [])[0]
+            assert track.title == "Bài hát"
+            assert track.status == .Ready
+            let .File(audio) = run(.LocateAudio(track.id.clone()))? else { fail Unexpected { what: "no file" } }
+            assert audio.mime_type == "audio/wav"
+            assert std.sys.Fs.read(audio.path)? == std.sys.Fs.read(song)?
+
+            assert refusal(.UploadTracks([picked(program)])) is .Some(.IngestFailed(_))
+            assert refusal(.UploadTracks([])) == .Some(.Invalid("Không tìm thấy file tải lên"))
+            let too_many: Vec<engine_api.PickedFile> = [picked(program) for _ in 0..engine_api.MAX_UPLOAD_FILES + 1]
+            assert refusal(.UploadTracks(too_many)) == .Some(.Invalid("Chỉ được tải lên tối đa 20 file mỗi lần"))
+        }
+    }
+}
+
+test "local paths are all checked before any of them is opened" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Program, winsqlite.Open(":memory:", .{}), ingest.Ingest.Memory(ingest.IngestConfig { paths: ingest.LibraryPaths.of(temp.path(), "") }), Settings.File(path_in(temp.path(), "settings.json")) } {
+            store.migrate()?
+            let missing = path_in(temp.path(), "missing.mp3")
+
+            assert refusal(.IngestLocal([" ", "\"\""])) == .Some(.Invalid("Missing file path"))
+            assert refusal(.IngestLocal(["C:/$i.mp3" for i in 0..engine_api.MAX_LOCAL_PATHS + 1]))
+                == .Some(.Invalid("Chỉ được nạp tối đa 50 đường dẫn mỗi lần"))
+            let .Some(.IngestFailed(network)) = refusal(.IngestLocal([missing.clone(), "\\\\evil-server\\share\\x.mp3"])) else {
+                fail Unexpected { what: "a network path was taken" }
+            }
+            assert network.contains("UNC")
+            assert refusal(.IngestLocal([missing.clone(), "\"$missing\""]))
+                == .Some(.IngestFailed("Không thể nạp bài hát nào: missing.mp3: File hoặc thư mục không tồn tại"))
+        }
+    }
+}
+
+@timeout(ms: 600_000)
+test "a backup brings the library back as it was" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let folder = DataFolder.open(path_in(temp.path(), "data"))?
+        defer folder.close()
+        let paths = folder.paths.clone()
+        let backup = path_in(temp.path(), "backup.tar.gz")
+        provide { Program, winsqlite.Open(paths.db_path, .{}), ingest.Ingest.Memory(ingest.IngestConfig { paths: paths.clone() }), Settings.File(folder.settings_path) } {
+            fill_library(1)?
+            let song = path_in(paths.audio_dir, "song.opus")
+            std.sys.write_text(song, "audio")?
+            add_song("song", .Some(song.clone()))?
+            let _ = run(.CreatePlaylist { name: "Kept" })?
+
+            assert run(.ExportLibrary(backup.clone()))? is .Done
+            assert !std.sys.Fs.exists("$backup.partial")?
+            let _ = run(.DeleteTrack("song"))?
+            let _ = run(.CreatePlaylist { name: "Made later" })?
+            assert !std.sys.Fs.exists(song)?
+            let _ = Announced.announced()
+
+            assert run(.RestoreLibrary(picked(backup)))? is .Restored(_)
+
+            assert Announced.announced().contains("library restored")
+            assert text_in(song)? == "audio"
+            let .Playlists(playlists) = run(.ListPlaylists)? else { fail Unexpected { what: "no playlists" } }
+            assert [playlist.name.clone() for playlist in playlists] == ["Kept"]
+            // Everything works again: neither the gate nor the measuring stayed shut.
+            assert run(.DeleteTrack("t1"))? is .Done
+            assert Loudness.begin() is .Some(_)
+        }
+    }
+}
+
+test "a file that is no backup leaves the library alone" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let paths = ingest.LibraryPaths.of(temp.path(), path_in(temp.path(), "music.db"))
+        provide { Program, winsqlite.Open(paths.db_path, .{}), ingest.Ingest.Memory(ingest.IngestConfig { paths: paths.clone() }), Settings.File(path_in(temp.path(), "settings.json")) } {
+            fill_library(1)?
+            let empty = path_in(temp.path(), "empty.tar.gz")
+            let other = path_in(temp.path(), "other.tar.gz")
+            std.sys.write_text(empty, "")?
+            std.sys.write_text(other, "no archive at all ".repeat(20))?
+
+            for path in [empty, path_in(temp.path(), "missing.tar.gz")] {
+                assert refusal(.RestoreLibrary(picked(path))) == .Some(.Invalid(EMPTY_BACKUP))
+            }
+            assert refusal(.RestoreLibrary(picked(other))) is .Some(.Invalid(_))
+            assert run(.DeleteTrack("t1"))? is .Done
+        }
+    }
+}
+
+test "a backup that can't be written says so and leaves nothing behind" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let paths = ingest.LibraryPaths.of(temp.path(), path_in(temp.path(), "music.db"))
+        provide { Program, winsqlite.Open(paths.db_path, .{}), ingest.Ingest.Memory(ingest.IngestConfig { paths: paths.clone() }), Settings.File(path_in(temp.path(), "settings.json")) } {
+            fill_library(1)?
+            // A folder where the backup should go.
+            let destination = path_in(temp.path(), "backup.tar.gz")
+            std.sys.Fs.make_dir_all(path_in(destination, "x"))?
+
+            assert refusal(.ExportLibrary(destination.clone())) is .Some(.Internal(_))
+            assert !std.sys.Fs.exists("$destination.partial")?
+            assert refusal(.ExportLibrary(path_in(temp.path(), "again.tar.gz"))) is .None
+        }
+    }
+}

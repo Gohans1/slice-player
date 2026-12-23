@@ -1,0 +1,157 @@
+/// The ingest state shared by every thread of the engine, and the operations around it.
+namespace ingest
+
+pub shareable service Ingest {
+    fn config() -> IngestConfig
+
+    /// Registers something that may write to the library, or refuses with `None` while ingest is
+    /// paused. Whoever got a number calls `end` with it, on every way out.
+    fn begin(track_id: Option<str>) -> Option<u64>
+    fn end(operation: u64)
+    /// Whether the operation has to stop and leave nothing behind.
+    fn is_cancelled(operation: u64) -> bool
+    fn is_ingesting_track(track_id: str) -> bool
+
+    /// Refuses new ingests until `resume`. Pauses nest.
+    fn pause()
+    fn resume()
+    fn is_paused() -> bool
+
+    /// Makes the workers return once they are done with what they are doing. For the shutdown.
+    fn stop_workers()
+
+    priv fn cancel_track(track_id: str)
+    priv fn cancel_all()
+    priv fn is_settled() -> bool
+    priv fn is_queue_busy() -> bool
+
+    priv fn queue_download(track_id: str, url: str) -> bool
+    priv fn wait_for_downloads() -> bool
+    priv fn take_download() -> Option<Download>
+    priv fn finish_download() -> bool
+    priv fn is_download_cancelled() -> bool
+    priv fn download_order() -> Vec<str>
+
+    priv fn queue_retry(track_id: str, source_uri: str) -> bool
+    priv fn wait_for_retries() -> bool
+    priv fn take_retry() -> Option<LocalRetry>
+
+    priv fn metadata_turn(operation: u64) -> MetadataTurn
+    priv fn leave_metadata_line(operation: u64)
+
+    priv fn may_use_cookies(written: std.time.Timestamp, now: u64) -> bool
+    priv fn cookies_failed(now: u64)
+    fn forget_cookie_failure()
+}
+
+/// Wakes a worker, or leaves the note that there is work if it isn't waiting yet.
+priv fn wake(bell: std.sync.Channel<()>) { let _ = bell.try_send(()) }
+
+priv fn wait_for(bell: std.sync.Channel<()>) -> bool { (try bell.recv()).is_ok() }
+
+priv fn drop_bell(move bell: std.sync.Channel<()>) { bell.release() }
+
+/// One per running engine.
+pub layer Ingest.Memory(settings: IngestConfig): Ingest {
+    let state: Shared<Mutex<IngestState>> = Shared.new_mutex(IngestState.new())
+    let downloads: std.sync.Channel<()> = std.sync.Channel.new<()>(1)
+    defer drop_bell(move downloads)
+    let retries: std.sync.Channel<()> = std.sync.Channel.new<()>(1)
+    defer drop_bell(move retries)
+
+    fn config() -> IngestConfig { settings.clone() }
+
+    fn begin(track_id: Option<str>) -> Option<u64> { state.with_mutex { s => s.begin(track_id) } }
+    fn end(operation: u64) { state.with_mutex { s => s.end(operation) } }
+    fn is_cancelled(operation: u64) -> bool { state.with_mutex { s => s.is_cancelled(operation) } }
+    fn is_ingesting_track(track_id: str) -> bool { state.with_mutex { s => s.is_ingesting_track(track_id) } }
+
+    fn pause() { state.with_mutex { s => s.pause_depth += 1 } }
+    fn resume() {
+        state.with_mutex { s => s.pause_depth -= 1 }
+        wake(downloads)
+        wake(retries)
+    }
+    fn is_paused() -> bool { state.with_mutex { s => s.is_paused() } }
+
+    fn stop_workers() {
+        downloads.close()
+        retries.close()
+    }
+
+    fn cancel_track(track_id: str) { state.with_mutex { s => s.cancel_track(track_id) } }
+    fn cancel_all() { state.with_mutex { s => s.cancel_all() } }
+    fn is_settled() -> bool { state.with_mutex { s => s.is_settled() } }
+    fn is_queue_busy() -> bool { state.with_mutex { s => s.is_busy() } }
+
+    fn queue_download(track_id: str, url: str) -> bool {
+        let added = state.with_mutex { s => s.queue_download(track_id, url) }
+        if added { wake(downloads) }
+        added
+    }
+    fn wait_for_downloads() -> bool { wait_for(downloads) }
+    fn take_download() -> Option<Download> { state.with_mutex { s => s.take_download() } }
+    fn finish_download() -> bool { state.with_mutex { s => s.finish_download() } }
+    fn is_download_cancelled() -> bool { state.with_mutex { s => s.is_download_cancelled() } }
+    fn download_order() -> Vec<str> { state.with_mutex { s => s.download_order() } }
+
+    fn queue_retry(track_id: str, source_uri: str) -> bool {
+        let added = state.with_mutex { s => s.queue_retry(track_id, source_uri) }
+        if added { wake(retries) }
+        added
+    }
+    fn wait_for_retries() -> bool { wait_for(retries) }
+    fn take_retry() -> Option<LocalRetry> { state.with_mutex { s => s.take_retry() } }
+
+    fn metadata_turn(operation: u64) -> MetadataTurn { state.with_mutex { s => s.metadata_turn(operation) } }
+    fn leave_metadata_line(operation: u64) { state.with_mutex { s => s.leave_metadata_line(operation) } }
+
+    fn may_use_cookies(written: std.time.Timestamp, now: u64) -> bool { state.with_mutex { s => s.may_use_cookies(written, now) } }
+    fn cookies_failed(now: u64) { state.with_mutex { s => s.cookies.failed_at = .Some(now) } }
+    fn forget_cookie_failure() { state.with_mutex { s => s.cookies = CookieStatus { failed_at: .None, written: .None } } }
+}
+
+/// The downloading track first, then the queue in order.
+pub fn download_queue_order() -> Vec<str> needs { Ingest } { Ingest.download_order() }
+
+/// Whether anything is being ingested, waits to be, or is kept from it by a pause.
+pub fn is_busy() -> bool needs { Ingest, media.WaveformJobs } { Ingest.is_queue_busy() || media.is_waveform_busy() }
+
+/// Stops everything in flight and returns once no ingest can write any more. The queued downloads
+/// are dropped.
+pub fn abort() needs { Ingest, std.sys.Clock } {
+    Ingest.pause()
+    Ingest.cancel_all()
+    // A killed process isn't the end of it: its ingest still cleans up.
+    while !Ingest.is_settled() { std.sys.Clock.sleep(POLL) }
+    Ingest.resume()
+}
+
+/// Stops a track's download or ingest, waits for it to settle and deletes its cached files, so that
+/// a delete can't be undone by an ingest still running.
+pub fn cancel_download_if_active(track_id: str) needs { Ingest, media.WaveformJobs, sql.Db, std.sys.Fs, std.sys.Clock } {
+    stop_ingest_of(track_id)
+    let _ = store.purge_track_cache_files(Ingest.config().paths.audio_dir, track_id)
+}
+
+/// `cancel_download_if_active` for one of many tracks: `file_names` is what
+/// `store.read_audio_dir_file_names` found in the audio cache.
+pub fn cancel_download_if_active_with_entries(track_id: str, file_names: [str])
+    needs { Ingest, media.WaveformJobs, sql.Db, std.sys.Fs, std.sys.Clock }
+{
+    stop_ingest_of(track_id)
+    let _ = store.purge_track_cache_files_with_entries(Ingest.config().paths.audio_dir, track_id, file_names)
+}
+
+priv fn stop_ingest_of(track_id: str) needs { Ingest, media.WaveformJobs, sql.Db, std.sys.Fs, std.sys.Clock } {
+    Ingest.cancel_track(track_id)
+    let audio_dir = Ingest.config().paths.audio_dir
+    for extension in media.SUPPORTED_AUDIO_EXTENSIONS {
+        media.cancel_waveform_for_file(path_in(audio_dir, "$track_id$extension"))
+    }
+    if !Ingest.is_ingesting_track(track_id) { return }
+    if (try store.get_track(track_id)) is .Ok(.Some(track)) && track.file_path is .Some(path) {
+        media.cancel_waveform_for_file(path)
+    }
+    while Ingest.is_ingesting_track(track_id) { std.sys.Clock.sleep(POLL) }
+}

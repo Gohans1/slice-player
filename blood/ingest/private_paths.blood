@@ -1,0 +1,51 @@
+/// Keeps the user's name and folders out of what is shown and logged.
+namespace ingest
+
+/// `text` with the working directory as `[PROJECT_DIR]` and home folders as `[USER_HOME]`.
+pub fn sanitize_internal_paths(text: str) -> str needs { std.sys.Fs } {
+    let here = std.sys.Fs.resolve(".") ?? ""
+    let clean = replace_ignoring_case(text, here, "[PROJECT_DIR]")
+    clean = replace_ignoring_case(clean, here.replace("\\", "/"), "[PROJECT_DIR]")
+    clean = hide_home_folders(clean, clean, "/Users/", 0)
+    clean = hide_home_folders(clean, clean, "/home/", 0)
+    hide_home_folders(clean, std.text.ascii_lower_str(clean), ":\\users\\", 1)
+}
+
+/// Replaces every `prefix` in `searched` and the user name after it by `[USER_HOME]`, with the
+/// `before` bytes in front of it, a drive letter. `searched` is `text` in the case `prefix` has.
+priv fn hide_home_folders(text: str, searched: str, prefix: str, before: u64) -> str {
+    let out = ""
+    let kept: u64 = 0
+    let at: u64 = 0
+    while std.text.find_sub_in(searched, at, searched.len(), prefix) is .Some(found) {
+        let name = found + prefix.len()
+        at = name
+        while at < text.len() && !ends_user_name(text.byte(at)) { at += 1 }
+        let has_drive = before == 0 || (found >= kept + before && std.text.is_ascii_alpha(searched.byte(found - before)))
+        if at == name || !has_drive { continue }
+        out.push(text[kept..found - before])
+        out.push("[USER_HOME]")
+        kept = at
+    }
+    out.push(text[kept..text.len()])
+    out
+}
+
+priv fn ends_user_name(b: u8) -> bool { b <= ' ' || std.slice.any(b"/\\\"':;,)]}", { stop => stop == b }) }
+
+priv fn replace_ignoring_case(text: str, needle: str, with: str) -> str {
+    let lower_text = std.text.lower(text)
+    let lower_needle = std.text.lower(needle)
+    if needle.is_empty() { return text.clone() }
+    // Lowercasing a few letters changes their length; positions then no longer line up.
+    if lower_text.len() != text.len() || lower_needle.len() != needle.len() { return text.replace(needle, with) }
+    let out = ""
+    let kept: u64 = 0
+    while std.text.find_sub_in(lower_text, kept, lower_text.len(), lower_needle) is .Some(found) {
+        out.push(text[kept..found])
+        out.push(with)
+        kept = found + needle.len()
+    }
+    out.push(text[kept..text.len()])
+    out
+}

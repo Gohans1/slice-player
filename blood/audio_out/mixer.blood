@@ -1,0 +1,262 @@
+/// The decks and everything that happens to a sample on its way out. It is a plain function of its
+/// commands and the rings, so tests render it into a buffer; the output thread renders it into Windows'.
+/// Nothing here allocates, waits or locks.
+namespace audio_out
+
+/// Two songs can cross while a third loads and a fourth, just cut off, fades out.
+priv const DECKS: u64 = 4
+/// A deck has at most three things to tell before the engine frees it and starts another song on it.
+priv const MIX_NEWS_MAX: u64 = 3 * DECKS
+
+/// How long after its fade a crossed-out deck is stopped.
+priv const CROSS_TAIL_MS: u64 = 20
+/// A deck that ran dry waits until this much is buffered again.
+priv const REFILL_MS: u64 = 100
+
+@derive(Copy, Eq, Show)
+priv enum DeckState {
+    Empty
+    /// Loaded; starts as soon as no other deck is being cut off.
+    Armed
+    Playing
+    /// Playing the last [[playback.END_FADE_MS]] of its slice.
+    Ending
+    /// Fading out to a pause.
+    Pausing { left: u64 }
+    Paused
+    /// Cut off by something new: fades out, then empties.
+    Leaving { left: u64 }
+    /// Fading out under the next song, then empties.
+    Crossing { left: u64 }
+}
+
+/// Asking for the next song, which is done once per song.
+@derive(Copy, Eq, Show)
+priv enum Ask {
+    /// Songs don't cross as things are set.
+    Never
+    At(u64)
+    Asked
+}
+
+priv struct Deck {
+    priv state: DeckState = .Empty
+    /// Frames played since the song's start on this deck.
+    priv position: u64 = 0
+    /// Where the slice ends, counted like `position`.
+    priv end: u64 = 0
+    priv ask: Ask = .Never
+    priv level: f32 = 0.0
+    priv fade: Fade = .Steady(0.0)
+    priv is_starved: bool = false
+}
+
+@derive(Copy)
+priv enum MixCommand {
+    /// Plays the ring from its first frame.
+    Start { level: f32, end: u64, ask_at: Option<u64>, fade: Fade }
+    SetLevel(f32)
+    SetBounds { end: u64, ask_at: Option<u64> }
+    Pause
+    Resume
+    /// Fades out over `ms` and empties the deck.
+    Leave { ms: u64 }
+    /// Fades out over `frames` as the next song fades in, and empties the deck.
+    Cross { frames: u64 }
+}
+
+@derive(Copy, Eq, Show)
+priv enum MixNews {
+    /// The song came to the end of its slice.
+    Ended
+    /// The ring is empty for good before that: the file is over, or its decoder gave up.
+    RanDry
+    /// The crossfade into the next song would start now.
+    CrossfadeDue
+    /// The deck is empty and its ring may be refilled.
+    Released
+}
+
+priv struct Mixer {
+    priv rate: u32
+    priv decks: Vec<Deck>
+    /// What happened since the engine last looked; the room is reserved, so telling it never allocates.
+    priv news: Vec<(u64, MixNews)>
+}
+
+priv fn mixer_new(rate: u32) -> Mixer {
+    Mixer { rate, decks: [Deck {} for _ in 0..DECKS], news: Vec.with_capacity(MIX_NEWS_MAX) }
+}
+
+priv fn mix_frames(m: Mixer, ms: u64) -> u64 { m.rate.to_u64() * ms / 1000 }
+
+priv fn ask_from(at: Option<u64>) -> Ask { if at is .Some(position) { .At(position) } else { .Never } }
+
+priv fn mixer_apply(mut m: Mixer, index: u64, command: MixCommand) {
+    let fade_in = mix_frames(m, playback.FADE_IN_MS)
+    let pause_fade = mix_frames(m, playback.PAUSE_FADE_MS)
+    let pause = mix_frames(m, playback.PAUSE_MS)
+    let tail = mix_frames(m, CROSS_TAIL_MS)
+    let leave = match command { .Leave { ms } => mix_frames(m, ms), _ => 0 }
+    let d = m.decks[index]
+    let gain = fade_gain(d.fade)
+    match command {
+        .Start { level, end, ask_at, fade } => { d = Deck { state: .Armed, end, ask: ask_from(ask_at), level, fade } }
+        .SetLevel(level) => { d.level = level }
+        .SetBounds { end, ask_at } => {
+            // A slice cut shorter than what already played ends right away, after a fade.
+            d.end = if end <= d.position { d.position + fade_in } else { end }
+            if !(d.ask is .Asked) { d.ask = ask_from(ask_at) }
+            if d.state is .Ending {
+                d.state = .Playing
+                d.fade = fade_line(gain, 1.0, fade_in)
+            }
+        }
+        .Pause => {
+            if d.state is .Playing | .Ending {
+                d.state = .Pausing { left: pause }
+                d.fade = fade_line(gain, FLOOR, pause_fade)
+            } else if d.state is .Armed {
+                d.state = .Paused
+            }
+        }
+        .Resume => {
+            if d.state is .Pausing { .. } | .Paused {
+                d.state = .Playing
+                d.fade = fade_line(FLOOR, 1.0, fade_in)
+            }
+        }
+        .Leave { .. } => {
+            if d.state is .Armed | .Paused {
+                d.state = .Empty
+                m.news.push((index, .Released))
+            } else if !(d.state is .Empty) {
+                d.state = .Leaving { left: leave }
+                d.fade = fade_line(gain, FLOOR, leave)
+            }
+        }
+        .Cross { frames } => {
+            if d.state is .Playing | .Ending {
+                d.state = .Crossing { left: frames + tail }
+                d.fade = .Fall { from: gain, length: frames, at: 0 }
+            } else if d.state is .Armed {
+                // Never heard, so there is nothing to fade.
+                d.state = .Empty
+                m.news.push((index, .Released))
+            }
+        }
+    }
+    m.decks[index] = d
+}
+
+priv fn mixer_head(m: Mixer, index: u64) -> Head {
+    Head { position: m.decks[index].position, is_starved: m.decks[index].is_starved }
+}
+
+/// Whether a deck plays, or is about to.
+priv fn mixer_is_heard(m: Mixer) -> bool {
+    for d in m.decks { if !(d.state is .Empty | .Paused) { return true } }
+    false
+}
+
+/// Mixes the next `out.len() / 2` stereo frames of every deck into `out`.
+priv fn mixer_render(mut m: Mixer, rings: [Ring], mut out: [f32]) {
+    for x in mut out { x = 0.0 }
+    let is_cutting = false
+    for d in m.decks { if d.state is .Leaving { .. } { is_cutting = true } }
+    for i in 0..DECKS {
+        if m.decks[i].state is .Armed && !is_cutting { m.decks[i].state = .Playing }
+        deck_render(mut m, i, rings[i], mut out)
+    }
+    for x in mut out { x = std.num.clamp(x, -1.0, 1.0) }
+}
+
+priv fn deck_empty(mut m: Mixer, index: u64) {
+    m.decks[index].state = .Empty
+    m.news.push((index, .Released))
+}
+
+/// What a deck does next, and for how many frames it does just that.
+priv fn deck_run(mut m: Mixer, index: u64) -> u64 {
+    let end_fade = mix_frames(m, playback.END_FADE_MS)
+    let d = m.decks[index]
+    match d.state {
+        .Empty | .Armed | .Paused => 0,
+        .Pausing { left } => {
+            if left == 0 { m.decks[index].state = .Paused }
+            left
+        }
+        .Leaving { left } | .Crossing { left } => {
+            if left == 0 { deck_empty(mut m, index) }
+            left
+        }
+        .Playing | .Ending => {
+            if d.ask is .At(at) && d.position >= at {
+                m.decks[index].ask = .Asked
+                m.news.push((index, .CrossfadeDue))
+            }
+            if d.position >= d.end {
+                m.news.push((index, .Ended))
+                deck_empty(mut m, index)
+                return 0
+            }
+            if d.state is .Playing && d.position + end_fade < d.end { return d.end - end_fade - d.position }
+            if d.state is .Playing {
+                m.decks[index].state = .Ending
+                m.decks[index].fade = fade_line(fade_gain(d.fade), FLOOR, d.end - d.position)
+            }
+            d.end - d.position
+        }
+    }
+}
+
+priv fn deck_render(mut m: Mixer, index: u64, ring: Ring, mut out: [f32]) {
+    let refill = mix_frames(m, REFILL_MS)
+    let frames = out.len() / 2
+    let at = 0u64
+    while at < frames {
+        let run = std.num.min(deck_run(mut m, index), frames - at)
+        if run == 0 { if m.decks[index].state is .Empty | .Armed | .Paused { return } else { continue } }
+        let is_final = ring.is_final.load(.Acquire)
+        let buffered = ring_buffered(ring)
+        let d = m.decks[index]
+        if buffered == 0 || (d.is_starved && !is_final && buffered < refill) {
+            let is_playing = d.state is .Playing | .Ending
+            if is_playing && !is_final {
+                m.decks[index].is_starved = true
+                return
+            }
+            // The file is over, or a deck on its way out has nothing left to fade.
+            if d.state is .Pausing { .. } {
+                m.decks[index].state = .Paused
+                return
+            }
+            if is_playing { m.news.push((index, .RanDry)) }
+            deck_empty(mut m, index)
+            return
+        }
+        let count = std.num.min(run, buffered)
+        let fade = d.fade
+        for i in 0..count {
+            let (left, right) = ring_frame(ring, i)
+            let gain = fade_gain(fade) * d.level
+            out[(at + i) * 2] += left * gain
+            out[(at + i) * 2 + 1] += right * gain
+            fade = fade_step(fade)
+        }
+        ring_consume(ring, count)
+        d.fade = fade
+        d.is_starved = false
+        d.position += count
+        d.state = match d.state {
+            .Pausing { left } => .Pausing { left: left - count },
+            .Leaving { left } => .Leaving { left: left - count },
+            .Crossing { left } => .Crossing { left: left - count },
+            same => same,
+        }
+        m.decks[index] = d
+        at += count
+    }
+    // A run that ends exactly here still has its last word: the end is reported now, not a block later.
+    let _ = deck_run(mut m, index)
+}

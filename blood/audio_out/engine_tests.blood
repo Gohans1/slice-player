@@ -1,0 +1,498 @@
+/// The playback rules, played out on the real engine and mixer through the fake player: every
+/// song is a constant sample of its own, so the mix tells who plays and how loud.
+namespace audio_out
+
+priv struct Stage {
+    priv f: Fake
+    priv events: Vec<playback.Event> = []
+    /// The left channel of all that was mixed.
+    priv heard: Vec<f32> = []
+}
+
+/// Unity gain, so that a mix shows a song's own sample.
+priv fn stage() -> Stage {
+    let s = Stage { f: fake_new() }
+    ask(mut s, .SetMasterVolume(1.0))
+    s
+}
+
+priv fn ask(mut s: Stage, command: playback.Command) {
+    fake_send(mut s.f, command)
+    for event in std.mem.take(mut s.f.e.events) { s.events.push(event) }
+}
+
+/// Plays a slice of a song that consists of `sample` for a minute.
+priv fn play_song(mut s: Stage, request: u64, sample: f32, from: f64, start: f64, end: f64) {
+    ask(mut s, song(mut s, request, sample, from, start, end))
+}
+
+/// Adds the song and returns the command that plays it.
+priv fn song(mut s: Stage, request: u64, sample: f32, from: f64, start: f64, end: f64) -> playback.Command {
+    let source = "song $request"
+    s.f.library.insert(source.clone(), FakeSong { seconds: 60.0, sample })
+    .Play { request, segment: playback.Segment { source: move source, from, slice: playback.Slice { start, end }, volume: 1.0 } }
+}
+
+priv fn cross_into(mut s: Stage, request: u64, sample: f32) {
+    let source = "song $request"
+    s.f.library.insert(source.clone(), FakeSong { seconds: 60.0, sample })
+    ask(mut s, .Play { request, segment: playback.Segment {
+        source: move source, from: 0.0, slice: playback.Slice { start: 0.0, end: 60.0 }, volume: 1.0, transition: .Crossfade,
+    } })
+}
+
+priv fn pass(mut s: Stage, ms: u64) {
+    for _ in 0..ms / FAKE_STEP_MS {
+        fake_step(mut s.f)
+        for i in 0..s.f.block.len() / 2 { s.heard.push(s.f.block[i * 2]) }
+        for event in std.mem.take(mut s.f.e.events) { s.events.push(event) }
+    }
+}
+
+/// The mix right now.
+priv fn sound(s: Stage) -> f32 { s.heard[s.heard.len() - 1] }
+
+/// What happened besides the ticking, oldest first; asking forgets it.
+priv fn take_events(mut s: Stage) -> Vec<playback.Event> { std.mem.take(mut s.events).filter { e => !(e is .Time { .. }) } }
+
+priv fn is_close(a: f32, b: f32) -> bool { (a - b).abs() < 0.002 }
+
+test "a slice plays from its first frame to its last and ends once" {
+    let s = stage()
+    play_song(mut s, 1, 0.5, 10.0, 10.0, 12.0)
+    assert take_events(mut s) == [.Started { request: 1 }]
+    pass(mut s, 2500)
+    assert take_events(mut s) == [.Ended { request: 1 }]
+    assert player_state(s.f.e) is .Ended
+    // Two seconds to the frame, less the fades that take their first and last sample to nothing.
+    let first = 0u64
+    while s.heard[first].abs() < 0.00001 { first += 1 }
+    let last = s.heard.len() - 1
+    while s.heard[last].abs() < 0.00001 { last -= 1 }
+    assert first == 0
+    assert last == 2 * FIRST_RATE.to_u64() - 1
+    assert is_close(s.heard[FIRST_RATE.to_u64()], 0.5)
+}
+
+test "a song shorter than its slice ends where its file does" {
+    let s = stage()
+    s.f.library.insert("short", FakeSong { seconds: 1.0, sample: 0.5 })
+    ask(mut s, .Play { request: 1, segment: playback.Segment { source: "short", from: 0.0, slice: playback.Slice { start: 0.0, end: 60.0 }, volume: 1.0 } })
+    pass(mut s, 1200)
+    assert take_events(mut s) == [.Started { request: 1 }, .Ended { request: 1 }]
+}
+
+test "progress is told ten times a second, and at once after a start" {
+    let s = stage()
+    play_song(mut s, 1, 0.5, 5.0, 0.0, 60.0)
+    pass(mut s, 1010)
+    let told = s.events.filter { e => e is .Time { .. } }
+    assert told.len() == 11
+    assert told[0] == .Time { request: 1, seconds: 5.01 }
+}
+
+test "a pause fades out in 12 ms, holds its place, and a resume goes on from there" {
+    let s = stage()
+    play_song(mut s, 1, 0.5, 0.0, 0.0, 60.0)
+    pass(mut s, 1000)
+    ask(mut s, .Pause)
+    let at = s.heard.len()
+    pass(mut s, 500)
+    assert is_close(s.heard[at + 288], 0.25)
+    assert s.heard[at + 576].abs() < 0.0001
+    assert sound(s) == 0.0
+    assert player_state(s.f.e) is .Paused
+    let held = mixed_position(s.f.e)
+    assert (held - 1.015).abs() < 0.0001
+    ask(mut s, .Resume)
+    pass(mut s, 100)
+    assert is_close(sound(s), 0.5)
+    assert (mixed_position(s.f.e) - held - 0.1).abs() < 0.0001
+}
+
+test "a pause while a song loads keeps it silent until it is resumed" {
+    let s = stage()
+    let first = song(mut s, 1, 0.5, 0.0, 0.0, 60.0)
+    engine_command(mut s.f.e, first, s.f.now)
+    engine_command(mut s.f.e, .Pause, s.f.now)
+    fake_settle(mut s.f)
+    pass(mut s, 100)
+    assert sound(s) == 0.0
+    assert player_state(s.f.e) is .Paused
+    ask(mut s, .Resume)
+    pass(mut s, 100)
+    assert is_close(sound(s), 0.5)
+    // It starts when it is first heard, not when it was loaded.
+    assert take_events(mut s) == [.Started { request: 1 }]
+}
+
+test "a pause cancels a resume that hasn't been heard yet" {
+    let s = stage()
+    play_song(mut s, 1, 0.5, 0.0, 0.0, 60.0)
+    pass(mut s, 100)
+    ask(mut s, .Pause)
+    pass(mut s, 100)
+    ask(mut s, .Resume)
+    ask(mut s, .Pause)
+    pass(mut s, 100)
+    assert sound(s) == 0.0
+    assert player_state(s.f.e) is .Paused
+}
+
+test "resuming asks for the song again when nothing is loaded" {
+    let s = stage()
+    ask(mut s, .Resume)
+    assert take_events(mut s) == [.NothingLoaded]
+    play_song(mut s, 1, 0.5, 0.0, 0.0, 60.0)
+    ask(mut s, .Unload)
+    ask(mut s, .Resume)
+    assert take_events(mut s) == [.Started { request: 1 }, .NothingLoaded]
+}
+
+test "a seek goes on playing at the new place, inside the slice" {
+    let s = stage()
+    play_song(mut s, 1, 0.5, 10.0, 10.0, 20.0)
+    pass(mut s, 200)
+    ask(mut s, .Seek { seconds: 15.0 })
+    pass(mut s, 200)
+    assert is_close(sound(s), 0.5)
+    // The old place fades out for 10 ms before the new one starts.
+    assert mixed_position(s.f.e) > 15.17 && mixed_position(s.f.e) < 15.21
+    ask(mut s, .Seek { seconds: 3.0 })
+    pass(mut s, 100)
+    assert mixed_position(s.f.e) > 10.0 && mixed_position(s.f.e) < 10.11
+}
+
+test "a seek while paused stays paused, and a resume starts there" {
+    let s = stage()
+    play_song(mut s, 1, 0.5, 0.0, 0.0, 60.0)
+    pass(mut s, 200)
+    ask(mut s, .Pause)
+    pass(mut s, 100)
+    ask(mut s, .Seek { seconds: 30.0 })
+    pass(mut s, 100)
+    assert sound(s) == 0.0
+    assert player_state(s.f.e) is .Paused
+    ask(mut s, .Resume)
+    pass(mut s, 100)
+    assert is_close(sound(s), 0.5)
+    assert (mixed_position(s.f.e) - 30.1).abs() < 0.001
+}
+
+test "the next song's level is kept off the old song until it has faded out" {
+    let s = stage()
+    play_song(mut s, 1, 0.1, 0.0, 0.0, 60.0)
+    pass(mut s, 200)
+    let at = s.heard.len()
+    ask(mut s, .Play { request: 2, segment: playback.Segment {
+        source: "song 1", from: 0.0, slice: playback.Slice { start: 0.0, end: 60.0 }, volume: 1.0, sound_check_gain: 5.0,
+    } })
+    pass(mut s, 200)
+    // 15 ms of the old song, only ever getting quieter, and then the new one.
+    for i in at + 1..at + 720 { assert s.heard[i] <= s.heard[i - 1] }
+    assert is_close(sound(s), 0.5)
+}
+
+test "a song's volume and the master volume apply while it plays" {
+    let s = stage()
+    play_song(mut s, 1, 0.5, 0.0, 0.0, 60.0)
+    pass(mut s, 100)
+    ask(mut s, .SetVolume(0.5))
+    pass(mut s, 100)
+    assert is_close(sound(s), 0.125)
+    ask(mut s, .SetMasterVolume(0.5))
+    pass(mut s, 100)
+    assert is_close(sound(s), 0.03125)
+}
+
+test "the slice's end moves while it plays" {
+    let s = stage()
+    play_song(mut s, 1, 0.5, 0.0, 0.0, 2.0)
+    pass(mut s, 1000)
+    ask(mut s, .SetSlice(playback.Slice { start: 0.0, end: 4.0 }))
+    pass(mut s, 2000)
+    assert is_close(sound(s), 0.5)
+    // An end that already went by ends the song at once.
+    ask(mut s, .SetSlice(playback.Slice { start: 0.0, end: 1.0 }))
+    pass(mut s, 100)
+    assert take_events(mut s) == [.Started { request: 1 }, .Ended { request: 1 }]
+}
+
+test "the next song starts as the current one nears its end, which then doesn't end" {
+    let s = stage()
+    ask(mut s, .SetCrossfade { seconds: 5.0 })
+    play_song(mut s, 1, 0.5, 0.0, 0.0, 20.0)
+    pass(mut s, 14_990)
+    assert take_events(mut s) == [.Started { request: 1 }]
+    pass(mut s, 20)
+    assert take_events(mut s) == [.CrossfadeDue { request: 1 }]
+    let at = s.heard.len()
+    cross_into(mut s, 2, 0.25)
+    pass(mut s, 6000)
+    assert take_events(mut s) == [.Started { request: 2 }]
+    assert is_close(sound(s), 0.25)
+    // Halfway, both songs are at the square root of a half.
+    let half = std.f64.sqrt(0.5).to_f32()
+    assert is_close(s.heard[at + 119_760], 0.75 * half)
+    assert is_close(s.heard[at], 0.5)
+}
+
+test "each song keeps its own level while they cross" {
+    let s = stage()
+    ask(mut s, .SetCrossfade { seconds: 5.0 })
+    play_song(mut s, 1, 0.5, 0.0, 0.0, 20.0)
+    pass(mut s, 15_010)
+    cross_into(mut s, 2, 0.5)
+    ask(mut s, .SetVolume(0.5))
+    pass(mut s, 2500)
+    let half = std.f64.sqrt(0.5).to_f32()
+    assert (sound(s) - (0.5 + 0.125) * half).abs() < 0.003
+}
+
+test "the last song plays to its end when nothing follows" {
+    let s = stage()
+    ask(mut s, .SetCrossfade { seconds: 5.0 })
+    play_song(mut s, 1, 0.5, 0.0, 0.0, 10.0)
+    pass(mut s, 9900)
+    assert is_close(sound(s), 0.5)
+    pass(mut s, 200)
+    assert take_events(mut s) == [.Started { request: 1 }, .CrossfadeDue { request: 1 }, .Ended { request: 1 }]
+}
+
+test "without a crossfade the next song is never asked for" {
+    let s = stage()
+    play_song(mut s, 1, 0.5, 0.0, 0.0, 10.0)
+    pass(mut s, 9990)
+    assert take_events(mut s) == [.Started { request: 1 }]
+}
+
+test "seeking back before the crossfade asks again" {
+    let s = stage()
+    ask(mut s, .SetCrossfade { seconds: 5.0 })
+    play_song(mut s, 1, 0.5, 14.0, 0.0, 20.0)
+    pass(mut s, 1100)
+    ask(mut s, .Seek { seconds: 14.0 })
+    pass(mut s, 1200)
+    assert take_events(mut s) == [.Started { request: 1 }, .CrossfadeDue { request: 1 }, .CrossfadeDue { request: 1 }]
+}
+
+test "a pause while crossing silences both songs and keeps the new one" {
+    let s = stage()
+    ask(mut s, .SetCrossfade { seconds: 5.0 })
+    play_song(mut s, 1, 0.5, 0.0, 0.0, 20.0)
+    pass(mut s, 15_010)
+    cross_into(mut s, 2, 0.25)
+    pass(mut s, 1000)
+    ask(mut s, .Pause)
+    pass(mut s, 50)
+    assert sound(s) == 0.0
+    ask(mut s, .Resume)
+    pass(mut s, 50)
+    assert is_close(sound(s), 0.25)
+}
+
+test "picking another song while crossing cuts both off" {
+    let s = stage()
+    ask(mut s, .SetCrossfade { seconds: 5.0 })
+    play_song(mut s, 1, 0.5, 0.0, 0.0, 20.0)
+    pass(mut s, 15_010)
+    cross_into(mut s, 2, 0.25)
+    pass(mut s, 1000)
+    play_song(mut s, 3, 0.125, 0.0, 0.0, 60.0)
+    pass(mut s, 100)
+    assert is_close(sound(s), 0.125)
+}
+
+test "a song that can't be read fails, and the next one plays" {
+    let s = stage()
+    ask(mut s, .Play { request: 1, segment: playback.Segment { source: "missing", from: 0.0, slice: playback.Slice { start: 0.0, end: 60.0 }, volume: 1.0 } })
+    assert take_events(mut s) == [.Failed { request: 1, at: .Loading, error: .Unreadable }]
+    assert player_state(s.f.e) is .Failed
+    play_song(mut s, 2, 0.5, 0.0, 0.0, 60.0)
+    pass(mut s, 100)
+    assert is_close(sound(s), 0.5)
+}
+
+test "a decoder that says nothing for 15 seconds is a failure" {
+    let s = stage()
+    let first = song(mut s, 1, 0.5, 0.0, 0.0, 60.0)
+    engine_command(mut s.f.e, first, s.f.now)
+    s.f.e.orders.clear()
+    pass(mut s, 14_900)
+    assert take_events(mut s) == []
+    pass(mut s, 200)
+    assert take_events(mut s) == [.Failed { request: 1, at: .Loading, error: .TimedOut }]
+}
+
+test "another device rate takes the song along from where it was" {
+    let s = stage()
+    play_song(mut s, 1, 0.5, 0.0, 0.0, 60.0)
+    pass(mut s, 1000)
+    s.f.m = mixer_new(44_100)
+    engine_new_mixer(mut s.f.e, 1, 44_100, s.f.now)
+    fake_settle(mut s.f)
+    assert (position(s.f.e, s.f.now) - 1.0).abs() < 0.001
+    pass(mut s, 100)
+    assert is_close(sound(s), 0.5)
+    assert player_state(s.f.e) is .Playing
+}
+
+test "scrubbing faster than decoders come and go lands on the last place" {
+    let s = stage()
+    play_song(mut s, 1, 0.5, 0.0, 0.0, 60.0)
+    pass(mut s, 100)
+    for i in 1..=40 {
+        ask(mut s, .Seek { seconds: i.to_f64() })
+        if i % 3 == 0 { pass(mut s, 10) }
+    }
+    pass(mut s, 200)
+    assert is_close(sound(s), 0.5)
+    assert mixed_position(s.f.e) > 40.1 && mixed_position(s.f.e) < 40.3
+}
+
+test "a crossfade turned on while a song plays counts for that song" {
+    let s = stage()
+    play_song(mut s, 1, 0.5, 0.0, 0.0, 20.0)
+    pass(mut s, 1000)
+    ask(mut s, .SetCrossfade { seconds: 5.0 })
+    ask(mut s, .SetCrossfade { seconds: 0.0 })
+    pass(mut s, 14_500)
+    ask(mut s, .SetCrossfade { seconds: 5.0 })
+    pass(mut s, 100)
+    assert take_events(mut s) == [.Started { request: 1 }, .CrossfadeDue { request: 1 }]
+    // Asked is asked, whatever is set later.
+    ask(mut s, .SetCrossfade { seconds: 0.0 })
+    ask(mut s, .SetCrossfade { seconds: 3.0 })
+    pass(mut s, 2000)
+    assert take_events(mut s) == []
+}
+
+/// Mixes a block whose news the engine hasn't heard yet, as when a command comes in between.
+priv fn mix_unheard(mut s: Stage) { mixer_render(mut s.f.m, s.f.rings, mut s.f.block) }
+
+test "a pause that comes as the song ends keeps the end for the resume" {
+    let s = stage()
+    play_song(mut s, 1, 0.5, 0.0, 0.0, 2.0)
+    pass(mut s, 1990)
+    mix_unheard(mut s)
+    ask(mut s, .Pause)
+    pass(mut s, 100)
+    assert take_events(mut s) == [.Started { request: 1 }]
+    assert player_state(s.f.e) is .Paused
+    ask(mut s, .Resume)
+    assert take_events(mut s) == [.Ended { request: 1 }]
+    assert player_state(s.f.e) is .Ended
+}
+
+test "a pause that comes as the next song is asked for asks at the resume" {
+    let s = stage()
+    ask(mut s, .SetCrossfade { seconds: 5.0 })
+    play_song(mut s, 1, 0.5, 0.0, 0.0, 20.0)
+    pass(mut s, 14_990)
+    mix_unheard(mut s)
+    ask(mut s, .Pause)
+    pass(mut s, 100)
+    assert take_events(mut s) == [.Started { request: 1 }]
+    ask(mut s, .Resume)
+    pass(mut s, 100)
+    assert take_events(mut s) == [.CrossfadeDue { request: 1 }]
+    assert is_close(sound(s), 0.5)
+}
+
+test "a crossfade from a song that wasn't heard yet leaves only the new one" {
+    let s = stage()
+    ask(mut s, .SetCrossfade { seconds: 5.0 })
+    play_song(mut s, 1, 0.5, 0.0, 0.0, 60.0)
+    pass(mut s, 100)
+    // Waits for the first song to fade out.
+    play_song(mut s, 2, 0.25, 0.0, 0.0, 60.0)
+    cross_into(mut s, 3, 0.125)
+    pass(mut s, 6000)
+    assert is_close(sound(s), 0.125)
+}
+
+/// The slot the song plays from, whose decoder finds damage behind what is in the ring.
+priv fn break_decoder(mut s: Stage) {
+    let .Some(load) = s.f.e.song.load else { return }
+    engine_decoder_news(mut s.f.e, .Failed { slot: load.slot, ticket: load.ticket, error: .Damaged }, s.f.now)
+    ring_finish(s.f.rings[load.slot])
+}
+
+test "a song that breaks is heard up to the damage and then fails" {
+    let s = stage()
+    play_song(mut s, 1, 0.5, 0.0, 0.0, 60.0)
+    break_decoder(mut s)
+    pass(mut s, 2700)
+    assert is_close(sound(s), 0.5)
+    pass(mut s, 100)
+    assert take_events(mut s) == [.Started { request: 1 }, .Failed { request: 1, at: .Playing, error: .Damaged }]
+}
+
+test "damage behind the end of a slice is nobody's business" {
+    let s = stage()
+    play_song(mut s, 1, 0.5, 0.0, 0.0, 1.0)
+    break_decoder(mut s)
+    pass(mut s, 1100)
+    assert take_events(mut s) == [.Started { request: 1 }, .Ended { request: 1 }]
+}
+
+/// A song whose decoder stopped delivering, played until the deck ran dry.
+priv fn run_dry(mut s: Stage) needs { std.test.Asserts } {
+    play_song(mut s, 1, 0.5, 0.0, 0.0, 60.0)
+    s.f.is_stalled = true
+    pass(mut s, 2800)
+    assert take_events(mut s) == [.Started { request: 1 }, .Buffering { is_buffering: true }]
+}
+
+test "a decoder that falls behind counts as buffering until it has caught up" {
+    let s = stage()
+    run_dry(mut s)
+    assert sound(s) == 0.0
+    s.f.is_stalled = false
+    pass(mut s, 100)
+    assert take_events(mut s) == [.Buffering { is_buffering: false }]
+    assert is_close(sound(s), 0.5)
+}
+
+test "a decoder that breaks while the deck waits for it doesn't leave it waiting" {
+    let s = stage()
+    run_dry(mut s)
+    let _ = ring_write(s.f.rings[0], Vec.filled(2000, 0.5f32))
+    break_decoder(mut s)
+    pass(mut s, 100)
+    assert take_events(mut s) == [.Buffering { is_buffering: false }, .Failed { request: 1, at: .Playing, error: .Damaged }]
+}
+
+test "unloading a song that buffers ends the buffering" {
+    let s = stage()
+    run_dry(mut s)
+    ask(mut s, .Unload)
+    assert take_events(mut s) == [.Buffering { is_buffering: false }]
+}
+
+test "an end moved outward during the last fade brings the song back" {
+    let s = stage()
+    play_song(mut s, 1, 0.5, 0.0, 0.0, 2.0)
+    pass(mut s, 1980)
+    assert sound(s) < 0.2
+    ask(mut s, .SetSlice(playback.Slice { start: 0.0, end: 4.0 }))
+    let at = s.heard.len()
+    pass(mut s, 100)
+    // Up from where the fade was, without a jump.
+    for i in at..at + 720 { assert (s.heard[i] - s.heard[i - 1]).abs() < 0.002 }
+    assert is_close(sound(s), 0.5)
+}
+
+/// Mixing is what the output thread does ten milliseconds apart: it must not allocate.
+@budget(max_heap_allocs: 0)
+priv fn mix_block(mut s: Stage) { mixer_render(mut s.f.m, s.f.rings, mut s.f.block) }
+
+test "mixing allocates nothing, a crossfade included" {
+    let s = stage()
+    ask(mut s, .SetCrossfade { seconds: 5.0 })
+    play_song(mut s, 1, 0.5, 0.0, 0.0, 20.0)
+    pass(mut s, 15_010)
+    cross_into(mut s, 2, 0.25)
+    for _ in 0..100 { mix_block(mut s) }
+    assert s.f.block[0] > 0.0
+}

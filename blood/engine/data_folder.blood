@@ -1,0 +1,58 @@
+/// The folder with the library, its cached files and the settings. One running program owns it.
+namespace engine
+
+const LOCK_FILE: str = "slice-player.lock"
+const SETTINGS_FILE: str = "settings.json"
+const DATABASE_FILE: str = "music.db"
+
+@derive(Eq, Show)
+pub enum DataFolderError {
+    /// Another program, or another start of this one, has the folder.
+    InUse,
+    Unusable { reason: str },
+}
+
+/// What the user is told.
+pub fn DataFolderError.message(e: DataFolderError) -> str {
+    match e {
+        .InUse => "Slice Player đang chạy với thư viện này rồi. Hãy đóng cửa sổ hoặc máy chủ đang mở rồi thử lại.",
+        .Unusable(reason) => "Không mở được thư mục dữ liệu: $reason",
+    }
+}
+
+/// The right to use the folder, until `close`. Windows takes it back from a program that crashed.
+pub linear struct DataFolder {
+    pub paths: ingest.LibraryPaths,
+    pub settings_path: str,
+    priv lock: std.os.Fd,
+}
+
+/// Takes the folder, creates what is missing in it and undoes a restore that was interrupted, all
+/// of which comes before the database is opened.
+pub fn DataFolder.open(data_dir: str) -> DataFolder needs { std.sys.Fs, std.sys.Stdio } fails { DataFolderError } {
+    let flavor = std.path.host_flavor()
+    let paths = ingest.LibraryPaths.of(data_dir, std.path.join_in(flavor, data_dir, DATABASE_FILE))
+    std.sys.Fs.make_dir_all(paths.audio_dir) catch { e => fail .Unusable("$e") }
+    std.sys.Fs.make_dir_all(paths.thumbs_dir) catch { e => fail .Unusable("$e") }
+    let settings_path = std.path.join_in(flavor, paths.data_dir, SETTINGS_FILE)
+    let lock = lock_file(std.path.join_in(flavor, paths.data_dir, LOCK_FILE))?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    ingest.recover_interrupted_restore(paths) catch { e => fail .Unusable(e.message()) }
+    DataFolder { paths, settings_path, lock: move lock }
+}
+
+/// The file stays behind; only the lock on it means anything.
+priv fn lock_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { DataFolderError } {
+    let file = std.sys.Fs.open(path, .ReadWriteCreate) catch { e => fail .Unusable("$e") }
+    errdefer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.lock(file, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail .InUse,
+        e => fail .Unusable("$e"),
+    }
+    move file
+}
+
+pub fn DataFolder.close(move folder: DataFolder) needs { std.sys.Fs } {
+    let DataFolder { lock, .. } = move folder
+    std.sys.Fs.close_quiet(move lock)
+}

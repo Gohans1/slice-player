@@ -1,0 +1,9 @@
+/// How much one request may ask for.
+namespace engine_api
+
+/// Ids or items in one request.
+pub const MAX_BATCH: u64 = 5000
+pub const MAX_LOCAL_PATHS: u64 = 50
+pub const MAX_UPLOAD_FILES: u64 = 20
+/// Entries the log keeps.
+pub const MAX_LOGS: u64 = 200

@@ -1,0 +1,111 @@
+/// What the tests of backups share.
+namespace ingest
+
+/// An engine in which nothing else writes to the library.
+priv layer NoOtherWriters: LibraryWriters {
+    fn pause() {}
+    fn resume() {}
+    fn drain_requests() {}
+    fn drain_analysis() {}
+}
+
+priv fn quiet_config(dir: str) -> IngestConfig needs { std.sys.Fs } { config_in(dir, "yt-dlp") }
+
+/// Writes a `.tar.gz` with any names in it, also those a proper backup never has.
+priv fn write_archive_of(path: str, entries: [(tar.Header, Vec<u8>)]) needs { std.sys.Fs } fails { tar.Error, std.sys.IoError } {
+    let packed: Vec<u8> = []
+    let writer = tar.Writer.for_format(.Gnu, tar.Options.raw())
+    for (header, content) in entries { writer.write_entry(header, content, mut packed)? }
+    writer.finish(mut packed)?
+    let zipped: Vec<u8> = []
+    let gzip = GzipWriter.start(mut zipped)
+    gzip.write(packed, mut zipped)
+    gzip.finish(mut zipped)
+    std.sys.Fs.write(path, zipped)?
+}
+
+priv fn entry(name: str, content: [u8]) -> (tar.Header, Vec<u8>) {
+    (tar.Header.file(name, content.len()), std.slice.to_vec(content))
+}
+
+/// The bytes of a database with the app's tables, after `setup` ran in it.
+priv fn database_with(path: str, setup: str) -> Vec<u8>
+    needs { winsqlite.Lib, std.sys.Fs }
+    fails { winsqlite.Failure, sql.Error, std.sys.IoError }
+{
+    provide { winsqlite.Open(path, winsqlite.OpenOptions { setup: "" }) } {
+        store.migrate()?
+        sql.exec_script(setup)?
+    }
+    std.sys.Fs.read(path)?
+}
+
+priv fn track_row(id: str, source_type: str, source_uri: str, file_path: str) -> str {
+    "INSERT INTO tracks (id, source_type, source_uri, title, duration, file_path, status) VALUES ('$id', '$source_type', '$source_uri', 'title of $id', 10, '$file_path', 'ready');"
+}
+
+priv fn export_to(path: str, include_cookies: bool)
+    needs { Ingest, Log, BackupLock, winsqlite.Lib, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { BackupError, std.sys.IoError }
+{
+    let file = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.close_quiet(move file)
+    export_library_archive(include_cookies)?.write_to({ bytes => (try std.sys.Fs.write_all(file, bytes)).is_ok() })?
+}
+
+/// Everything a restore may change, as one text: the files with what is in them, and the tracks.
+priv fn library_text() -> str needs { Ingest, sql.Db, std.sys.Fs } fails { sql.Error } {
+    let paths = Ingest.config().paths
+    let lines: Vec<str> = ["cookies: ${file_text(paths.cookie_path)}"]
+    for dir in [paths.audio_dir.clone(), paths.thumbs_dir.clone()] {
+        for name in names_in(dir) { lines.push("$name: ${file_text(path_in(dir, name))}") }
+    }
+    for track in store.list_tracks()? { lines.push("track ${track.id} plays ${media.get_cross_platform_basename(track.file_path ?? "")}") }
+    std.text.join(lines, "\n")
+}
+
+priv fn file_text(path: str) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return "(missing)",
+        e => return "($e)",
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// A library with one song of its own and one whose files a restore will replace.
+priv fn fill_old_library() needs { Ingest, sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let paths = Ingest.config().paths
+    put(paths.cookie_path, "old cookies")?
+    for name in ["mine.opus", "shared.opus"] {
+        put(path_in(paths.audio_dir, name), "old audio")?
+        add_track(name.strip_suffix(".opus") ?? "", .Local, name, .Ready, .Some(path_in(paths.audio_dir, name)))?
+    }
+    put(path_in(paths.thumbs_dir, "shared.jpg"), "old cover")?
+}
+
+const OLD_LIBRARY: str = "cookies: old cookies\nmine.opus: old audio\nshared.opus: old audio\nshared.jpg: old cover\ntrack mine plays mine.opus\ntrack shared plays shared.opus"
+
+/// A backup that replaces the shared files and adds a song.
+priv fn write_new_library(path: str, scratch: str) needs { winsqlite.Lib, std.sys.Fs } fails { winsqlite.Failure, sql.Error, std.sys.IoError, tar.Error } {
+    let database = database_with(path_in(scratch, "incoming.db"), "${track_row("new", "local", "D:/x/new.opus", "cache/audio/new.opus")}${track_row("shared", "local", "", "cache/audio/shared.opus")}")?
+    write_archive_of(path, [
+        entry("manifest.json", b"{\"trackCount\":2,\"segmentCount\":0,\"playlistCount\":0,\"version\":1}"), entry("music.db", database),
+        entry("cookies.txt", b"new cookies"), entry("cache/audio/new.opus", b"new audio"), entry("cache/audio/shared.opus", b"new audio"),
+        entry("cache/thumbs/new.jpg", b"new cover"), entry("cache/thumbs/shared.jpg", b"new cover"),
+    ])?
+}
+
+/// Files only the old library knows stay until the next cleanup.
+const NEW_LIBRARY: str = "cookies: new cookies\nmine.opus: old audio\nnew.opus: new audio\nshared.opus: new audio\nnew.jpg: new cover\nshared.jpg: new cover\ntrack new plays new.opus\ntrack shared plays shared.opus"
+
+priv fn export_refusal() -> Option<BackupError>
+    needs { Ingest, BackupLock, winsqlite.Lib, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    match (try export_library_archive(false)) {
+        .Ok(export) => {
+            export.discard()
+            .None
+        }
+        .Err(e) => .Some(e),
+    }
+}

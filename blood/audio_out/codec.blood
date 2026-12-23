@@ -1,0 +1,174 @@
+/// Windows' own Opus, AAC and MP3 decoders, fed one packet at a time.
+///
+/// They run in-process: opening one takes a few milliseconds, against hundreds for an ffmpeg child,
+/// and that is what keeps starting and seeking immediate.
+namespace audio_out
+
+@derive(Copy, Eq, Show)
+priv enum Codec { Opus, Aac, Mp3 }
+
+priv struct CodecFormat {
+    priv codec: Codec
+    priv rate: u32
+    priv channels: u32
+    /// The codec's own header: `OpusHead`, `HEAACWAVEINFO` or `MPEGLAYER3WAVEFORMAT` without its wave part.
+    priv header: Vec<u8>
+}
+
+/// An open decoder: the transform, and the one sample it writes its output into.
+priv linear struct PacketDecoder {
+    priv transform: u64
+    priv sample: u64
+    priv buffer: u64
+}
+
+priv fn media_type_audio() -> Guid { guid(0x7364_7561, 0, 0x10, 0x8000_00aa_0038_9b71) }
+priv fn wave_format(tag: u32) -> Guid { guid(tag, 0, 0x10, 0x8000_00aa_0038_9b71) }
+priv const WAVE_FLOAT: u32 = 3
+
+priv fn key_major() -> Guid { guid(0x48eb_a18e, 0xf8c9, 0x4687, 0xbf11_0a74_c9f9_6a8f) }
+priv fn key_subtype() -> Guid { guid(0xf7e3_4c9a, 0x42e8, 0x4714, 0xb74b_cb29_d72c_35e5) }
+priv fn key_channels() -> Guid { guid(0x37e4_8bf5, 0x645e, 0x4c5b, 0x89de_ada9_e29b_696a) }
+priv fn key_rate() -> Guid { guid(0x5fae_eae7, 0x0290, 0x4c31, 0x9e8a_c534_f68d_9dba) }
+priv fn key_byte_rate() -> Guid { guid(0x1aab_75c8, 0xcfef, 0x451c, 0xab95_ac03_4b8e_1731) }
+priv fn key_block_alignment() -> Guid { guid(0x322d_e230, 0x9eeb, 0x43bd, 0xab7a_ff41_2251_541d) }
+priv fn key_bits() -> Guid { guid(0xf2de_b57f, 0x40fa, 0x4764, 0xaa33_ed4f_2d1f_f669) }
+priv fn key_header() -> Guid { guid(0xb6bc_765f, 0x4c3b, 0x40a4, 0xbd51_2535_b66f_e09d) }
+priv fn iid_transform() -> Guid { guid(0xbf94_c121, 0x5b05, 0x4e6f, 0x8000_ba59_8961_414d) }
+
+priv fn Codec.class(c: Codec) -> Guid {
+    match c {
+        .Opus => guid(0x63e1_7c10, 0x2d43, 0x4c42, 0x8fe3_8d8b_63e4_6a6a),
+        .Aac => guid(0x32d1_86a7, 0x218f, 0x4c75, 0x8876_dd77_273a_8999),
+        .Mp3 => guid(0xbbee_a841, 0x0a63, 0x4f52, 0xa7ab_a9b3_a84e_d38a),
+    }
+}
+
+priv fn Codec.wave_tag(c: Codec) -> u32 {
+    match c { .Opus => 0x704f, .Aac => 0x1610, .Mp3 => 0x55 }
+}
+
+/// `MF_VERSION`, and start-up without the network parts.
+priv const MF_VERSION: u32 = 0x0002_0070
+priv const MF_LITE: u32 = 1
+priv const NEED_MORE_INPUT: u32 = 0xc00d_6d72
+priv const NOTIFY_BEGIN_STREAMING: u32 = 0x1000_0000
+priv const COMMAND_DRAIN: u32 = 1
+priv const INPROC_SERVER: u32 = 1
+/// The largest output any of the three decoders writes in one go fits in half a second of 48 kHz stereo.
+priv const OUTPUT_BYTES: u32 = 192_000
+
+priv fn set_input(transform: u64, format: CodecFormat) needs { Win } fails { WinError } {
+    let kind = 0u64
+    succeed(Win.mf_media_type(mut kind))?
+    defer com_release(kind)
+    let set_u32 = method(kind, 21)
+    let set_guid = method(kind, 24)
+    succeed(Win.set_guid(set_guid, kind, key_major(), media_type_audio()))?
+    succeed(Win.set_guid(set_guid, kind, key_subtype(), wave_format(format.codec.wave_tag())))?
+    succeed(Win.set_u32(set_u32, kind, key_rate(), format.rate))?
+    succeed(Win.set_u32(set_u32, kind, key_channels(), format.channels))?
+    succeed(Win.set_u32(set_u32, kind, key_bits(), 16))?
+    succeed(Win.set_u32(set_u32, kind, key_block_alignment(), 1))?
+    succeed(Win.set_u32(set_u32, kind, key_byte_rate(), 24_000))?
+    succeed(Win.set_blob(method(kind, 26), kind, key_header(), format.header, format.header.len().to_u32()))?
+    succeed(Win.call_u32_u64_u32(method(transform, 15), transform, 0, kind, 0))?
+}
+
+/// Picks the output type that is 32-bit float at the song's own rate and channel count.
+priv fn set_output(transform: u64, format: CodecFormat) needs { Win } fails { WinError } {
+    for i in 0..32u32 {
+        let kind = 0u64
+        succeed(Win.get_u64_at2(method(transform, 14), transform, 0, i, mut kind))?
+        defer com_release(kind)
+        let subtype = Guid { lo: 0, hi: 0 }
+        let rate = 0u32
+        let channels = 0u32
+        succeed(Win.get_guid(method(kind, 10), kind, key_subtype(), mut subtype))?
+        succeed(Win.get_key_u32(method(kind, 7), kind, key_rate(), mut rate))?
+        succeed(Win.get_key_u32(method(kind, 7), kind, key_channels(), mut channels))?
+        if subtype == wave_format(WAVE_FLOAT) && rate == format.rate && channels == format.channels {
+            succeed(Win.call_u32_u64_u32(method(transform, 16), transform, 0, kind, 0))?
+            return
+        }
+    }
+    fail WinError { code: 0 }
+}
+
+/// A sample holding one memory buffer of `size` bytes: `(sample, buffer)`, both owned by the caller.
+priv fn new_sample(size: u32) -> (u64, u64) needs { Win } fails { WinError } {
+    let sample = 0u64
+    let buffer = 0u64
+    succeed(Win.mf_sample(mut sample))?
+    errdefer com_release(sample)
+    succeed(Win.mf_memory_buffer(size, mut buffer))?
+    errdefer com_release(buffer)
+    succeed(Win.call_u64(method(sample, 42), sample, buffer))?
+    (sample, buffer)
+}
+
+/// Opens Windows' decoder for `format`. The thread must be in COM's apartment and Media Foundation started.
+priv fn decoder_open(format: CodecFormat) -> PacketDecoder needs { Win } fails { WinError } {
+    let transform = 0u64
+    succeed(Win.co_create(format.codec.class(), 0, INPROC_SERVER, iid_transform(), mut transform))?
+    errdefer com_release(transform)
+    set_input(transform, format)?
+    set_output(transform, format)?
+    succeed(Win.call_u32_u64(method(transform, 23), transform, NOTIFY_BEGIN_STREAMING, 0))?
+    let info = MftOutputInfo { flags: 0, size: 0, alignment: 0 }
+    succeed(Win.output_info(method(transform, 7), transform, 0, mut info))?
+    let (sample, buffer) = new_sample(std.num.max(info.size, OUTPUT_BYTES))?
+    PacketDecoder { transform, sample, buffer }
+}
+
+priv fn decoder_close(move d: PacketDecoder) needs { Win } {
+    let PacketDecoder { transform, sample, buffer } = move d
+    com_release(sample)
+    com_release(buffer)
+    com_release(transform)
+}
+
+/// Appends what the decoder has ready to `pcm`, as interleaved float frames.
+priv fn decoder_take(mut d: PacketDecoder, mut pcm: Vec<f32>) needs { Win } fails { WinError } {
+    loop {
+        succeed(Win.call_u32(method(d.buffer, 6), d.buffer, 0))?
+        let out = MftOutput { stream: 0, sample: d.sample }
+        let status = 0u32
+        let result = Win.process_output(method(d.transform, 25), d.transform, 0, 1, mut out, mut status)
+        com_release(out.events)
+        if result.to_u32() == NEED_MORE_INPUT { return }
+        succeed(result)?
+        let data = 0u64
+        let size = 0u32
+        succeed(Win.lock_buffer(method(d.buffer, 3), d.buffer, mut data, 0, mut size))?
+        let samples = size.to_u64() / 4
+        let block = Vec.filled(samples, 0.0f32)
+        let _ = Win.copy_out(mut block, data, samples * 4)
+        pcm.append_move(move block)
+        succeed(Win.call(method(d.buffer, 4), d.buffer))?
+        if samples == 0 { return }
+    }
+}
+
+/// Decodes one packet, appending the frames that come out to `pcm`. A decoder may hold frames back
+/// until the next packet or [[decoder_drain]].
+priv fn decoder_decode(mut d: PacketDecoder, packet: [u8], mut pcm: Vec<f32>) needs { Win } fails { WinError } {
+    let size = packet.len().to_u32()
+    let (sample, buffer) = new_sample(size)?
+    defer com_release(sample)
+    defer com_release(buffer)
+    let data = 0u64
+    let used = 0u32
+    succeed(Win.lock_buffer(method(buffer, 3), buffer, mut data, 0, mut used))?
+    let _ = Win.copy_in(data, packet, size.to_u64())
+    succeed(Win.call(method(buffer, 4), buffer))?
+    succeed(Win.call_u32(method(buffer, 6), buffer, size))?
+    succeed(Win.call_u32_u64_u32(method(d.transform, 24), d.transform, 0, sample, 0))?
+    decoder_take(mut d, mut pcm)?
+}
+
+/// Appends the frames the decoder still holds once the last packet is in.
+priv fn decoder_drain(mut d: PacketDecoder, mut pcm: Vec<f32>) needs { Win } fails { WinError } {
+    succeed(Win.call_u32_u64(method(d.transform, 23), d.transform, COMMAND_DRAIN, 0))?
+    decoder_take(mut d, mut pcm)?
+}

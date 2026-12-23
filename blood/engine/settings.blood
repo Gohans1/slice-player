@@ -1,0 +1,79 @@
+/// What the interface remembers between runs: one JSON object in the data folder. The engine keeps
+/// it safe and doesn't look inside.
+namespace engine
+
+/// As much as browsers let a page keep, where the old interface had this.
+const MAX_SETTINGS_BYTES: u64 = 5 * 1024 * 1024
+
+@derive(Eq, Show)
+pub enum SettingsError {
+    NotAnObject,
+    TooLarge,
+    Unwritable { reason: str },
+}
+
+pub shareable service Settings {
+    fn all() -> std.json.Value
+    /// Sets the keys of `changes`, leaves the others alone and removes those that are `null`. After a
+    /// failure nothing has changed.
+    fn change(changes: std.json.Value) fails { SettingsError }
+}
+
+/// The settings in the file at `path`. A file that can't be read is set aside as `<path>.broken` and
+/// the settings start empty.
+pub layer Settings.File(path: str): Settings needs { std.sys.Fs, std.sys.Stdio } {
+    let values: Shared<Mutex<std.json.Value>> = opened_settings(path)
+
+    fn all() -> std.json.Value { values.with_mutex { values => values.clone() } }
+    fn change(changes: std.json.Value) fails { SettingsError } {
+        values.with_mutex { values =>
+            let changed = merged(values, changes)?
+            let text = changed.encode()
+            if text.len() > MAX_SETTINGS_BYTES { fail .TooLarge }
+            // Replaces the file in one step, so a crash leaves the old one or the new one.
+            std.sys.Fs.write(path, std.bytes.of_str(text).clone()) catch { e => fail .Unwritable("$e") }
+            values = changed
+        }
+    }
+}
+
+priv fn merged(values: std.json.Value, changes: std.json.Value) -> std.json.Value fails { SettingsError } {
+    let .Object { keys: changed_keys, values: changed_values } = changes else { fail .NotAnObject }
+    let kept = std.json.object()
+    if values is .Object { keys, values: old_values } {
+        for i in 0..keys.len() {
+            if changes.get_view(keys.get(i)) is .None { kept.push(keys.get(i), old_values.get(i).clone()) }
+        }
+    }
+    for i in 0..changed_keys.len() {
+        if !(changed_values.get(i) is .Null) { kept.push(changed_keys.get(i), changed_values.get(i).clone()) }
+    }
+    kept.finish()
+}
+
+priv fn opened_settings(path: str) -> Shared<Mutex<std.json.Value>> needs { std.sys.Fs, std.sys.Stdio } {
+    Shared.new_mutex(load_settings(path))
+}
+
+priv fn load_settings(path: str) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return std.json.object().finish(),
+        e => return set_aside(path, "$e"),
+    }
+    let values = std.json.Value.parse(std.text.from_utf8_lossy(bytes)) catch { e => return set_aside(path, e.format()) }
+    if values is .Object { .. } { values } else { set_aside(path, "it holds no object") }
+}
+
+priv fn set_aside(path: str, problem: str) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[Settings] starting with empty settings, the file is broken: $problem")
+    std.sys.Fs.rename(path, "$path.broken") catch { e => std.sys.Stdio.eprintln("[Settings] could not keep the broken file: $e") }
+    std.json.object().finish()
+}
+
+priv fn change_settings(changes: std.json.Value) needs { Settings, std.sys.Stdio } fails { engine_api.Error } {
+    Settings.change(changes) catch {
+        SettingsError.NotAnObject => fail .Invalid("Settings must be a JSON object"),
+        SettingsError.TooLarge => fail .TooLarge("Settings exceed the 5MB limit"),
+        SettingsError.Unwritable(reason) => fail internal("settings: $reason"),
+    }
+}

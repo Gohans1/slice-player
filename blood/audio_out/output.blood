@@ -1,0 +1,173 @@
+/// The role that keeps the device fed. While the device runs it never waits for anything else: it only
+/// tries the desk's lock, and allocates nothing. Without a device it lets time pass at the same pace, so
+/// songs go on and the app stays the same.
+namespace audio_out
+
+priv const NS_PER_SECOND: u64 = 1_000_000_000
+/// A running device that asks for nothing this long is gone, as after the PC slept.
+priv const DEVICE_SILENT_MS: u32 = 2000
+/// How often a missing device is looked for.
+priv const RETRY_NS: u64 = 2_000_000_000
+/// How long the device runs on in silence after the last song, so the next one starts at once. Then it
+/// rests: a running device keeps the PC from sleeping.
+priv const REST_AFTER_NS: u64 = 5_000_000_000
+/// One step of the time that passes without a device.
+priv const SILENT_STEP_MS: u32 = 10
+
+priv linear enum Link {
+    /// Nothing is open; the next try is at `retry_at`.
+    Missing { retry_at: u64 }
+    Running { device: Device }
+    /// Open and stopped, until a deck plays.
+    Resting { device: Device }
+}
+
+priv struct Output {
+    priv mixer: Mixer
+    /// Where a block is mixed: as long as the longest one asked for.
+    priv block: Vec<f32>
+    /// The end of the last block mixed without a device.
+    priv mixed_until: u64
+    priv last_sound: u64
+}
+
+priv fn output_run(m: Machine) needs { Win, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let o = Output { mixer: mixer_new(FIRST_RATE), block: Vec.filled(FIRST_RATE.to_u64() / 5, 0.0), mixed_until: now, last_sound: now }
+    let link: Link = .Missing { retry_at: 0 }
+    while !is_closing(m.gear) {
+        link = match move link {
+            .Missing { retry_at } => missing_step(m, mut o, retry_at),
+            .Running { device } => running_step(m, mut o, move device),
+            .Resting { device } => resting_step(m, mut o, move device),
+        }
+    }
+    match move link {
+        .Missing { .. } => (),
+        .Running { device } | .Resting { device } => device_close(move device),
+    }
+}
+
+/// Trades with the desk. `queued` is what was mixed and not heard yet. Returns whether Windows now
+/// prefers another device.
+priv fn trade(mut o: Output, mut d: Desk, queued: u64, now: u64) -> bool {
+    for (slot, command) in d.commands { mixer_apply(mut o.mixer, slot, command) }
+    d.commands.clear()
+    for n in o.mixer.news { d.news.push(n) }
+    o.mixer.news.clear()
+    for i in 0..DECKS { d.heads[i] = mixer_head(o.mixer, i) }
+    d.queued = queued
+    d.written_at = now
+    d.is_device_outdated
+}
+
+/// Trades while no device runs. Nothing has to be on time then, so this waits for the desk: whoever is
+/// about to sleep must not leave a command behind, because the pulse that came with it is spent.
+priv fn trade_at_rest(m: Machine, mut o: Output, now: u64) { m.desk.with { mut d => let _ = trade(mut o, mut d, 0, now) } }
+
+/// Tells the engine what it plays on, with a new mixer if the rate is another.
+priv fn announce(m: Machine, mut o: Output, state: playback.OutputState, rate: u32, device: Option<DeviceId>) {
+    if rate != o.mixer.rate {
+        o.mixer = mixer_new(rate)
+        m.desk.with { mut d =>
+            d.mixer += 1
+            d.rate = rate
+            d.commands.clear()
+            d.news.clear()
+        }
+    }
+    m.desk.with { mut d =>
+        d.output = state
+        d.device = device.clone()
+        d.is_device_outdated = false
+    }
+}
+
+/// Opens the default device and starts it on a buffer of sound.
+priv fn connect(m: Machine, mut o: Output) -> Link needs { Win, std.sys.Clock } {
+    match move (try device_open(m.gear.pulse)) {
+        .Ok(device) => {
+            announce(m, mut o, .Ready, device.rate, .Some(device.id.clone()))
+            if o.block.len() < device.capacity * 2 { o.block = Vec.filled(device.capacity * 2, 0.0) }
+            if (try start(m, mut o, device)) is .Ok(_) { return .Running { device: move device } }
+            device_close(move device)
+            lose(m, mut o)
+        }
+        .Err(_) => lose(m, mut o),
+    }
+}
+
+priv fn lose(m: Machine, mut o: Output) -> Link needs { std.sys.Clock } {
+    announce(m, mut o, .Silent, o.mixer.rate, .None)
+    let now = std.sys.Clock.now()
+    o.mixed_until = now
+    .Missing { retry_at: now + RETRY_NS }
+}
+
+/// Starts the device on a buffer of sound.
+priv fn start(m: Machine, mut o: Output, device: Device) needs { Win, std.sys.Clock } fails { WinError } {
+    let _ = fill(m, mut o, device)?
+    device_start(device)?
+}
+
+/// Fills the device's buffer up. Returns whether Windows now prefers another device.
+priv fn fill(m: Machine, mut o: Output, device: Device) -> bool needs { Win, std.sys.Clock } fails { WinError } {
+    let queued = device_queued(device)?
+    let now = std.sys.Clock.now()
+    // A desk that is taken is free again at the next block.
+    let is_outdated = m.desk.try_with { mut d => trade(mut o, mut d, queued + device.latency, now) } ?? false
+    if mixer_is_heard(o.mixer) { o.last_sound = now }
+    let samples = (device.capacity - queued) * 2
+    if samples > 0 {
+        mixer_render(mut o.mixer, m.gear.rings, mut o.block[0..samples])
+        device_write(device, o.block[0..samples])?
+    }
+    is_outdated
+}
+
+priv fn running_step(m: Machine, mut o: Output, move device: Device) -> Link needs { Win, std.sys.Clock } {
+    let is_alive = Win.wait(m.gear.pulse, DEVICE_SILENT_MS) == 0
+    let filled = try { fill(m, mut o, device)? }
+    // A device that is gone is replaced right away by the one Windows moved on to.
+    if !is_alive || filled is .Err(_) | .Ok(true) {
+        device_close(move device)
+        return connect(m, mut o)
+    }
+    if std.sys.Clock.now().saturating_sub(o.last_sound) < REST_AFTER_NS { return .Running { device: move device } }
+    if (try device_stop(device)) is .Err(_) {
+        device_close(move device)
+        return lose(m, mut o)
+    }
+    .Resting { device: move device }
+}
+
+priv fn resting_step(m: Machine, mut o: Output, move device: Device) -> Link needs { Win, std.sys.Clock } {
+    trade_at_rest(m, mut o, std.sys.Clock.now())
+    if !mixer_is_heard(o.mixer) {
+        let _ = Win.wait(m.gear.pulse, std.u32.MAX)
+        return .Resting { device: move device }
+    }
+    o.last_sound = std.sys.Clock.now()
+    // Nobody watched the devices while nothing played, and the PC may have slept.
+    let is_default = default_device_id() == .Some(device.id.clone())
+    if is_default && (try start(m, mut o, device)) is .Ok(_) { return .Running { device: move device } }
+    device_close(move device)
+    connect(m, mut o)
+}
+
+/// Mixes for nobody, at the pace a device would.
+priv fn missing_step(m: Machine, mut o: Output, retry_at: u64) -> Link needs { Win, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= retry_at { return connect(m, mut o) }
+    trade_at_rest(m, mut o, now)
+    let is_heard = mixer_is_heard(o.mixer)
+    let rate = o.mixer.rate.to_u64()
+    let frames = now.saturating_sub(o.mixed_until) / 1000 * rate / 1_000_000
+    let samples = std.num.min(frames * 2, o.block.len())
+    if is_heard && samples > 0 { mixer_render(mut o.mixer, m.gear.rings, mut o.block[0..samples]) }
+    // What didn't fit in the block is time the machine slept: nobody missed it.
+    if !is_heard || samples < frames * 2 { o.mixed_until = now }
+    else { o.mixed_until += frames * NS_PER_SECOND / rate }
+    let _ = Win.wait(m.gear.pulse, if is_heard { SILENT_STEP_MS } else { ((retry_at - now) / NS_PER_MS).to_u32() + 1 })
+    .Missing { retry_at }
+}

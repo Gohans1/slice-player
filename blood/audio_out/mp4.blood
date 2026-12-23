@@ -1,0 +1,261 @@
+/// AAC-LC in MP4 (`.m4a`): the sample tables of the first sound track.
+namespace audio_out
+
+/// Every AAC-LC packet decodes to this many frames.
+priv const AAC_FRAMES: u64 = 1024
+/// The longest packet ADTS, AAC's own container, has room for.
+priv const AAC_PACKET_MAX: u32 = 8191
+/// The first block after a jump lacks its overlap with the block before, and the decoder's noise
+/// substitution settles within the next.
+priv const AAC_PREROLL: u64 = 3
+/// No music file has more metadata than this; a bigger `moov` is a broken size field.
+priv const MOOV_MAX: u64 = 67_108_864
+/// A day of sound at 96 kHz, rounded up: no song has more packets.
+priv const PACKETS_MAX: u64 = 8_388_608
+
+priv struct AacStream {
+    priv rate: u32
+    priv channels: u32
+    priv header: Vec<u8>
+    /// Offset and size of each packet.
+    priv packets: Vec<(u64, u32)>
+    /// Frames the encoder put before the song, which the edit list tells players to drop.
+    priv priming: u64
+    priv frames: u64
+    priv next: u64 = 0
+}
+
+/// Where a box's body starts and the box ends, counted from its first byte.
+@derive(Copy)
+priv struct BoxSize { priv body: u64, priv end: u64 }
+
+/// Reads the size a box starts with. `left` is how far whatever holds the box goes on from there.
+priv fn box_size(head: [u8], left: u64) -> BoxSize fails { playback.SongError } {
+    if head.len() < 8 { fail .Damaged }
+    let end = std.bytes.load_u32_be(head, 0).to_u64()
+    let body = 8u64
+    if end == 1 {
+        if head.len() < 16 { fail .Damaged }
+        end = std.bytes.load_u64_be(head, 8)
+        body = 16
+    } else if end == 0 {
+        end = left
+    }
+    if end < body || end > left { fail .Damaged }
+    BoxSize { body, end }
+}
+
+/// The body of the first `kind` box among the boxes in `data`, and the boxes behind it.
+priv fn split_box(data: [u8], kind: [u8]) -> Option<([u8], [u8])> from { data } fails { playback.SongError } {
+    let at = 0u64
+    while at + 8 <= data.len() {
+        let size = box_size(data[at..], data.len() - at)?
+        if std.bytes.eq(data[at + 4..at + 8], kind) { return .Some((data[at + size.body..at + size.end], data[at + size.end..])) }
+        at += size.end
+    }
+    .None
+}
+
+priv fn find_box(data: [u8], kind: [u8]) -> Option<[u8]> from { data } fails { playback.SongError } {
+    if split_box(data, kind)? is .Some((body, _)) { .Some(body) } else { .None }
+}
+
+priv fn need_box(data: [u8], kind: [u8]) -> [u8] from { data } fails { playback.SongError } {
+    find_box(data, kind)? ?? fail .Damaged
+}
+
+/// The `moov` box, wherever it is in the file. A fragmented file keeps its tables elsewhere.
+priv fn read_moov(mut f: SongFile) -> Vec<u8> needs { std.sys.Fs } fails { playback.SongError } {
+    let at = 0u64
+    let end = f.size
+    while at + 8 <= end {
+        let head = file_bytes(mut f, at, 16)?
+        let size = box_size(head, end - at)?
+        if at == 0 && !std.bytes.eq(head[4..8], b"ftyp") { fail .Unsupported }
+        if std.bytes.eq(head[4..8], b"moov") {
+            if size.end > MOOV_MAX { fail .Damaged }
+            return file_exactly(mut f, at + size.body, size.end - size.body)?.to_vec()
+        }
+        at += size.end
+    }
+    fail .Damaged
+}
+
+/// Reads one `esds` descriptor head: `(tag, body start, body length)`.
+priv fn descriptor(data: [u8], at: u64) -> (u8, u64, u64) fails { playback.SongError } {
+    if at + 2 > data.len() { fail .Damaged }
+    let tag = data[at]
+    let length = 0u64
+    for i in 1..5u64 {
+        if at + i >= data.len() { fail .Damaged }
+        length = (length << 7) | (data[at + i] & 127).to_u64()
+        if data[at + i] < 128 {
+            if length > data.len() - (at + i + 1) { fail .Damaged }
+            return (tag, at + i + 1, length)
+        }
+    }
+    fail .Damaged
+}
+
+/// The `AudioSpecificConfig` inside an `esds` box.
+priv fn specific_config(esds: [u8]) -> Vec<u8> fails { playback.SongError } {
+    let (es_tag, es, _) = descriptor(esds, 4)?
+    if es_tag != 3 || es + 3 > esds.len() { fail .Damaged }
+    let flags = esds[es + 2]
+    // Stream dependence, URL and clock reference fields never occur in music files.
+    if (flags & 0xe0) != 0 { fail .Unsupported }
+    let (config_tag, config, _) = descriptor(esds, es + 3)?
+    if config_tag != 4 || config + 13 > esds.len() { fail .Damaged }
+    if esds[config] != 0x40 { fail .Unsupported }
+    let (tag, at, length) = descriptor(esds, config + 13)?
+    if tag != 5 || length < 2 { fail .Damaged }
+    esds[at..at + length].to_vec()
+}
+
+priv const AAC_RATES: [u32; 13] = [
+    96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000, 7_350,
+]
+
+/// `(rate, channels)` of a plain AAC-LC stream. A low rate usually hides HE-AAC, which decodes to
+/// twice that rate without the header saying so; ffmpeg gets those.
+priv fn lc_format(config: [u8]) -> (u32, u32) fails { playback.SongError } {
+    let object = config[0] >> 3
+    let index = (((config[0] & 7) << 1) | (config[1] >> 7)).to_u64()
+    let channels = ((config[1] >> 3) & 15).to_u32()
+    if object != 2 || index > 5 || channels == 0 || channels > 2 { fail .Unsupported }
+    // 960-frame blocks.
+    if (config[1] & 4) != 0 { fail .Unsupported }
+    (AAC_RATES[index], channels)
+}
+
+/// Checks that a table box holds `count` entries of `width` bytes after `head`, and returns the count.
+priv fn table_count(table: [u8], head: u64, width: u64) -> u64 fails { playback.SongError } {
+    if table.len() < head { fail .Damaged }
+    let count = std.bytes.load_u32_be(table, head - 4).to_u64()
+    if count > (table.len() - head) / width { fail .Damaged }
+    count
+}
+
+/// Offset and size of every packet, from the `stsz`, `stsc` and `stco`/`co64` tables. When all packets
+/// are the same size, the table is only a number: `file_size` tells whether there can be that many.
+priv fn packet_table(stbl: [u8], file_size: u64) -> Vec<(u64, u32)> fails { playback.SongError } {
+    let sizes = need_box(stbl, b"stsz")?
+    if sizes.len() < 12 { fail .Damaged }
+    let fixed = std.bytes.load_u32_be(sizes, 4)
+    let count = std.bytes.load_u32_be(sizes, 8).to_u64()
+    if fixed == 0 { count = table_count(sizes, 12, 4)? } else if count > file_size / fixed.to_u64() { fail .Damaged }
+    if count > PACKETS_MAX { fail .Damaged }
+    let runs = need_box(stbl, b"stsc")?
+    let run_count = table_count(runs, 8, 12)?
+    let wide = find_box(stbl, b"co64")?
+    let chunks = wide ?? need_box(stbl, b"stco")?
+    let width = if wide is .Some(_) { 8u64 } else { 4 }
+    let chunk_count = table_count(chunks, 8, width)?
+
+    let packets: Vec<(u64, u32)> = []
+    let run = 0u64
+    for chunk in 0..chunk_count {
+        while run + 1 < run_count && std.bytes.load_u32_be(runs, 8 + (run + 1) * 12).to_u64() <= chunk + 1 { run += 1 }
+        if run >= run_count { fail .Damaged }
+        let offset = if width == 8 { std.bytes.load_u64_be(chunks, 8 + chunk * 8) } else { std.bytes.load_u32_be(chunks, 8 + chunk * 4).to_u64() }
+        for _ in 0..std.bytes.load_u32_be(runs, 8 + run * 12 + 4) {
+            if packets.len() == count { return packets }
+            let size = if fixed != 0 { fixed } else { std.bytes.load_u32_be(sizes, 12 + packets.len() * 4) }
+            packets.push((offset, size))
+            offset = offset.saturating_add(size.to_u64())
+        }
+    }
+    packets
+}
+
+priv fn is_inside(packet: (u64, u32), file_size: u64) -> bool {
+    let (at, size) = packet
+    at <= file_size && size.to_u64() <= file_size - at
+}
+
+/// `(priming, length)` in frames of the song's rate, from the edit list; `None` when there isn't one.
+priv fn edit(trak: [u8], movie_scale: u64, rate: u64) -> Option<(u64, u64)> fails { playback.SongError } {
+    let .Some(edts) = find_box(trak, b"edts")? else { return .None }
+    let .Some(elst) = find_box(edts, b"elst")? else { return .None }
+    if elst.len() < 8 || movie_scale == 0 { fail .Damaged }
+    let is_wide = elst[0] == 1
+    let count = table_count(elst, 8, if is_wide { 20 } else { 12 })?
+    // One edit is encoder delay. More than one, or an empty one, rearranges the track.
+    if count != 1 { fail .Unsupported }
+    let length = if is_wide { std.bytes.load_u64_be(elst, 8) } else { std.bytes.load_u32_be(elst, 8).to_u64() }
+    let start = if is_wide { std.bytes.load_u64_be(elst, 16).to_i64() } else { std.bytes.load_u32_be(elst, 12).to_i32().to_i64() }
+    if start < 0 { fail .Unsupported }
+    .Some((start.to_u64(), std.num.min(length, std.u32.MAX_U64) * rate / movie_scale))
+}
+
+priv fn is_sound(trak: [u8]) -> bool fails { playback.SongError } {
+    let hdlr = need_box(need_box(trak, b"mdia")?, b"hdlr")?
+    hdlr.len() >= 12 && std.bytes.eq(hdlr[8..12], b"soun")
+}
+
+/// The body of the first sound track.
+priv fn sound_track(moov: [u8]) -> [u8] from { moov } fails { playback.SongError } {
+    let rest = moov
+    loop {
+        let (trak, behind) = split_box(rest, b"trak")? ?? fail .Unsupported
+        if is_sound(trak)? { return trak }
+        rest = behind
+    }
+}
+
+/// `timescale` of an `mvhd` or `mdhd` box.
+priv fn timescale(header: [u8]) -> u64 fails { playback.SongError } {
+    let at = if header.len() > 0 && header[0] == 1 { 20u64 } else { 12 }
+    if header.len() < at + 4 { fail .Damaged }
+    std.bytes.load_u32_be(header, at).to_u64()
+}
+
+priv fn aac_open(mut f: SongFile) -> AacStream needs { std.sys.Fs } fails { playback.SongError } {
+    let moov = read_moov(mut f)?
+    let trak = sound_track(moov)?
+    let mdia = need_box(trak, b"mdia")?
+    let stbl = need_box(need_box(mdia, b"minf")?, b"stbl")?
+    let stsd = need_box(stbl, b"stsd")?
+    if stsd.len() < 8 { fail .Damaged }
+    let entry = find_box(stsd[8..], b"mp4a")? ?? fail .Unsupported
+    if entry.len() < 28 { fail .Damaged }
+    // Version 0 of the entry; QuickTime's longer ones hold other things than AAC.
+    if std.bytes.load_u16_be(entry, 8) != 0 { fail .Unsupported }
+    let config = specific_config(need_box(entry[28..], b"esds")?)?
+    let (rate, channels) = lc_format(config)?
+    if timescale(need_box(mdia, b"mdhd")?)? != rate.to_u64() { fail .Unsupported }
+
+    let packets = packet_table(stbl, f.size)?
+    // A file cut off ends with the last packet it has in full.
+    let whole = packets.len()
+    while whole > 0 && !is_inside(packets[whole - 1], f.size) { whole -= 1 }
+    packets.truncate(whole)
+    // A fragmented file has empty tables here.
+    if packets.len() == 0 { fail .Unsupported }
+    let decoded = packets.len() * AAC_FRAMES
+    let movie_scale = timescale(need_box(moov, b"mvhd")?)?
+    let (priming, length) = edit(trak, movie_scale, rate.to_u64())? ?? (0, decoded)
+    if priming > decoded { fail .Damaged }
+    // HEAACWAVEINFO past its wave part: raw packets, profile unspecified.
+    let header: Vec<u8> = Vec.filled(12, 0)
+    header.append_copy(config)
+    AacStream { rate, channels, header, packets, priming, frames: std.num.min(length, decoded - priming) }
+}
+
+/// Moves to the packet at least the pre-roll ahead of song frame `frame`, and returns the song frame
+/// it decodes to.
+priv fn aac_seek(mut s: AacStream, frame: u64) -> i64 {
+    s.next = std.num.min((frame + s.priming) / AAC_FRAMES, s.packets.len()).saturating_sub(AAC_PREROLL)
+    (s.next * AAC_FRAMES).to_i64() - s.priming.to_i64()
+}
+
+/// The next packet; `None` after the last one.
+priv fn aac_next(mut s: AacStream, mut f: SongFile) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { playback.SongError } {
+    if s.next >= s.packets.len() { return .None }
+    let (at, size) = s.packets[s.next]
+    if size > AAC_PACKET_MAX { fail .Damaged }
+    s.next += 1
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(file_exactly(mut f, at, size.to_u64())?)
+    .Some(move packet)
+}

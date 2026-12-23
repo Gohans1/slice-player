@@ -1,0 +1,44 @@
+namespace ingest
+
+test "two links at a time ask yt-dlp, twenty wait in line and the next is turned away" {
+    let state = IngestState.new()
+    let operations = Vec.from_fn(23, { _ => state.begin(.None) ?? 0 })
+    for i in 0..2 { assert state.metadata_turn(operations[i]) == .Now }
+    for i in 2..22 { assert state.metadata_turn(operations[i]) == .Later }
+    assert state.metadata_turn(operations[22]) == .LineIsFull
+    state.end(operations[5])
+    assert state.metadata_turn(operations[2]) == .Later
+    state.leave_metadata_line(operations[0])
+    assert state.metadata_turn(operations[2]) == .Now
+    assert state.metadata_turn(operations[22]) == .Later
+}
+
+test "a download queued during a pause waits for its end" {
+    let state = IngestState.new()
+    assert state.queue_download("yt_1", "u1")
+    assert !state.queue_download("yt_1", "u1")
+    state.pause_depth += 1
+    assert !state.queue_download("yt_2", "u2")
+    assert state.take_download() == .None
+    state.pause_depth -= 1
+    assert state.take_download() == .Some(Download { track_id: "yt_1", url: "u1" })
+    assert !state.queue_download("yt_1", "u1")
+    assert state.download_order() == ["yt_1"]
+    state.cancel_track("yt_1")
+    assert state.is_download_cancelled()
+    assert state.finish_download()
+    assert !state.is_ingesting_track("yt_1")
+    assert !state.is_settled()
+    assert state.take_download() == .None
+    assert state.is_settled()
+}
+
+test "cookies that failed rest for five minutes or until they are replaced" {
+    let state = IngestState.new()
+    let written = std.time.Timestamp { ns: 1 }
+    assert state.may_use_cookies(written, 0)
+    state.cookies.failed_at = .Some(1000)
+    assert !state.may_use_cookies(written, 1000 + COOKIE_COOLDOWN_NS)
+    assert state.may_use_cookies(written, 1001 + COOKIE_COOLDOWN_NS)
+    assert state.may_use_cookies(std.time.Timestamp { ns: 2 }, 1000)
+}

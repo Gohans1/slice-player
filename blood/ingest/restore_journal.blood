@@ -1,0 +1,177 @@
+/// The swap of a restore, written down before it starts. As long as the journal exists, the old
+/// library can be put back from it, also by the next start after a crash or a power cut. Deleting it
+/// is what makes the new library final.
+///
+/// Every folder that receives files has a `.slice-restore` folder in it with `<n>.incoming` and
+/// `<n>.previous`: on the same disk, so that each step of the swap is a rename.
+namespace ingest
+
+const JOURNAL_FILE: str = ".slice-restore.json"
+const STAGING_FOLDER: str = ".slice-restore"
+
+@derive(Copy, Eq, Show, std.Json)
+enum RestorePlace {
+    Database
+    /// SQLite's files beside the database. It applies them to whichever database it finds there, so
+    /// those of one library must never meet the database of the other: that corrupts it.
+    DatabaseJournal
+    DatabaseWal
+    DatabaseShm
+    Cookies
+    Audio
+    Cover
+}
+
+const SQLITE_FILES: [RestorePlace; 3] = [.DatabaseJournal, .DatabaseWal, .DatabaseShm]
+
+@derive(Eq, Show, std.Json)
+struct RestoredFile {
+    place: RestorePlace,
+    /// Of songs and covers, "" for the rest.
+    name: str,
+    number: u64,
+    /// Whether the old library had a file there.
+    had_original: bool,
+}
+
+fn RestoredFile.of(part: ArchivePart, number: u64) -> RestoredFile {
+    let (place, name): (RestorePlace, str) = match part {
+        .Database | .Manifest => (.Database, ""),
+        .Cookies => (.Cookies, ""),
+        .Audio(name) => (.Audio, name.clone()),
+        .Cover(name) => (.Cover, name.clone()),
+    }
+    RestoredFile { place, name, number, had_original: false }
+}
+
+fn RestoredFile.folder(f: RestoredFile, paths: LibraryPaths) -> str {
+    match f.place {
+        .Database | .DatabaseJournal | .DatabaseWal | .DatabaseShm => database_folder(paths),
+        .Cookies => paths.data_dir.clone(),
+        .Audio => paths.audio_dir.clone(),
+        .Cover => paths.thumbs_dir.clone(),
+    }
+}
+
+fn RestoredFile.target(f: RestoredFile, paths: LibraryPaths) -> str {
+    match f.place {
+        .Database => paths.db_path.clone(),
+        .DatabaseJournal => "${paths.db_path}-journal",
+        .DatabaseWal => "${paths.db_path}-wal",
+        .DatabaseShm => "${paths.db_path}-shm",
+        .Cookies => paths.cookie_path.clone(),
+        .Audio | .Cover => path_in(f.folder(paths), f.name),
+    }
+}
+
+fn RestoredFile.incoming(f: RestoredFile, paths: LibraryPaths) -> str {
+    path_in(path_in(f.folder(paths), STAGING_FOLDER), "${f.number}.incoming")
+}
+
+fn RestoredFile.previous(f: RestoredFile, paths: LibraryPaths) -> str {
+    path_in(path_in(f.folder(paths), STAGING_FOLDER), "${f.number}.previous")
+}
+
+fn RestoredFile.is_replaced(f: RestoredFile) -> bool { !std.slice.any(SQLITE_FILES, { place => place == f.place }) }
+
+priv fn database_folder(paths: LibraryPaths) -> str {
+    std.path.parent_in(std.path.host_flavor(), paths.db_path) ?? paths.data_dir.clone()
+}
+
+priv fn journal_path(paths: LibraryPaths) -> str { path_in(paths.data_dir, JOURNAL_FILE) }
+
+priv fn staging_folders(paths: LibraryPaths) -> Vec<str> {
+    [path_in(folder, STAGING_FOLDER) for folder in [database_folder(paths), paths.data_dir.clone(), paths.audio_dir.clone(), paths.thumbs_dir.clone()]]
+}
+
+/// Only without a journal: with one, the old library may be in there.
+priv fn clear_staging(paths: LibraryPaths) needs { std.sys.Fs, std.sys.Stdio } {
+    for folder in staging_folders(paths) { remove_folder(folder) }
+}
+
+/// Completes the list of what the swap will touch and writes it to disk.
+priv fn write_journal(incoming: [RestoredFile], paths: LibraryPaths) -> Vec<RestoredFile>
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { BackupError }
+{
+    // The database goes in only once the old one's own files are out of its way.
+    let files: Vec<RestoredFile> = []
+    for place in SQLITE_FILES { files.push(RestoredFile { place, name: "", number: incoming.len() + files.len(), had_original: false }) }
+    for file in incoming { files.push(file.clone()) }
+    for file in mut files {
+        let target = file.target(paths)
+        file.had_original = is_present(target) catch { e => fail refusal_of(e) }
+        if file.had_original && !media.is_regular_non_symlink_file(target) {
+            fail refusal("Restore destination is not a regular file: $target")
+        }
+        std.sys.Fs.make_dir_all(path_in(file.folder(paths), STAGING_FOLDER)) catch { e => fail refusal_of(e) }
+    }
+    let draft = "${journal_path(paths)}.tmp"
+    errdefer remove_quietly(draft)
+    write_synced(draft, std.json.encode(files)) catch { e => fail refusal_of(e) }
+    std.sys.Fs.rename(draft, journal_path(paths)) catch { e => fail refusal_of(e) }
+    files
+}
+
+priv fn write_synced(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.close_quiet(move file)
+    std.sys.Fs.write_all(file, std.bytes.of_str(text))?
+    std.sys.Fs.sync(file, .Stable)?
+}
+
+/// The old files move aside and the new ones take their places.
+priv fn swap_in(files: [RestoredFile], paths: LibraryPaths) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for file in files {
+        if file.had_original { std.sys.Fs.rename(file.target(paths), file.previous(paths))? }
+        if file.is_replaced() { std.sys.Fs.rename(file.incoming(paths), file.target(paths))? }
+    }
+}
+
+/// Puts every old file back, wherever the swap or an earlier attempt at this stopped, and deletes the
+/// journal. Returns what went wrong; then the journal stays for another attempt. The database must
+/// be closed.
+priv fn roll_back(files: [RestoredFile], paths: LibraryPaths) -> Vec<str> needs { std.sys.Fs } {
+    let problems: Vec<str> = []
+    let left = files.len()
+    while left > 0 {
+        left -= 1
+        put_back(files[left], paths) catch { e => problems.push("$e") }
+    }
+    if problems.is_empty() {
+        std.sys.Fs.remove(journal_path(paths)) catch { e => problems.push("$e") }
+    }
+    problems
+}
+
+priv fn put_back(file: RestoredFile, paths: LibraryPaths) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let has_previous = is_present(file.previous(paths))?
+    // An old file that isn't in the staging folder is still, or again, in its place.
+    if !has_previous && file.had_original { return }
+    // Nothing was there before, and the new file hasn't been moved there.
+    if !has_previous && file.is_replaced() && is_present(file.incoming(paths))? { return }
+    if is_present(file.target(paths))? { std.sys.Fs.remove(file.target(paths))? }
+    if has_previous { std.sys.Fs.rename(file.previous(paths), file.target(paths))? }
+}
+
+/// Undoes a restore that a crash or a power cut interrupted. The engine calls this at startup, before
+/// it opens the database, and doesn't open it if this fails.
+pub fn recover_interrupted_restore(paths: LibraryPaths) needs { std.sys.Fs, std.sys.Stdio } fails { BackupError } {
+    let has_journal = is_present(journal_path(paths)) catch { e => fail refusal(sanitize_internal_paths("$e")) }
+    if has_journal {
+        let files = read_journal(paths) catch { e => fail presentable(e) }
+        let problems = roll_back(files, paths)
+        if !problems.is_empty() { fail rollback_failure(paths, "interrupted restore", problems) }
+    }
+    clear_staging(paths)
+}
+
+priv fn read_journal(paths: LibraryPaths) -> Vec<RestoredFile> needs { std.sys.Fs } fails { BackupError } {
+    let bytes = std.sys.Fs.read(journal_path(paths)) catch { e => fail refusal_of(e) }
+    std.json.decode<Vec<RestoredFile>>(std.text.from_utf8_lossy(bytes)) catch { e => fail refusal("Restore journal is unreadable: $e") }
+}
+
+priv fn rollback_failure(paths: LibraryPaths, restore_error: str, problems: Vec<str>) -> BackupError needs { std.sys.Fs } {
+    let folders = std.text.join(staging_folders(paths), ", ")
+    refusal(sanitize_internal_paths("Restore rollback failed; recovery files retained in: $folders ($restore_error; ${std.text.join(problems, "; ")})"))
+}

@@ -1,0 +1,17 @@
+namespace ingest
+
+test "home folders and the working directory are hidden, whatever surrounds them" {
+    provide { std.sys.Host } {
+        assert sanitize_internal_paths(r"C:\Users\Nguyễn\Music\a.mp3: not found") == r"[USER_HOME]\Music\a.mp3: not found"
+        assert sanitize_internal_paths("open '/home/lan/a.mp3' and /Users/minh") == "open '[USER_HOME]/a.mp3' and [USER_HOME]"
+        let here = std.sys.Fs.resolve(".")?
+        assert sanitize_internal_paths("$here\\data\\x.opus") == "[PROJECT_DIR]\\data\\x.opus"
+        assert sanitize_internal_paths("${here.replace("\\", "/")}/data/x.opus") == "[PROJECT_DIR]/data/x.opus"
+    }
+}
+
+test "Vietnamese names right after a drive letter don't break anything" {
+    provide { std.sys.Host } {
+        for text in [r"D:\ạảãâ\bài hát.mp3", "ẠẢ:", r"é:\users\x", ""] { assert sanitize_internal_paths(text) == text }
+    }
+}

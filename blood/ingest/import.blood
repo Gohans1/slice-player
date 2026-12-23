@@ -1,0 +1,113 @@
+/// Replaces the library by one from a backup. First everything in the archive is checked and put
+/// beside its destination. Then all that writes to the library stops, the database closes and the
+/// files change places by renames, each of which can be undone until the last one is done.
+namespace ingest
+
+/// Restores the archive at `path`, unless other backup work is running.
+pub fn import_library_archive(path: str) -> api.ImportResult
+    needs { Ingest, BackupLock, LibraryWriters, Log, api.Events, media.WaveformJobs, winsqlite.Lib, winsqlite.Sqlite, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { BackupError }
+{
+    if !BackupLock.begin_restore() { fail .Busy }
+    defer BackupLock.finish()
+    import_library_archive_with_guard(path)?
+}
+
+/// `import_library_archive` for a caller that called `BackupLock.begin_restore` itself, for instance
+/// before it received the archive.
+pub fn import_library_archive_with_guard(path: str) -> api.ImportResult
+    needs { Ingest, LibraryWriters, Log, api.Events, media.WaveformJobs, winsqlite.Lib, winsqlite.Sqlite, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { BackupError }
+{
+    let paths = Ingest.config().paths
+    let archive = std.sys.Fs.stat(path) catch { e => fail refusal(sanitize_internal_paths("$e")) }
+    if archive.len < MIN_ARCHIVE_BYTES { fail refusal("Dữ liệu file backup không hợp lệ hoặc quá nhỏ.") }
+    if archive.len > MAX_BACKUP_REQUEST_BYTES { fail refusal("Backup exceeds the 2GB restore upload limit.") }
+    if is_present(journal_path(paths)) ?? true {
+        fail refusal("Lần khôi phục trước chưa được hoàn tác xong. Hãy khởi động lại ứng dụng rồi thử lại.")
+    }
+
+    Ingest.pause()
+    defer Ingest.resume()
+    LibraryWriters.pause()
+    defer LibraryWriters.resume()
+    clear_staging(paths)
+    let incoming = stage_library(path, paths) catch { e => {
+        clear_staging(paths)
+        fail e
+    } }
+
+    abort()
+    LibraryWriters.drain_requests()
+    media.abort_waveform_processes()
+    LibraryWriters.drain_analysis()
+    replace_library(incoming.files, paths)?
+    // Now that no way leads back, the downloads the backup caught halfway can be cleaned up.
+    recover_downloads(paths)
+
+    api.Events.emit(.LibraryRestored { timestamp: std.sys.Clock.wall().ns / 1_000_000 })
+    api.Events.emit(.PlaylistItemsChanged { playlist_id: .None })
+    let message = match incoming.manifest {
+        .Some(manifest) => "Khôi phục thư viện thành công: ${count_in(manifest, "trackCount")} bài, ${count_in(manifest, "segmentCount")} lát cắt, ${count_in(manifest, "playlistCount")} playlist.",
+        .None => "Khôi phục thư viện thành công.",
+    }
+    Log.add(.Info, .System, message, .None)
+    api.ImportResult { success: true, manifest: match incoming.manifest { .Some(manifest) => .Some(api.sorted_keys(manifest)), .None => .None }, message }
+}
+
+priv fn count_in(manifest: std.json.Value, key: str) -> str {
+    match manifest.get_view(key) { .Some(count) => count.encode(), .None => "null" }
+}
+
+priv fn recover_downloads(paths: LibraryPaths) needs { sql.Db, std.sys.Fs, api.Events, std.sys.Stdio } {
+    let _ = store.recover_incomplete_ingests(paths.audio_dir) catch {
+        e => {
+            std.sys.Stdio.eprintln("[backup] could not mark interrupted downloads: $e")
+            0u64
+        }
+    }
+}
+
+/// Changes the files over with the database closed, and opens the new one. On a failure the old
+/// library is back and open again.
+priv fn replace_library(incoming: [RestoredFile], paths: LibraryPaths)
+    needs { api.Events, winsqlite.Sqlite, sql.Db, std.sys.Fs, std.sys.Stdio }
+    fails { BackupError }
+{
+    let swapped: Vec<RestoredFile> = []
+    let result = try install_library(incoming, paths, mut swapped)
+    if result is .Ok(_) {
+        clear_staging(paths)
+        return
+    }
+    let reason = match result { .Err(e) => presentable(e).message(), .Ok(_) => "" }
+
+    let problems: Vec<str> = []
+    winsqlite.Sqlite.close() catch { e => problems.push("$e") }
+    if problems.is_empty() && !swapped.is_empty() { problems = roll_back(swapped, paths) }
+    // With the old files half back, SQLite could take the wrong ones for its own. The next start
+    // tries again, before it opens anything.
+    if !problems.is_empty() { fail rollback_failure(paths, reason, problems) }
+    clear_staging(paths)
+    open_library(paths.db_path) catch { e => fail presentable(refusal("$reason (${e.message()})")) }
+    recover_downloads(paths)
+    fail refusal(reason)
+}
+
+/// `swapped` is what has to be rolled back if this fails.
+priv fn install_library(incoming: [RestoredFile], paths: LibraryPaths, mut swapped: Vec<RestoredFile>)
+    needs { winsqlite.Sqlite, sql.Db, std.sys.Fs, std.sys.Stdio }
+    fails { BackupError }
+{
+    winsqlite.Sqlite.close() catch { e => fail refusal(e.message) }
+    swapped = write_journal(incoming, paths)?
+    swap_in(swapped, paths) catch { e => fail refusal_of(e) }
+    open_library(paths.db_path)?
+    std.sys.Fs.remove(journal_path(paths)) catch { e => fail refusal_of(e) }
+}
+
+/// Opens the database, which must be closed, and brings it up to date.
+priv fn open_library(path: str) needs { winsqlite.Sqlite, sql.Db } fails { BackupError } {
+    winsqlite.Sqlite.reopen(path) catch { e => fail refusal(e.message) }
+    store.migrate() catch { e => fail refusal_of(e) }
+}

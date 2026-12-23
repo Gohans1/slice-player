@@ -1,0 +1,103 @@
+/// What `update` asks of the program that runs it, and what comes back.
+namespace client
+
+/// When a message arrived.
+@derive(Copy, Eq, Show)
+pub struct Moment {
+    pub unix_ms: i64,
+    /// Milliseconds on a clock that only moves on, for measuring how long things take.
+    pub steady_ms: f64,
+}
+
+@derive(Eq)
+pub enum Effect {
+    /// Answered with `Msg.Answered`, which carries `asked` back. Requests run at the same time, and
+    /// may be answered in any order.
+    Ask { asked: Asked, request: engine_api.Request },
+    /// For the music player, whose events come back as `Msg.Playback`. The source of a `Play` is the id of
+    /// its track: the program knows the file or the URL.
+    Player(playback.Command),
+    /// Answered with `Msg.Elapsed` once. A timer nobody waits for any more is let run out.
+    StartTimer { timer: Timer, after_ms: u64 },
+    /// Puts text on the clipboard. Answered with `Msg.Copied`, which carries `copied` back, if it worked.
+    CopyText { text: str, copied: Copied },
+    /// Scrolls the row at this place of `View.shown` into view.
+    ShowRow { row: u64 },
+    /// Opens the stream of the engine's events. Answered with `LiveMsg.Connected` or `Disconnected`.
+    Connect,
+}
+
+/// What was put on the clipboard.
+@derive(Copy, Eq, Show)
+pub enum Copied { Logs, Link { menu: u64 } }
+
+/// The outcome of a request.
+@derive(Eq)
+pub enum Outcome {
+    Reply(engine_api.Reply),
+    /// The engine turned it down. `status` is the HTTP status, `Error.status` in the native program.
+    Refused { status: u16, message: str },
+    /// The engine never answered, or not with something that can be read.
+    Unreachable { reason: str },
+}
+
+pub fn Outcome.of(move result: Result<engine_api.Reply, engine_api.Error>) -> Outcome {
+    match move result {
+        .Ok(reply) => .Reply(reply),
+        .Err(error) => .Refused { status: error.status(), message: error.message() },
+    }
+}
+
+/// What a request was for, and what is left to do once it's answered.
+@derive(Eq)
+pub enum Asked {
+    /// Nothing depends on the answer.
+    Nothing,
+    Tracks { number: u64 },
+    Slices { number: u64 },
+    Settings,
+    SavedSettings,
+    SavedVolume { track_id: str, change: u64 },
+    Logs,
+    Home { number: u64 },
+    Playlists { number: u64 },
+    OpenPlaylist { load: u64 },
+    PlayPlaylist(PlaylistPlay),
+    /// A playlist was renamed or got another cover.
+    ChangedPlaylist(Change),
+    Reordered(OrderBefore),
+    AddedToPlaylist { playlist_id: str, from: AddedFrom },
+    Memberships { menu: u64 },
+    CreatedPlaylist,
+    SavedMix { mix_id: Option<str> },
+    DeletedPlaylist { gone: Vec<str> },
+    /// `items_before` are the open playlist's, from before the change was shown there.
+    Deleted { deletion: Deletion, from: DeletedFrom, items_before: Vec<api.PlaylistItemWithDetails> },
+}
+
+@derive(Eq, Show)
+pub enum Timer {
+    /// Skips the song that failed as `request`, unless something else happened since.
+    SkipFailedSong { request: u64 },
+    SaveVolume { track_id: str, change: u64 },
+    ForgetCopied { copy: u64 },
+    CloseMenu { menu: u64 },
+    Reconnect,
+    RefreshLibrary { wait: u64 },
+    RefreshPlaylists { wait: u64 },
+    PollDownloads,
+}
+
+/// One message being handled: when, and the effects so far.
+priv struct Step {
+    at: Moment,
+    effects: Vec<Effect> = [],
+}
+
+priv fn ask(mut c: Step, move asked: Asked, move request: engine_api.Request) {
+    c.effects.push(.Ask { asked, request })
+}
+
+priv fn tell_player(mut c: Step, move command: playback.Command) { c.effects.push(.Player(command)) }
+
+priv fn start_timer(mut c: Step, move timer: Timer, after_ms: u64) { c.effects.push(.StartTimer { timer, after_ms }) }

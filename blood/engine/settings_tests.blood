@@ -1,0 +1,56 @@
+namespace engine
+
+test "settings are changed key by key and outlive the program" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let file = path_in(temp.path(), "settings.json")
+        provide { Settings.File(file) } {
+            assert Settings.all().encode() == "{}"
+            Settings.change(std.json.Value.parse("{\"volume\":0.5,\"tab\":\"home\"}")?)?
+            Settings.change(std.json.Value.parse("{\"tab\":null,\"speed\":1.25}")?)?
+            assert (try Settings.change(.Null)) is .Err(.NotAnObject)
+        }
+        provide { Settings.File(file) } {
+            assert Settings.all().encode() == "{\"volume\":0.5,\"speed\":1.25}"
+        }
+    }
+}
+
+test "a change that can't be kept leaves the settings as they were" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Settings.File(path_in(temp.path(), "settings.json")) } {
+            Settings.change(std.json.Value.parse("{\"a\":1}")?)?
+            let huge = std.json.object()
+            huge.push("a", .Str("x".repeat(MAX_SETTINGS_BYTES)))
+            assert (try Settings.change(huge.finish())) is .Err(.TooLarge)
+            assert Settings.all().encode() == "{\"a\":1}"
+        }
+        // A folder in the way of the file.
+        let blocked = path_in(temp.path(), "blocked.json")
+        provide { Settings.File(blocked) } {
+            std.sys.Fs.make_dir_all(path_in(blocked, "x"))?
+            assert (try Settings.change(std.json.Value.parse("{\"a\":1}")?)) is .Err(.Unwritable(_))
+            assert Settings.all().encode() == "{}"
+        }
+    }
+}
+
+test "a broken settings file is kept aside and the settings start empty" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let file = path_in(temp.path(), "settings.json")
+        for broken in ["{\"volume\":0.", "[1]", ""] {
+            std.sys.write_text(file, broken)?
+            provide { Settings.File(file) } {
+                assert Settings.all().encode() == "{}"
+                Settings.change(std.json.Value.parse("{\"a\":1}")?)?
+            }
+            assert text_in("$file.broken")? == broken
+            assert text_in(file)? == "{\"a\":1}"
+        }
+    }
+}

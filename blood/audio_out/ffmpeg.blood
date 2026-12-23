@@ -1,0 +1,97 @@
+/// Songs only ffmpeg can decode here (WebM, Vorbis, ADTS, HE-AAC, surround): PCM streamed from a child
+/// process. `own_group` puts the child in a job object that Windows ends with the app, crash included,
+/// and std starts it without a console window.
+namespace audio_out
+
+/// How long one read waits before the caller gets to look at its own orders again.
+priv const FFMPEG_READ_NS: u64 = 20_000_000
+/// Reading starts this much ahead, for the codecs that need a moment to settle after a seek.
+priv const FFMPEG_LEAD_SECONDS: f64 = 0.1
+/// ffmpeg writes a canonical header up to the samples; it is never longer than this.
+priv const FFMPEG_HEADER_MAX: u64 = 4096
+
+/// What a child has answered so far.
+@derive(Copy)
+priv enum FfmpegState {
+    /// Waiting for the WAVE header.
+    Starting
+    Streaming { rate: u32, channels: u32 }
+    Ended
+}
+
+priv linear struct FfmpegStream {
+    priv child: std.sys.IoChild
+    priv state: FfmpegState
+    /// Bytes read but not yet turned into samples.
+    priv pending: std.bytes.Bytes
+}
+
+/// Starts ffmpeg on `path`, to answer from [[ffmpeg_start]] of `start` on.
+priv fn ffmpeg_open(program: str, path: str, start: f64) -> FfmpegStream needs { std.sys.Process } fails { playback.SongError } {
+    let command = std.sys.command(program)
+    for arg in [
+        "-v", "error", "-nostdin", "-ss", "${ffmpeg_start(start)}", "-i", path.clone(),
+        "-map", "0:a:0", "-af", "aformat=sample_fmts=flt:channel_layouts=mono|stereo", "-f", "wav", "-c:a", "pcm_f32le", "pipe:1",
+    ] { std.sys.arg(mut command, arg) }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(command, options) catch {
+        std.sys.IoError { .. } => fail .Unsupported
+    }
+    FfmpegStream { child: move child, state: .Starting, pending: std.bytes.Bytes.new() }
+}
+
+/// Where ffmpeg starts to be heard from `start` seconds.
+priv fn ffmpeg_start(start: f64) -> f64 { std.num.max(start - FFMPEG_LEAD_SECONDS, 0.0) }
+
+priv fn ffmpeg_close(move s: FfmpegStream) needs { std.sys.Process } {
+    let FfmpegStream { child, .. } = move s
+    std.sys.IoChild.abort(move child)
+}
+
+/// The offset of the samples and their format, once the whole header is in `b`.
+priv fn wave_header(b: [u8]) -> Option<(u64, u32, u32)> fails { playback.SongError } {
+    let at = 12u64
+    let format: Option<(u32, u32)> = .None
+    while at + 8 <= b.len() {
+        let size = std.bytes.load_u32_le(b, at + 4).to_u64()
+        if std.bytes.eq(b[at..at + 4], b"data") {
+            let .Some((rate, channels)) = format else { fail .Damaged }
+            if channels == 0 || channels > 2 || !is_sample_rate(rate) { fail .Unsupported }
+            return .Some((at + 8, rate, channels))
+        }
+        if std.bytes.eq(b[at..at + 4], b"fmt ") && b.len() >= at + 16 {
+            format = .Some((std.bytes.load_u32_le(b, at + 12), std.bytes.load_u16_le(b, at + 10).to_u32()))
+        }
+        at += 8 + size
+    }
+    if b.len() > FFMPEG_HEADER_MAX { fail .Damaged }
+    .None
+}
+
+/// Appends the samples that arrive within one read's wait to `pcm`.
+priv fn ffmpeg_read(mut s: FfmpegStream, mut pcm: Vec<f32>) -> Read fails { playback.SongError } {
+    if s.state is .Ended { return .End }
+    let is_end = try {
+        s.child.read_stdout_within(mut s.pending, FFMPEG_READ_NS)? == 0
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return .Waiting,
+        std.sys.IoError { .. } => fail .Damaged,
+    }
+    if s.state is .Starting {
+        if wave_header(s.pending)? is .Some((at, rate, channels)) {
+            s.state = .Streaming { rate, channels }
+            s.pending.consume(at)
+        } else if is_end {
+            // It gave up before writing anything: no audio in there that it understands.
+            fail .Unsupported
+        }
+    }
+    if s.state is .Streaming { channels, .. } {
+        // Whole frames only: a read can end inside one.
+        let samples = s.pending.len() / (4 * channels.to_u64()) * channels.to_u64()
+        for i in 0..samples { pcm.push(std.f32.from_bits(std.bytes.load_u32_le(s.pending, i * 4))) }
+        s.pending.consume(samples * 4)
+        if is_end { s.state = .Ended }
+    }
+    if is_end { .End } else { .More }
+}

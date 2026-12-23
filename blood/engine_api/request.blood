@@ -1,0 +1,141 @@
+/// The requests. A field holds what the user entered: the engine cleans, limits and checks it, so
+/// neither the interface nor the web server repeats those rules.
+namespace engine_api
+
+/// Which items of playlists count as holding a track.
+@derive(Eq, Show)
+pub enum MembershipScope {
+    /// Only those of the whole song.
+    WholeTrack,
+    /// Only those of this segment.
+    Segment { id: str },
+    /// Those of the song and of any of its segments, one per playlist.
+    Any,
+}
+
+/// The slot a cover is shown in. The engine hands out a copy scaled to it.
+@derive(Copy, Eq, Show)
+pub enum ThumbnailSize { Small, Large }
+
+/// A file the user picked. `source` is what the program that picked it opens it by: a path for the
+/// native program and the web server, a handle of the browser's for the web interface. The interface
+/// only passes it on.
+@derive(Eq, Show)
+pub struct PickedFile {
+    pub name: str,
+    /// In bytes.
+    pub size: u64,
+    pub source: str,
+}
+
+@derive(Eq)
+pub enum Request {
+    /// Newest first, without their peaks. Answered with `Tracks`.
+    ListTracks,
+    /// With its peaks. Answered with `Track`.
+    GetTrack { id: str },
+    /// Fields left at `None` keep their value. Answered with `Track`.
+    UpdateTrack {
+        id: str,
+        title: Option<str> = .None,
+        artist: Option<str> = .None,
+        /// 0 to 1.
+        volume: Option<f64> = .None,
+    },
+    /// Also stops its download, and deletes its segments, playlist items and cached files. Answered
+    /// with `Done`.
+    DeleteTrack { id: str },
+    /// Ids that aren't there are passed over. Answered with `TracksDeleted`.
+    DeleteTracks { ids: Vec<str> },
+    /// Where the audio of a track is, for the player. Answered with `File`.
+    LocateAudio { track_id: str },
+    /// Where the cover of a track is, the original without a `size`. Answered with `File`.
+    LocateThumbnail { track_id: str, size: Option<ThumbnailSize> },
+
+    /// Of every track, newest first. Answered with `Segments`.
+    ListSegments,
+    /// In their order within the track. Answered with `Segments`.
+    ListTrackSegments { track_id: str },
+    /// Times are seconds into the track. Without a usable color or place it gets the default ones.
+    /// Answered with `Segment`.
+    CreateSegment {
+        track_id: str,
+        name: str,
+        start_time: f64,
+        end_time: f64,
+        color: Option<str> = .None,
+        sort_order: Option<i64> = .None,
+    },
+    /// A name, color or place that can't be used is ignored. Answered with `Segment`.
+    UpdateSegment { id: str, updates: api.SegmentUpdates },
+    /// Answered with `Done`.
+    DeleteSegment { id: str },
+    /// Ids that aren't there are passed over. Answered with `EntriesDeleted`.
+    DeleteSegments { ids: Vec<str> },
+
+    /// Last changed first, with the artwork to show for each. Answered with `Playlists`.
+    ListPlaylists,
+    /// With its items. Answered with `PlaylistDetail`.
+    GetPlaylist { id: str },
+    /// Below `parent_id` unless that is `None` or blank. Answered with `Playlist`.
+    CreatePlaylist { name: str, parent_id: Option<str> = .None },
+    /// Shows the items of at least two other playlists, in this order. Answered with `Playlist`.
+    CreateMix { name: str, source_ids: Vec<str> },
+    /// Answered with `Playlist`.
+    SetMixSources { playlist_id: str, source_ids: Vec<str> },
+    /// Answered with `Playlist`.
+    RenamePlaylist { id: str, name: str },
+    /// `None` goes back to the mosaic. Answered with `Playlist`.
+    SetPlaylistCover { id: str, track_id: Option<str> },
+    /// Its sub-playlists go with it unless `keep_children`. Answered with `Done`.
+    DeletePlaylist { id: str, keep_children: bool },
+    /// Puts it first. If it's in there already, that item is returned and nothing moves. Answered
+    /// with `PlaylistItem`.
+    AddPlaylistItem { playlist_id: str, item: api.BatchPlaylistItemInput },
+    /// Puts them last, in this order. Entries whose track or segment is gone are left out. Answered
+    /// with `ItemsAdded`.
+    AddPlaylistItems { playlist_id: str, items: Vec<api.BatchPlaylistItemInput> },
+    /// Answered with `Done`.
+    RemovePlaylistItem { playlist_id: str, item_id: str },
+    /// Answered with `EntriesDeleted`.
+    RemovePlaylistItems { playlist_id: str, item_ids: Vec<str> },
+    /// `item_ids` are all items of the playlist, each once. Answered with `Done`.
+    ReorderPlaylist { playlist_id: str, item_ids: Vec<str> },
+    /// Which playlists hold a track. Answered with `Memberships`.
+    ListMemberships { track_id: str, scope: MembershipScope },
+
+    /// A link to a video or a playlist. Answered with `Ingested` once the songs are known; their
+    /// downloads go on, and `TrackUpdated` tells about them.
+    IngestYoutube { url: str },
+    /// Files and folders on the engine's machine, at most `MAX_LOCAL_PATHS`. Answered with `Ingested`.
+    IngestLocal { paths: Vec<str> },
+    /// Copies files into the library, at most `MAX_UPLOAD_FILES`. Answered with `Ingested`.
+    UploadTracks { files: Vec<PickedFile> },
+    /// Tries again to get a track that failed. Answered with `Ingested`.
+    RetryTrack { id: str },
+    /// Queues failed tracks again, all of them without `ids`. Answered with `TracksRequeued`.
+    RetryTracks { ids: Option<Vec<str>> },
+
+    /// Counts a listen. Answered with `Done`.
+    RecordPlay { play: api.PlayRecord },
+    /// Answered with `Home`.
+    GetHome,
+
+    /// The latest entries, oldest first: 100 without a `limit`, and never more than `MAX_LOGS`.
+    /// Answered with `Logs`.
+    ListLogs { limit: Option<u64> = .None },
+    /// Answered with `Done`.
+    ClearLogs,
+
+    /// Writes a backup of the library to `destination`, named like a `PickedFile.source`. The web
+    /// interface has the browser download it instead. Answered with `Done`.
+    ExportLibrary { destination: str },
+    /// Replaces the whole library with a backup. Answered with `Restored`.
+    RestoreLibrary { file: PickedFile },
+
+    /// What the interface remembers between runs. Answered with `Settings`.
+    GetSettings,
+    /// Sets the keys of the object `changes` and leaves the others alone; `null` removes a key.
+    /// Answered with `Done`.
+    ChangeSettings { changes: std.json.Value },
+}

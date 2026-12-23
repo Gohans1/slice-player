@@ -1,0 +1,36 @@
+/// The answers. Those that the old HTTP API sent as JSON hold the `api` type with that JSON.
+namespace engine_api
+
+/// A file of the library, to be read and never written.
+@derive(Eq, Show)
+pub struct LibraryFile {
+    pub path: str,
+    pub mime_type: str,
+}
+
+@derive(Eq)
+pub enum Reply {
+    Done,
+    Tracks { tracks: Vec<api.Track> },
+    Track { track: api.Track },
+    TracksDeleted { result: api.TracksDeleted },
+    File { file: LibraryFile },
+    Segments { segments: Vec<api.Segment> },
+    Segment { segment: api.Segment },
+    /// Segments or playlist items.
+    EntriesDeleted { result: api.EntriesDeleted },
+    Playlists { playlists: Vec<api.Playlist> },
+    Playlist { playlist: api.Playlist },
+    PlaylistDetail { detail: api.PlaylistDetail },
+    PlaylistItem { item: api.PlaylistItemWithDetails },
+    ItemsAdded { result: api.ItemsAdded },
+    Memberships { memberships: Vec<api.PlaylistMembership> },
+    /// Always a success: an ingest that added nothing is refused with `Error.IngestFailed`.
+    Ingested { result: api.IngestResult },
+    TracksRequeued { result: api.TracksRequeued },
+    Home { summary: api.HomeSummary },
+    Logs { entries: Vec<api.LogEntry> },
+    Restored { result: api.ImportResult },
+    /// An object with every key that has been set.
+    Settings { values: std.json.Value },
+}

@@ -1,0 +1,28 @@
+/// The role that watches the clock for the engine: progress, ends, crossfades, and whether Windows
+/// moved on to another device. It polls, because Windows' own notice would have to call back into Blood
+/// from a thread of its own.
+namespace audio_out
+
+/// How late the end of a song or its crossfade can be noticed.
+priv const TICK_NS: u64 = 10_000_000
+priv const IDLE_TICK_NS: u64 = 1_000_000_000
+priv const DEVICE_CHECK_NS: u64 = 500_000_000
+
+priv fn conductor_run(m: Machine) needs { Win, std.sys.Clock } {
+    let checked_at = 0u64
+    while !is_closing(m.gear) {
+        drive(m, .Tick)
+        let is_active = m.engine.with { mut e => is_active(e) }
+        let now = std.sys.Clock.now()
+        if is_active && now.saturating_sub(checked_at) >= DEVICE_CHECK_NS {
+            checked_at = now
+            check_device(m)
+        }
+        let _ = m.work.recv_timeout(if is_active { TICK_NS } else { IDLE_TICK_NS })
+    }
+}
+
+priv fn check_device(m: Machine) needs { Win } {
+    let .Some(id) = default_device_id() else { return }
+    m.desk.with { mut d => if d.device is .Some(playing) && playing != id { d.is_device_outdated = true } }
+}

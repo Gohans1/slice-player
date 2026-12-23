@@ -1,0 +1,27 @@
+/// Home: what was played lately and most, and what is new.
+namespace client
+
+pub struct Home {
+    pub summary: Option<api.HomeSummary> = .None,
+    /// The last refresh failed. What was there before stays.
+    pub has_failed: bool = false,
+    /// Numbers the refreshes: only the last answer counts.
+    priv load: u64 = 0,
+}
+
+priv fn load_home(mut s: State, mut c: Step) {
+    s.home.load += 1
+    ask(mut c, .Home { number: s.home.load }, .GetHome)
+}
+
+priv fn on_home(mut home: Home, number: u64, move outcome: Outcome) {
+    if number != home.load { return }
+    if move outcome is .Reply(.Home { summary }) {
+        home.summary = .Some(summary)
+        home.has_failed = false
+    } else {
+        home.has_failed = true
+    }
+}
+
+pub fn State.home_shelves(s: State) -> text.HomeShelves { text.home_shelves_of(s.home.summary, s.library.tracks, s.playlists) }

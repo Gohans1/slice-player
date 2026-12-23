@@ -1,0 +1,59 @@
+/// Starting and stopping, and the threads in between.
+namespace engine
+
+/// The parts of the engine that need nothing from the program.
+pub bundle Parts = {
+    media.WaveformJobs.Memory, media.ThumbnailSlots.Memory, ingest.BackupLock.Memory,
+    Changes.Memory, Loudness.Memory, LogBuffer, MeasureNewSongs, RequestsAndMeasuring,
+}
+
+/// Brings the library up to date and clears cached files no track needs.
+pub fn open_library() needs { ingest.Ingest, sql.Db, media.FileAttributes, std.sys.Fs, std.sys.Stdio } fails { sql.Error } {
+    store.migrate()?
+    let paths = ingest.Ingest.config().paths
+    // Files left behind are no reason not to start.
+    let _ = store.sweep_startup_orphan_cache(paths.audio_dir, paths.thumbs_dir) catch {
+        std.sys.IoError { kind, .. } => nothing_swept(kind.message()),
+        e => nothing_swept("$e"),
+    }
+    media.sweep_thumbnail_variants(paths.thumbs_dir, sized_thumbs_dir())
+}
+
+priv fn nothing_swept(problem: str) -> Vec<str> needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[Server] could not clean the cache: $problem")
+    []
+}
+
+/// `open_library`, then takes up the work the last run left. Comes before the first request.
+pub fn start()
+    needs { ingest.Ingest, Loudness, api.Events, sql.Db, media.FileAttributes, std.sys.Fs, std.sys.Stdio }
+    fails { sql.Error }
+{
+    open_library()?
+    let _ = store.recover_incomplete_ingests(ingest.Ingest.config().paths.audio_dir)?
+    Loudness.request()
+}
+
+/// Downloads, tries local files again and measures loudness, each on a thread, until `stop`.
+pub fn run_workers()
+    needs {
+        ingest.Ingest, ingest.Log, Loudness, api.Events, sql.Db, media.WaveformJobs,
+        std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks,
+    }
+{
+    let _ = all { ingest.run_download_worker(), ingest.run_retry_worker(), run_loudness_worker() }
+}
+
+/// Stops the ingests and the measuring, and closes the library. The program takes no more requests
+/// by then. Afterwards `run_workers` returns.
+pub fn stop()
+    needs { ingest.Ingest, ingest.LibraryWriters, Loudness, winsqlite.Sqlite, media.WaveformJobs, std.sys.Clock, std.sys.Stdio }
+{
+    ingest.Ingest.stop_workers()
+    Loudness.stop()
+    ingest.abort()
+    Loudness.pause()
+    media.abort_waveform_processes()
+    ingest.LibraryWriters.drain_analysis()
+    winsqlite.Sqlite.close() catch { e => std.sys.Stdio.eprintln("[Server] could not close the library: ${e.message}") }
+}

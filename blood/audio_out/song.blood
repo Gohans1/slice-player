@@ -1,0 +1,231 @@
+/// One song being decoded: any supported file as frames from an exact frame on.
+namespace audio_out
+
+/// Frames read per step where the format has no packets of its own.
+priv const WAV_STEP: u64 = 2048
+
+priv linear enum Stream {
+    Opus { file: SongFile, opus: OpusStream, decoder: PacketDecoder }
+    Aac { file: SongFile, aac: AacStream, decoder: PacketDecoder }
+    Mp3 { file: SongFile, mp3: Mp3Stream, decoder: PacketDecoder }
+    Flac { file: SongFile, flac: FlacStream }
+    Wav { file: SongFile, wav: WavStream }
+    Ffmpeg(FfmpegStream)
+}
+
+@derive(Copy, Eq, Show)
+priv enum Read {
+    /// There may be more right away.
+    More
+    /// The decoder is behind; ask again.
+    Waiting
+    End
+}
+
+/// No song gets to this frame, 186 years at 48 kHz: positions beyond it are nonsense, and with those
+/// below it no sum overflows.
+priv const FRAME_MAX: i64 = 0x1_0000_0000_0000
+
+/// Where in the song a stream's next output belongs.
+@derive(Copy)
+priv struct Place {
+    priv rate: u32
+    priv channels: u32
+    /// The song frame the next decoded frame is; negative ahead of the song's start.
+    priv next: i64
+    /// The song frame to be read out next. What lies ahead of the song, or of the decoder's first frame,
+    /// reads as silence.
+    priv due: i64
+    /// The song's length in frames; `None` when only its last packet tells.
+    priv length: Option<u64>
+}
+
+/// The rates Chrome plays (its `media/base/limits.h`). Any other is a broken header.
+priv fn is_sample_rate(rate: u32) -> bool { rate >= 3000 && rate <= 768_000 }
+
+priv linear struct Song {
+    priv stream: Stream
+    /// `None` until ffmpeg's first output tells.
+    priv place: Option<Place>
+    /// Where reading starts, in seconds. It may lie ahead of the song.
+    priv start: f64
+}
+
+priv fn stream_close(move s: Stream) needs { Win, std.sys.Fs, std.sys.Process } {
+    match move s {
+        .Opus { file, decoder, .. } | .Aac { file, decoder, .. } | .Mp3 { file, decoder, .. } => {
+            decoder_close(move decoder)
+            file_close(move file)
+        }
+        .Flac { file, .. } | .Wav { file, .. } => file_close(move file),
+        .Ffmpeg(child) => ffmpeg_close(move child),
+    }
+}
+
+priv fn song_close(move s: Song) needs { Win, std.sys.Fs, std.sys.Process } {
+    let Song { stream, .. } = move s
+    stream_close(move stream)
+}
+
+priv fn open_decoder(codec: Codec, rate: u32, channels: u32, header: Vec<u8>) -> PacketDecoder needs { Win } fails { playback.SongError } {
+    decoder_open(CodecFormat { codec, rate, channels, header: header.clone() }) catch { WinError { .. } => fail .Unsupported }
+}
+
+/// What a file is, by its first bytes: its name can be wrong.
+@derive(Copy)
+priv enum Container { Ogg, Mp4, Wav, Flac, Mpeg }
+
+priv fn container(mut f: SongFile) -> Container needs { std.sys.Fs } fails { playback.SongError } {
+    let magic = file_bytes(mut f, after_id3(mut f)?, 12)?
+    if magic.len() < 12 { fail .Damaged }
+    if std.bytes.eq(magic[0..4], b"OggS") { .Ogg }
+    else if std.bytes.eq(magic[4..8], b"ftyp") { .Mp4 }
+    else if std.bytes.eq(magic[0..4], b"RIFF") { .Wav }
+    else if std.bytes.eq(magic[0..4], b"fLaC") { .Flac }
+    else { .Mpeg }
+}
+
+/// A position in seconds as a frame of `rate`, within [[FRAME_MAX]].
+priv fn frame_at(seconds: f64, rate: u32) -> i64 {
+    let most = FRAME_MAX.to_f64()
+    std.num.clamp(std.f64.round(seconds * rate.to_f64()), -most, most).to_i64()
+}
+
+/// The song frame to look for in the file: a start ahead of the song begins at its first frame.
+priv fn seek_frame(start: f64, rate: u32) -> u64 { std.num.max(frame_at(start, rate), 0).to_u64() }
+
+/// Opens a song this package decodes itself. `file` is closed when that fails.
+priv fn native_open(move file: SongFile, start: f64) -> Song needs { Win, std.sys.Fs } fails { playback.SongError } {
+    errdefer file_close(move file)
+    match container(mut file)? {
+        .Ogg => {
+            let opus = opus_open(mut file)?
+            let next = opus_seek(mut opus, mut file, seek_frame(start, OPUS_RATE))?
+            let place = Place { rate: OPUS_RATE, channels: opus.channels, next, due: frame_at(start, OPUS_RATE), length: opus_length(opus) }
+            let decoder = open_decoder(.Opus, OPUS_RATE, opus.channels, opus.header)?
+            Song { stream: .Opus { file: move file, opus: move opus, decoder: move decoder }, place: .Some(place), start }
+        }
+        .Mp4 => {
+            let aac = aac_open(mut file)?
+            let next = aac_seek(mut aac, seek_frame(start, aac.rate))
+            let place = Place { rate: aac.rate, channels: aac.channels, next, due: frame_at(start, aac.rate), length: .Some(aac.frames) }
+            let decoder = open_decoder(.Aac, aac.rate, aac.channels, aac.header)?
+            Song { stream: .Aac { file: move file, aac: move aac, decoder: move decoder }, place: .Some(place), start }
+        }
+        .Mpeg => {
+            let mp3 = mp3_open(mut file)?
+            let next = mp3_seek(mut mp3, mut file, seek_frame(start, mp3.rate))?
+            let place = Place { rate: mp3.rate, channels: mp3.channels, next, due: frame_at(start, mp3.rate), length: mp3.frames }
+            let decoder = open_decoder(.Mp3, mp3.rate, mp3.channels, mp3.header)?
+            Song { stream: .Mp3 { file: move file, mp3: move mp3, decoder: move decoder }, place: .Some(place), start }
+        }
+        .Flac => {
+            let flac = flac_open(mut file)?
+            let next = flac_seek(mut flac, mut file, seek_frame(start, flac.rate))?
+            let place = Place { rate: flac.rate, channels: flac.channels, next, due: frame_at(start, flac.rate), length: .Some(flac.frames) }
+            Song { stream: .Flac { file: move file, flac: move flac }, place: .Some(place), start }
+        }
+        .Wav => {
+            let wav = wav_open(mut file)?
+            wav_seek(mut wav, seek_frame(start, wav.rate))
+            let place = Place { rate: wav.rate, channels: wav.channels, next: wav.next.to_i64(), due: frame_at(start, wav.rate), length: .Some(wav.frames) }
+            Song { stream: .Wav { file: move file, wav: move wav }, place: .Some(place), start }
+        }
+    }
+}
+
+/// Opens the song at `path` to be read from `start` seconds on. ffmpeg takes over what this package
+/// can't decode, damaged files included: it gets further with those.
+priv fn song_open(path: str, start: f64, ffmpeg: str) -> Song needs { Win, std.sys.Fs, std.sys.Process } fails { playback.SongError } {
+    let file = file_open(path)?
+    let opened = try native_open(move file, start)
+    match move opened {
+        .Ok(song) => move song,
+        .Err(.Unsupported) | .Err(.Damaged) => {
+            Song { stream: .Ffmpeg(ffmpeg_open(ffmpeg, path, start)?), place: .None, start }
+        }
+        .Err(e) => fail e,
+    }
+}
+
+/// Decodes one packet, or what is left in the decoder after the last one.
+priv fn packet_step(mut d: PacketDecoder, packet: Option<std.bytes.Bytes>, mut pcm: Vec<f32>) -> Read needs { Win } fails { playback.SongError } {
+    let decoded = try {
+        match packet {
+            .Some(bytes) => {
+                decoder_decode(mut d, bytes, mut pcm)?
+                Read.More
+            }
+            .None => {
+                decoder_drain(mut d, mut pcm)?
+                Read.End
+            }
+        }
+    }
+    decoded.ok() ?? fail .Damaged
+}
+
+/// Appends the stream's next frames to `pcm`.
+priv fn stream_step(move s: Stream, mut pcm: Vec<f32>) -> (Stream, Result<Read, playback.SongError>) needs { Win, std.sys.Fs } {
+    match move s {
+        .Opus { file, opus, decoder } => {
+            let read = try {
+                let read = packet_step(mut decoder, opus_next(mut opus, mut file)?, mut pcm)?
+                if opus.gain != 1.0 { for x in mut pcm { x *= opus.gain } }
+                read
+            }
+            (.Opus { file: move file, opus: move opus, decoder: move decoder }, read)
+        }
+        .Aac { file, aac, decoder } => {
+            let read = try { packet_step(mut decoder, aac_next(mut aac, mut file)?, mut pcm)? }
+            (.Aac { file: move file, aac: move aac, decoder: move decoder }, read)
+        }
+        .Mp3 { file, mp3, decoder } => {
+            let read = try { packet_step(mut decoder, mp3_next(mut mp3, mut file)?, mut pcm)? }
+            (.Mp3 { file: move file, mp3: move mp3, decoder: move decoder }, read)
+        }
+        .Flac { file, flac } => {
+            let read = try { if flac_read(mut flac, mut file, mut pcm)? { Read.More } else { Read.End } }
+            (.Flac { file: move file, flac: move flac }, read)
+        }
+        .Wav { file, wav } => {
+            let read = try { if wav_read(mut wav, mut file, WAV_STEP, mut pcm)? { Read.More } else { Read.End } }
+            (.Wav { file: move file, wav: move wav }, read)
+        }
+        .Ffmpeg(child) => {
+            let read = try { ffmpeg_read(mut child, mut pcm)? }
+            (.Ffmpeg(move child), read)
+        }
+    }
+}
+
+/// Appends the part of `pcm`, the frames from `p.next` on, that is due to `out`.
+priv fn place_pcm(mut p: Place, pcm: [f32], mut out: Vec<f32>) {
+    let channels = p.channels.to_u64()
+    let after = p.next + (pcm.len() / channels).to_i64()
+    let end = if p.length is .Some(length) { std.num.min(after, length.to_i64()) } else { after }
+    let first = std.num.max(std.num.max(p.due, p.next), 0)
+    if first < end {
+        for _ in 0..(first - p.due).to_u64() * channels { out.push(0.0) }
+        for x in pcm[(first - p.next).to_u64() * channels..(end - p.next).to_u64() * channels] { out.push(x) }
+        p.due = end
+    }
+    p.next = after
+}
+
+/// Appends the song's next frames to `out`, the first of them exactly `start`.
+priv fn song_read(move s: Song, mut out: Vec<f32>) -> (Song, Result<Read, playback.SongError>) needs { Win, std.sys.Fs } {
+    let Song { stream, place, start } = move s
+    let pcm: Vec<f32> = []
+    let (stream, read) = stream_step(move stream, mut pcm)
+    if place is .None && stream is .Ffmpeg(child) && child.state is .Streaming { rate, channels } {
+        let next = seek_frame(ffmpeg_start(start), rate).to_i64()
+        place = .Some(Place { rate, channels, next, due: frame_at(start, rate), length: .None })
+    }
+    if place is .Some(p) {
+        place_pcm(mut p, pcm, mut out)
+        if p.length is .Some(length) && p.next >= length.to_i64() && read is .Ok(.More) { read = .Ok(.End) }
+        place = .Some(p)
+    }
+    (Song { stream: move stream, place, start }, read)
+}

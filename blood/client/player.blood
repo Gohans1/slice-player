@@ -1,0 +1,471 @@
+/// The music player as the interface knows it: the song, the queue it plays from, and what becomes of
+/// both as songs start, end, fail and are skipped.
+namespace client
+
+/// A song, or a slice of it.
+@derive(Eq, Show)
+pub struct Song {
+    pub track: api.Track,
+    pub segment: api.Segment,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    /// Nothing plays. `Player.song` says whether there is something to go on with.
+    Paused,
+    /// The song was asked for and isn't heard yet.
+    Starting,
+    Playing,
+    /// The song failed, and the next one is tried when `Timer.SkipFailedSong` runs out.
+    Skipping,
+}
+
+/// What the queue plays from.
+@derive(Eq, Show)
+pub enum PlayingFrom {
+    /// The library page `Player.mode`, whose queue is in `Player.pages`.
+    Page,
+    /// The next refresh goes back to the page once this queue has run empty.
+    Playlist(PlaylistQueue),
+}
+
+@derive(Eq, Show)
+pub struct PlaylistQueue {
+    pub id: str,
+    pub items: Vec<text.QueueItem>,
+    /// The queue in the playlist's own order, which turning shuffle off goes back to.
+    pub in_order: Vec<text.QueueItem>,
+}
+
+/// The play being listened to. Playback going on where it was paused carries on with it.
+priv struct Listening {
+    /// The queue entry playing.
+    entry_id: str,
+    counter: text.ListenCounter,
+    play: api.PlayRecord,
+}
+
+pub struct Player {
+    pub song: Option<Song> = .None,
+    pub phase: Phase = .Paused,
+    pub is_buffering: bool = false,
+    /// Seconds into the song's file.
+    pub seconds: f64 = 0.0,
+    pub master_volume: f64 = DEFAULT_VOLUME,
+    pub is_crossfade: bool = true,
+
+    pub mode: text.PlaybackMode = .Mixed,
+    /// One queue for each of `PLAYBACK_MODES`, in that order.
+    pub pages: Vec<PageQueue> = [],
+    pub from: PlayingFrom = .Page,
+    /// What started the queue: the player bar names it and its plays are credited by it.
+    pub origin: Option<text.QueueOrigin> = .None,
+    /// The song's place in the queue.
+    pub index: Option<u64> = .None,
+    pub is_shuffle: bool = false,
+    pub is_loop_queue: bool = false,
+    pub is_loop_track: bool = false,
+
+    /// Numbers the songs asked of the player, so news of one that was replaced is told apart.
+    priv request: u64 = 0,
+    /// When the last song was heard, or failed.
+    priv settled_ms: f64 = 0.0,
+    /// Songs that failed in a row.
+    priv failures: u64 = 0,
+    priv listening: Option<Listening> = .None,
+    /// The saved queue is out of date.
+    priv is_unsaved: bool = false,
+}
+
+pub const DEFAULT_VOLUME: f64 = 0.5
+/// How long two songs overlap. A slice is a chorus of 20 to 40 seconds, which a longer crossing would
+/// eat into.
+priv const CROSSFADE_SECONDS: f64 = 5.0
+priv const SKIP_UNPLAYABLE_MS: u64 = 500
+priv const SKIP_BROKEN_MS: u64 = 1000
+/// This many songs failing in a row stop playback, or as many as the queue has.
+priv const MAX_FAILURES: u64 = 3
+/// A song this close to its end starts over instead of going on.
+priv const END_MARGIN_SECONDS: f64 = 0.05
+
+pub fn Player.is_playing(p: Player) -> bool { p.phase is .Starting | .Playing }
+
+/// The volume of the song playing.
+pub fn Player.volume(p: Player) -> f64 {
+    if p.song is .Some(song) { playback.safe_volume(song.track.volume) } else { DEFAULT_VOLUME }
+}
+
+pub fn Player.queue(p: Player) -> view Vec<text.QueueItem> {
+    match p.from {
+        .Page => p.pages[page_index(p.mode)].items,
+        .Playlist(playlist) => playlist.items,
+    }
+}
+
+/// The playlist the queue plays, unless it ran empty.
+pub fn Player.playlist_id(p: Player) -> Option<str> {
+    if p.from is .Playlist(playlist) && playlist.items.len() > 0 { .Some(playlist.id.clone()) } else { .None }
+}
+
+/// Lifts the playlist's queue out, to be changed and put back. `None` when a page plays.
+priv fn take_playlist(mut p: Player) -> Option<PlaylistQueue> {
+    match std.mem.replace(mut p.from, .Page) {
+        .Page => .None,
+        .Playlist(playlist) => .Some(playlist),
+    }
+}
+
+/// A playlist whose queue ran empty gives way to the page behind it.
+priv fn leave_empty_playlist(mut p: Player) {
+    if p.from is .Playlist(playlist) && playlist.items.len() == 0 { p.from = .Page }
+}
+
+@derive(Copy)
+pub enum PlayerMsg {
+    /// Plays or pauses. With no song yet, plays the queue.
+    Toggle,
+    Resume,
+    Pause,
+    Next,
+    /// Back to the start of the song, or near its start to the song before.
+    Previous,
+    /// Seconds into the song's file; the nearest place in the slice counts.
+    Seek { seconds: f64 },
+    ToggleShuffle,
+    ToggleLoopQueue,
+    ToggleLoopTrack,
+    ToggleCrossfade,
+    /// 0 to 1.
+    SetMasterVolume { volume: f64 },
+}
+
+priv fn update_player(mut s: State, mut c: Step, msg: PlayerMsg) {
+    match msg {
+        .Toggle => toggle_play(mut s, mut c),
+        .Resume => resume(mut s, mut c),
+        .Pause => pause(mut s, mut c),
+        .Next => play_next(mut s, mut c, .Asked),
+        .Previous => play_previous(mut s, mut c),
+        .Seek(seconds) => seek(mut s.player, mut c, seconds),
+        .ToggleShuffle => toggle_shuffle(mut s),
+        .ToggleLoopQueue => {
+            s.player.is_loop_queue = !s.player.is_loop_queue
+            s.player.is_unsaved = true
+        }
+        .ToggleLoopTrack => {
+            s.player.is_loop_track = !s.player.is_loop_track
+            s.player.is_unsaved = true
+        }
+        .ToggleCrossfade => {
+            s.player.is_crossfade = !s.player.is_crossfade
+            tell_player(mut c, crossfade_command(s.player))
+            save_setting(mut s, CROSSFADE_KEY, if s.player.is_crossfade { "on" } else { "off" })
+        }
+        .SetMasterVolume(volume) => {
+            s.player.master_volume = playback.safe_volume(volume)
+            tell_player(mut c, .SetMasterVolume(s.player.master_volume))
+            save_setting(mut s, MASTER_VOLUME_KEY, "${s.player.master_volume}")
+        }
+    }
+}
+
+priv fn crossfade_command(p: Player) -> playback.Command {
+    .SetCrossfade { seconds: if p.is_crossfade { CROSSFADE_SECONDS } else { 0.0 } }
+}
+
+/// Plays the queue's item at `index`.
+priv fn play_item(mut s: State, mut c: Step, index: u64, transition: playback.Transition) {
+    let item = s.player.queue()[index].clone()
+    s.player.index = .Some(index)
+    start_song(mut s, mut c, Song { track: item.track, segment: item.segment }, .None, transition)
+}
+
+/// Starts `song`, the one at `Player.index`, from its beginning or, going on after a pause, `from`.
+priv fn start_song(mut s: State, mut c: Step, move song: Song, from: Option<f64>, transition: playback.Transition) {
+    let slice = song.segment
+    let start = if from is .Some(at) && at >= slice.start_time && at < slice.end_time { at } else { slice.start_time }
+    restore_dismissed(mut s.player, song)
+    s.player.request += 1
+    s.player.phase = .Starting
+    s.player.is_buffering = true
+    s.player.seconds = start
+    s.player.is_unsaved = true
+    listen_to(mut s.player, song, start, from is .Some(_), c.at.steady_ms)
+    tell_player(mut c, .Play {
+        request: s.player.request,
+        segment: playback.Segment {
+            source: song.track.id.clone(),
+            from: start,
+            slice: playback.Slice { start: slice.start_time, end: slice.end_time },
+            volume: playback.safe_volume(song.track.volume),
+            sound_check_gain: text.sound_check_gain(song.track.loudness, song.track.true_peak),
+            transition,
+        },
+    })
+    log_playback(mut s, c.at, .Info, "Started playback: ${description(song)}", song)
+    s.player.song = .Some(song)
+}
+
+/// For the log, which is in English.
+priv fn description(song: Song) -> str {
+    let title = title_for_log(song.track)
+    if is_whole_track(song.segment) {
+        "track [$title] (${song.track.duration.round().to_u64()}s)"
+    } else {
+        let slice = song.segment
+        "slice \"${slice.name}\" (${tenths(slice.start_time)}s - ${tenths(slice.end_time)}s) from [$title]"
+    }
+}
+
+priv fn tenths(seconds: f64) -> str { std.text.fmt_f64_fixed(seconds, 1) }
+
+priv fn title_for_log(track: api.Track) -> str { if track.title == "" { "Unknown Title" } else { track.title.clone() } }
+
+/// A song that is played belongs to its page again, with the slices of it that are queued.
+priv fn restore_dismissed(mut p: Player, song: Song) {
+    let restored: Vec<str> = [song.segment.id.clone()]
+    let queue = p.queue()
+    for i in 0..queue.len() {
+        if queue[i].track.id == song.track.id { restored.push(queue[i].segment.id.clone()) }
+    }
+    let page = page_index(p.mode)
+    for id in restored { let _ = p.pages[page].dismissed_segments.remove(id) }
+    let _ = p.pages[page].dismissed_tracks.remove(song.track.id)
+}
+
+/// Counts the play for the listening history, going on with the count of a song that was paused.
+priv fn listen_to(mut p: Player, song: Song, start: f64, is_resuming: bool, at_ms: f64) {
+    let entry = queue_entry_of(p, song)
+    let entry_id = if entry is .Some(item) && item.queue_item_id is .Some(id) { id.clone() } else { song.segment.id.clone() }
+    if is_resuming && p.listening is .Some(current) && current.entry_id == entry_id { return }
+    let source = if entry is .Some(item) && item.source is .Some(own) { own.clone() } else { queue_source(p) }
+    p.listening = .Some(Listening {
+        entry_id,
+        counter: text.create_listen_counter(song.segment.end_time - song.segment.start_time, start, at_ms),
+        play: api.PlayRecord {
+            track_id: song.track.id.clone(),
+            segment_id: if is_whole_track(song.segment) { .None } else { .Some(song.segment.id.clone()) },
+            source: source.source,
+            via_home: source.via_home,
+        },
+    })
+}
+
+/// The entry at `Player.index`, when it is `song`.
+priv fn queue_entry_of(p: Player, song: Song) -> Option<view text.QueueItem> {
+    let item = p.queue().get_view(p.index ?? return .None) ?? return .None
+    if item.segment.id == song.segment.id { .Some(item) } else { .None }
+}
+
+/// What the plays of the queue are credited to.
+priv fn queue_source(p: Player) -> text.QueueSource {
+    let via_home = match p.origin {
+        .Some(origin) => match origin {
+            .Playlist { from_home } | .System { from_home } => from_home,
+            .Home { .. } => true,
+            .Search { .. } => false,
+        },
+        .None => false,
+    }
+    let source: api.PlaySource = if p.from is .Playlist(playlist) {
+        .Playlist { id: playlist.id.clone() }
+    } else if p.origin is .Some(origin) && origin is .Home { .. } {
+        .Home
+    } else {
+        page_source(p.mode)
+    }
+    text.QueueSource { source, via_home }
+}
+
+priv fn page_source(mode: text.PlaybackMode) -> api.PlaySource {
+    match mode { .Mixed => .Mixed, .SlicesOnly => .SlicesOnly, .OriginalOnly => .OriginalOnly }
+}
+
+priv fn toggle_play(mut s: State, mut c: Step) {
+    if s.player.is_playing() {
+        pause(mut s, mut c)
+    } else if s.player.song is .Some(_) {
+        resume(mut s, mut c)
+    } else if s.player.queue().len() > 0 {
+        play_item(mut s, mut c, s.player.index ?? 0, .Cut)
+    }
+}
+
+priv fn pause(mut s: State, mut c: Step) {
+    log_client(mut s, c.at, .Info, .Playback, "Playback paused", .None)
+    stop_playing(mut s.player)
+    tell_player(mut c, .Pause)
+}
+
+priv fn stop_playing(mut p: Player) {
+    p.phase = .Paused
+    p.is_buffering = false
+    p.is_unsaved = true
+}
+
+priv fn resume(mut s: State, mut c: Step) {
+    if s.player.is_playing() { return }
+    let .Some(song) = s.player.song.clone() else { return }
+    let at = s.player.seconds
+    if at >= song.segment.end_time - END_MARGIN_SECONDS || at < song.segment.start_time {
+        start_song(mut s, mut c, song, .None, .Cut)
+        return
+    }
+    s.player.phase = .Playing
+    s.player.is_unsaved = true
+    // A seek while paused moved playback without it being heard
+    if std.mem.take(mut s.player.listening) is .Some(listening) {
+        listening.counter.resume_from(at, c.at.steady_ms)
+        s.player.listening = .Some(listening)
+    }
+    tell_player(mut c, .Resume)
+}
+
+@derive(Copy, Eq)
+priv enum Advance {
+    /// The user, or a song that failed, goes on to the next one.
+    Asked,
+    /// The song played to its end, or starts crossing into the next one.
+    SongOver { transition: playback.Transition },
+}
+
+/// The place of the song after the one playing, `None` at the end of the queue.
+priv fn next_index(p: Player) -> Option<u64> {
+    let count = p.queue().len()
+    let next = if p.index is .Some(at) { at + 1 } else { 0 }
+    if next < count {
+        .Some(next)
+    } else if p.is_loop_queue && count > 1 {
+        .Some(0)
+    } else {
+        .None
+    }
+}
+
+priv fn repeats_song(p: Player) -> bool { p.is_loop_track && p.failures == 0 }
+
+priv fn play_next(mut s: State, mut c: Step, advance: Advance) {
+    if s.player.queue().len() == 0 { return }
+    let transition: playback.Transition = if advance is .SongOver(transition) { transition } else { .Cut }
+    if advance is .SongOver(_) && repeats_song(s.player) && s.player.song is .Some(song) {
+        start_song(mut s, mut c, song.clone(), .None, transition)
+    } else if next_index(s.player) is .Some(next) {
+        play_item(mut s, mut c, next, transition)
+    } else {
+        stop_playing(mut s.player)
+        tell_player(mut c, .Pause)
+    }
+}
+
+priv fn play_previous(mut s: State, mut c: Step) {
+    let .Some(song) = s.player.song.clone() else { return }
+    let count = s.player.queue().len()
+    if count == 0 { return }
+    let length = song.segment.end_time - song.segment.start_time
+    // Short slices would never get past 3 seconds
+    let restart_after = std.num.clamp(length * 0.4, 0.5, 3.0)
+    let index = s.player.index ?? 0
+    if s.player.seconds - song.segment.start_time > restart_after {
+        seek(mut s.player, mut c, song.segment.start_time)
+    } else if index > 0 {
+        play_item(mut s, mut c, index - 1, .Cut)
+    } else if s.player.is_loop_queue && count > 1 {
+        play_item(mut s, mut c, count - 1, .Cut)
+    } else {
+        seek(mut s.player, mut c, song.segment.start_time)
+    }
+}
+
+priv fn seek(mut p: Player, mut c: Step, seconds: f64) {
+    let .Some(song) = p.song else { return }
+    let slice = playback.Slice { start: song.segment.start_time, end: song.segment.end_time }
+    let target = playback.seek_target(slice, seconds) ?? return
+    p.seconds = target
+    tell_player(mut c, .Seek { seconds: target })
+}
+
+/// News of the player. What it says of a song that was replaced since is left out.
+priv fn on_playback(mut s: State, mut c: Step, event: playback.Event) {
+    match event {
+        .Started(request) => if request == s.player.request {
+            if s.player.phase is .Starting { s.player.phase = .Playing }
+            s.player.is_buffering = false
+            s.player.settled_ms = c.at.steady_ms
+            s.player.failures = 0
+        }
+        .Time { request, seconds } => if request == s.player.request { on_time(mut s, mut c, seconds) },
+        .CrossfadeDue(request) => {
+            // The last song of the queue plays to its end
+            if request == s.player.request && (repeats_song(s.player) || next_index(s.player) is .Some(_)) {
+                play_next(mut s, mut c, .SongOver { transition: .Crossfade })
+            }
+        }
+        .Ended(request) => if request == s.player.request { play_next(mut s, mut c, .SongOver { transition: .Cut }) },
+        .Failed { request, at, error } => if request == s.player.request { on_song_failed(mut s, mut c, at, error) },
+        // A queue restored on startup, or a song that was unloaded
+        .NothingLoaded => if s.player.song is .Some(song) {
+            start_song(mut s, mut c, song.clone(), .Some(s.player.seconds), .Cut)
+        }
+        .Buffering(is_buffering) => s.player.is_buffering = is_buffering,
+        .Output(_) => {}
+    }
+}
+
+priv fn on_time(mut s: State, mut c: Step, seconds: f64) {
+    s.player.seconds = seconds
+    if std.mem.take(mut s.player.listening) is .Some(listening) {
+        if listening.counter.tick(seconds, c.at.steady_ms) { ask(mut c, .Nothing, .RecordPlay { play: listening.play.clone() }) }
+        s.player.listening = .Some(listening)
+    }
+}
+
+priv fn on_song_failed(mut s: State, mut c: Step, at: playback.FailedAt, error: playback.SongError) {
+    let .Some(song) = s.player.song.clone() else { return }
+    let was_playing = s.player.is_playing()
+    let title = title_for_log(song.track)
+    stop_playing(mut s.player)
+    s.player.settled_ms = c.at.steady_ms
+    let limit = std.num.min(MAX_FAILURES, s.player.queue().len())
+    let skip_after = match at {
+        .Loading => {
+            // Paused before it was heard: nothing the user waits for failed
+            if !was_playing { return }
+            s.player.failures += 1
+            log_playback(mut s, c.at, .Error, "Playback failed for [$title]: ${reason(error)}", song)
+            SKIP_UNPLAYABLE_MS
+        }
+        .Playing => {
+            log_playback(mut s, c.at, .Error, "Mid-stream playback error for [$title]: ${reason(error)}", song)
+            if !was_playing { return }
+            SKIP_BROKEN_MS
+        }
+    }
+    let gives_up = match at {
+        .Loading => s.player.failures >= limit,
+        .Playing => s.player.queue().len() <= 1 || s.player.failures >= limit,
+    }
+    if gives_up {
+        if at is .Loading {
+            log_client(mut s, c.at, .Error, .Playback, "Playback stopped after ${s.player.failures} consecutive failures", .None)
+        }
+        s.player.failures = 0
+        return
+    }
+    if at is .Playing { s.player.failures += 1 }
+    s.player.phase = .Skipping
+    start_timer(mut c, .SkipFailedSong { request: s.player.request }, skip_after)
+}
+
+/// For the log, which is in English.
+priv fn reason(error: playback.SongError) -> str {
+    match error {
+        .Unreadable => "the file is missing or can't be read",
+        .Damaged => "the file is damaged",
+        .Unsupported => "the format is not supported",
+        .TimedOut => "nothing was heard within ${playback.LOAD_TIMEOUT_MS / 1000} seconds",
+    }
+}
+
+priv fn skip_failed_song(mut s: State, mut c: Step, request: u64) {
+    if s.player.phase is .Skipping && s.player.request == request { play_next(mut s, mut c, .Asked) }
+}

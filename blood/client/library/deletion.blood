@@ -1,0 +1,189 @@
+/// Deleting tracks and slices, and taking songs out of playlists. Playback and the queues change only once
+/// the engine has done it, so a delete that fails leaves the song playing and queued.
+namespace client
+
+@derive(Eq, Show)
+pub enum Deletion {
+    PlaylistItems { playlist_id: str, item_ids: Vec<str> },
+    Tracks { ids: Vec<str> },
+    Slices { ids: Vec<str> },
+}
+
+@derive(Copy, Eq, Show)
+pub enum DeletedFrom {
+    /// The dialog that confirms deleting one thing.
+    Dialog,
+    /// The dialog that confirms deleting the selection, a step at a time.
+    Selection,
+    /// The playlists of a song's menu.
+    SongMenu,
+}
+
+priv fn send_deletion(mut s: State, mut c: Step, move deletion: Deletion, from: DeletedFrom) {
+    let items_before: Vec<api.PlaylistItemWithDetails> = []
+    if deletion is .PlaylistItems { playlist_id, item_ids } && text.shows_items_of(s.view.playlist_id(), playlist_id, s.playlists) {
+        if s.view.playlist is .Some(open) { items_before = open.items.clone() }
+        let left = items_before.clone()
+        left.retain { item => !item_ids.contains(item.id) }
+        set_open_items(mut s.view, left)
+    }
+    let is_batch = from == .Selection
+    let request: engine_api.Request = match deletion {
+        .PlaylistItems { playlist_id, item_ids } => if is_batch {
+            .RemovePlaylistItems { playlist_id: playlist_id.clone(), item_ids: item_ids.clone() }
+        } else {
+            .RemovePlaylistItem { playlist_id: playlist_id.clone(), item_id: item_ids.get_cloned(0) ?? return }
+        },
+        .Tracks(ids) => if is_batch { .DeleteTracks { ids: ids.clone() } } else { .DeleteTrack { id: ids.get_cloned(0) ?? return } },
+        .Slices(ids) => .DeleteSegments { ids: ids.clone() },
+    }
+    ask(mut c, .Deleted { deletion, from, items_before }, request)
+}
+
+priv fn on_deleted(mut s: State, mut c: Step, deletion: Deletion, from: DeletedFrom, move items_before: Vec<api.PlaylistItemWithDetails>, outcome: Outcome) {
+    let (change, count): (Change, u64) = match deletion {
+        .PlaylistItems { .. } => (.RemoveFromPlaylist, 1),
+        .Tracks(ids) => (.DeleteTracks, ids.len()),
+        .Slices(ids) => (.DeleteSlices, ids.len()),
+    }
+    let is_done = is_saved(mut s, c.at, outcome, change, count)
+    if is_done {
+        forget_deleted(mut s, mut c, deletion)
+    } else if deletion is .PlaylistItems { playlist_id, .. } && text.shows_items_of(s.view.playlist_id(), playlist_id, s.playlists) {
+        set_open_items(mut s.view, items_before)
+    }
+    match from {
+        .Dialog => s.dialog = .Closed,
+        .Selection => delete_next_step(mut s, mut c, is_done),
+        .SongMenu => on_membership_changed(mut s, mut c, is_done),
+    }
+}
+
+priv fn forget_deleted(mut s: State, mut c: Step, deletion: Deletion) {
+    match deletion {
+        .PlaylistItems { playlist_id, item_ids } => {
+            deselect(mut s.selection, item_ids)
+            if text.shows_items_of(s.player.playlist_id(), playlist_id, s.playlists) {
+                take_out(mut s, mut c, .Entries { ids: id_set(item_ids) })
+            }
+            reload_items_of(mut s, mut c, playlist_id)
+        }
+        .Tracks(ids) => {
+            deselect(mut s.selection, ids)
+            remove_tracks(mut s, mut c, ids)
+            reload_everything(mut s, mut c)
+        }
+        .Slices(ids) => {
+            deselect(mut s.selection, ids)
+            remove_segments(mut s, mut c, ids)
+            reload_everything(mut s, mut c)
+        }
+    }
+}
+
+/// The library, the playlists and the one open.
+priv fn reload_everything(mut s: State, mut c: Step) {
+    refresh_library(mut s, mut c, .Everything)
+    s.reopen.is_due = true
+    load_playlists(mut s, mut c)
+}
+
+/// What deleting the selection does. Playlist items leave their playlists and stay in the library; tracks
+/// and slices are deleted from it, which takes them out of every playlist.
+pub struct DeletionPlan {
+    /// By playlist, in the order they were picked.
+    playlist_items: std.OrderedMap<str, Vec<str>> = std.OrderedMap.new(),
+    track_ids: Vec<str> = [],
+    slice_ids: Vec<str> = [],
+    /// Slices whose track isn't deleted along with them.
+    lone_slice_ids: Vec<str> = [],
+    /// How many items leave each playlist and stay in the library.
+    staying: std.OrderedMap<str, u64> = std.OrderedMap.new(),
+}
+
+priv fn plan_deletion(selection: Selection) -> DeletionPlan {
+    let plan = DeletionPlan {}
+    let tracks: Set<str> = Set.new()
+    let slices: Set<str> = Set.new()
+    selection.items.for_each { id, picked =>
+        match picked {
+            .Track(_) => { let _ = tracks.insert(id.clone()) }
+            .Slice { .. } => { let _ = slices.insert(id.clone()) }
+            .PlaylistItem { .. } => {}
+        }
+    }
+    selection.items.for_each { id, picked =>
+        match picked {
+            .Track(_) => plan.track_ids.push(id.clone()),
+            .Slice { track_id, .. } => {
+                plan.slice_ids.push(id.clone())
+                if !tracks.contains(track_id) { plan.lone_slice_ids.push(id.clone()) }
+            }
+            .PlaylistItem { playlist_id, track_id, segment_id, .. } => {
+                let ids = plan.playlist_items.remove(playlist_id) ?? []
+                ids.push(id.clone())
+                plan.playlist_items.insert(playlist_id.clone(), ids)
+                let is_deleted = tracks.contains(track_id) || segment_id is .Some(slice) && slices.contains(slice)
+                if !is_deleted {
+                    let count = plan.staying.remove(playlist_id) ?? 0
+                    plan.staying.insert(playlist_id.clone(), count + 1)
+                }
+            }
+        }
+    }
+    plan
+}
+
+priv fn deletion_steps(plan: DeletionPlan) -> Vec<Deletion> {
+    let steps: Vec<Deletion> = []
+    plan.playlist_items.for_each { playlist_id, item_ids =>
+        steps.push(.PlaylistItems { playlist_id: playlist_id.clone(), item_ids: item_ids.clone() })
+    }
+    if plan.track_ids.len() > 0 { steps.push(.Tracks { ids: plan.track_ids.clone() }) }
+    if plan.lone_slice_ids.len() > 0 { steps.push(.Slices { ids: plan.lone_slice_ids.clone() }) }
+    steps
+}
+
+/// The words a dialog asks with before it deletes.
+@derive(Eq, Show)
+pub struct Confirmation {
+    pub title: str,
+    pub description: str,
+}
+
+priv fn confirm_selection(s: State) -> Confirmation {
+    let plan = plan_deletion(s.selection)
+    let l = s.locale
+    let removed: u64 = 0
+    plan.playlist_items.for_each { _, ids => removed += ids.len() }
+    let staying: u64 = 0
+    let left: Vec<str> = []
+    plan.staying.for_each { playlist_id, count =>
+        staying += count
+        let name = quoted_playlist(s.playlists, l, playlist_id)
+        if !left.contains(name) { left.push(name) }
+    }
+    let deleted = plan.track_ids.len() + plan.slice_ids.len()
+    if removed > 0 && deleted == 0 {
+        return Confirmation { title: i18n.bulk_actions.remove_title(l, removed), description: i18n.bulk_actions.confirm_remove(l, removed, left) }
+    }
+    let count = removed + deleted
+    Confirmation {
+        title: i18n.bulk_actions.delete_title(l, count),
+        description: if staying == 0 {
+            i18n.bulk_actions.confirm_delete(l, count)
+        } else {
+            i18n.bulk_actions.confirm_delete_mixed(l, staying, left)
+        },
+    }
+}
+
+priv fn quoted_playlist(playlists: [api.Playlist], l: i18n.Locale, id: str) -> str {
+    let .Some(playlist) = find_playlist(playlists, id) else { return i18n.bulk_actions.deleted_playlist(l) }
+    // Taking a song out of a playlist also takes it out of the playlist's sub-playlists
+    if playlists.any({ other => other.parent_id == .Some(id.clone()) }) {
+        i18n.bulk_actions.quoted_with_sub_playlists(l, playlist.name)
+    } else {
+        i18n.bulk_actions.quoted(l, playlist.name)
+    }
+}

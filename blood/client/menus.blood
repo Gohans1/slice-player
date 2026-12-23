@@ -1,0 +1,173 @@
+/// The menus that wait for something: which playlists hold a song, a link being copied, songs being added.
+/// The others only live on screen.
+namespace client
+
+pub enum Menu {
+    Closed,
+    Song(SongMenu),
+    /// Adds the selection to a playlist.
+    Selection(SelectionMenu),
+}
+
+/// A song or slice, and the playlists that hold it.
+pub struct SongMenu {
+    pub track_id: str,
+    pub segment_id: Option<str>,
+    /// The items it is in a playlist as, by playlist.
+    pub memberships: Map<str, str> = Map.new(),
+    /// Until they are here a click can't know whether it adds or removes.
+    pub is_loading: bool = false,
+    /// The playlist it's being added to or taken out of.
+    pub changing: Option<str> = .None,
+    pub is_link_copied: bool = false,
+}
+
+@derive(Eq, Show)
+pub enum SelectionMenu {
+    Choosing,
+    Adding { playlist_id: str },
+    /// Shown with a check mark until the menu closes itself.
+    Added { playlist_id: str },
+}
+
+pub enum MenuMsg {
+    OpenSong { track_id: str, segment_id: Option<str> },
+    OpenSelection,
+    Close,
+    /// The playlists of the song's menu came into view.
+    ListPlaylists,
+    /// Adds the song to the playlist or takes it out, or adds the selection.
+    PickPlaylist { id: str },
+    /// Copies the song's YouTube link.
+    CopyLink,
+}
+
+/// Long enough to read "Copied link!" before the menu closes.
+priv const COPIED_CLOSE_MS: u64 = 900
+/// Long enough to read the check mark.
+priv const ADDED_CLOSE_MS: u64 = 600
+
+priv fn update_menu(mut s: State, mut c: Step, msg: MenuMsg) {
+    match msg {
+        .OpenSong { track_id, segment_id } => open_menu(mut s, .Song(SongMenu { track_id: track_id.clone(), segment_id: segment_id.clone() })),
+        .OpenSelection => open_menu(mut s, .Selection(.Choosing)),
+        .Close => s.menu = .Closed,
+        .ListPlaylists => load_memberships(mut s, mut c),
+        .PickPlaylist(id) => pick_playlist(mut s, mut c, id),
+        .CopyLink => if s.menu is .Song(menu) && s.library.track(menu.track_id) is .Some(track) && track.source_type == .Youtube {
+            c.effects.push(.CopyText { text: track.source_uri.clone(), copied: .Link { menu: s.menus } })
+        },
+    }
+}
+
+priv fn open_menu(mut s: State, move menu: Menu) {
+    s.menus += 1
+    s.menu = menu
+}
+
+/// Closes the menu open, unless another one was opened since.
+priv fn close_menu(mut s: State, menu: u64) { if s.menus == menu { s.menu = .Closed } }
+
+priv fn load_memberships(mut s: State, mut c: Step) {
+    let menu = take_song_menu(mut s) ?? return
+    menu.is_loading = true
+    let scope: engine_api.MembershipScope = if menu.segment_id is .Some(id) { .Segment { id: id.clone() } } else { .WholeTrack }
+    ask(mut c, .Memberships { menu: s.menus }, .ListMemberships { track_id: menu.track_id.clone(), scope })
+    s.menu = .Song(menu)
+}
+
+/// Lifts the song's menu out, to be changed and put back.
+priv fn take_song_menu(mut s: State) -> Option<SongMenu> {
+    match move std.mem.replace(mut s.menu, .Closed) {
+        .Song(menu) => .Some(menu),
+        other => {
+            s.menu = other
+            .None
+        }
+    }
+}
+
+priv fn on_memberships(mut s: State, number: u64, move outcome: Outcome) {
+    if number != s.menus { return }
+    let menu = take_song_menu(mut s) ?? return
+    menu.is_loading = false
+    menu.changing = .None
+    if outcome is .Reply(.Memberships { memberships }) {
+        menu.memberships = Map.new()
+        for membership in memberships { menu.memberships.insert(membership.playlist_id.clone(), membership.item_id.clone()) }
+    }
+    s.menu = .Song(menu)
+}
+
+priv fn pick_playlist(mut s: State, mut c: Step, playlist_id: str) {
+    if s.menu is .Selection(progress) {
+        if progress is .Adding { .. } { return }
+        let items = menu_songs(s)
+        if items.len() == 0 { return }
+        s.menu = .Selection(.Adding { playlist_id: playlist_id.clone() })
+        add_to_playlist(mut c, playlist_id, items, .SelectionMenu)
+        return
+    }
+    let songs = menu_songs(s)
+    let menu = take_song_menu(mut s) ?? return
+    let is_ready = !menu.is_loading && menu.changing is .None
+    let item_id = menu.memberships.lookup(playlist_id)
+    if is_ready { menu.changing = .Some(playlist_id.clone()) }
+    s.menu = .Song(menu)
+    if !is_ready { return }
+    if item_id is .Some(id) {
+        send_deletion(mut s, mut c, .PlaylistItems { playlist_id: playlist_id.clone(), item_ids: [id.clone()] }, .SongMenu)
+    } else {
+        add_to_playlist(mut c, playlist_id, songs, .SongMenu)
+    }
+}
+
+/// The songs the menu open would add to a playlist.
+priv fn menu_songs(s: State) -> Vec<api.BatchPlaylistItemInput> {
+    match s.menu {
+        .Closed => [],
+        .Song(song) => [api.BatchPlaylistItemInput { track_id: song.track_id.clone(), segment_id: song.segment_id.clone() }],
+        .Selection(_) => {
+            let items: Vec<api.BatchPlaylistItemInput> = []
+            s.selection.items.for_each { _, picked =>
+                items.push(match picked {
+                    .Track(id) => api.BatchPlaylistItemInput { track_id: id.clone() },
+                    .Slice { id, track_id } => api.BatchPlaylistItemInput { track_id: track_id.clone(), segment_id: .Some(id.clone()) },
+                    .PlaylistItem { track_id, segment_id, .. } => api.BatchPlaylistItemInput {
+                        track_id: track_id.clone(),
+                        segment_id: segment_id.clone(),
+                    },
+                })
+            }
+            items
+        }
+    }
+}
+
+/// The song was added to a playlist or taken out of one, or that failed.
+priv fn on_membership_changed(mut s: State, mut c: Step, is_done: bool) {
+    if is_done {
+        load_memberships(mut s, mut c)
+    } else if take_song_menu(mut s) is .Some(menu) {
+        menu.changing = .None
+        s.menu = .Song(menu)
+    }
+}
+
+priv fn on_selection_added(mut s: State, mut c: Step, playlist_id: str, is_done: bool) {
+    if !(s.menu is .Selection(.Adding { .. })) { return }
+    if is_done {
+        s.menu = .Selection(.Added { playlist_id: playlist_id.clone() })
+        start_timer(mut c, .CloseMenu { menu: s.menus }, ADDED_CLOSE_MS)
+    } else {
+        s.menu = .Selection(.Choosing)
+    }
+}
+
+priv fn on_link_copied(mut s: State, mut c: Step, number: u64) {
+    if number != s.menus { return }
+    let menu = take_song_menu(mut s) ?? return
+    menu.is_link_copied = true
+    s.menu = .Song(menu)
+    start_timer(mut c, .CloseMenu { menu: number }, COPIED_CLOSE_MS)
+}

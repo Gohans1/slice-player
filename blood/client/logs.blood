@@ -1,0 +1,250 @@
+/// System Logs: the engine's entries and the interface's own, and the drawer that shows them.
+namespace client
+
+@derive(Copy, Eq, Show)
+pub enum LogFilter { All, Download, Playback, Error, System }
+
+pub struct LogItem {
+    pub entry: api.LogEntry,
+    /// What a search looks in: the entry with and without Vietnamese accents, in lower case.
+    priv searchable: str,
+}
+
+pub struct Logs {
+    /// Oldest first.
+    pub items: Vec<LogItem> = [],
+    /// Errors that came while the drawer was closed.
+    pub unread_errors: u64 = 0,
+    pub is_open: bool = false,
+    pub filter: LogFilter = .All,
+    pub query: str = "",
+    /// Follows new entries as they come.
+    pub is_following: bool = true,
+    /// Entries whose details are shown.
+    pub expanded: Set<str> = Set.new(),
+    /// The entries were just copied.
+    pub is_copied: bool = false,
+    priv copies: u64 = 0,
+}
+
+pub enum LogsMsg {
+    Toggle,
+    Open,
+    Close,
+    SetFilter(LogFilter),
+    SetQuery { query: str },
+    ToggleFollowing,
+    ToggleDetails { id: str },
+    /// Copies the entries shown.
+    CopyShown,
+    Clear,
+}
+
+priv const MAX_LOG_ITEMS: u64 = 500
+priv const MAX_MESSAGE: u64 = 2000
+priv const MAX_DETAIL: u64 = 5000
+priv const COPIED_MS: u64 = 2000
+
+priv fn update_logs(mut s: State, mut c: Step, msg: LogsMsg) {
+    match msg {
+        .Toggle => show_logs(mut s, !s.logs.is_open),
+        .Open => show_logs(mut s, true),
+        .Close => show_logs(mut s, false),
+        .SetFilter(filter) => s.logs.filter = filter,
+        .SetQuery(query) => s.logs.query = query.clone(),
+        .ToggleFollowing => s.logs.is_following = !s.logs.is_following,
+        .ToggleDetails(id) => {
+            if !s.logs.expanded.remove(id) { let _ = s.logs.expanded.insert(id.clone()) }
+        }
+        .CopyShown => {
+            let text = logs_text(s.logs, s.utc_offset_minutes)
+            if text != "" { c.effects.push(.CopyText { text, copied: .Logs }) }
+        }
+        .Clear => {
+            clear_logs(mut s.logs)
+            ask(mut c, .Nothing, .ClearLogs)
+        }
+    }
+}
+
+/// The drawer and a queue that isn't docked are never open together.
+priv fn show_logs(mut s: State, is_open: bool) {
+    s.logs.is_open = is_open
+    if is_open {
+        s.logs.unread_errors = 0
+        if !s.queue_view.is_docked { s.queue_view.is_sheet_open = false }
+    } else {
+        s.logs.expanded = Set.new()
+    }
+}
+
+priv fn on_logs_copied(mut s: State, mut c: Step) {
+    s.logs.copies += 1
+    s.logs.is_copied = true
+    start_timer(mut c, .ForgetCopied { copy: s.logs.copies }, COPIED_MS)
+}
+
+priv fn forget_copied(mut logs: Logs, copy: u64) { if logs.copies == copy { logs.is_copied = false } }
+
+priv fn clear_logs(mut logs: Logs) {
+    logs.items = []
+    logs.unread_errors = 0
+    logs.expanded = Set.new()
+}
+
+/// Something that happened in the interface, for the log. In English, like the engine's entries.
+priv fn log_client(mut s: State, at: Moment, level: api.LogLevel, category: api.LogCategory, message: str, move details: Option<std.json.Value>) {
+    let id = new_id(mut s.ids, "log")
+    add_log(mut s.logs, api.LogEntry { id, timestamp: at.unix_ms, level, category, message: message.clone(), details })
+}
+
+priv fn log_playback(mut s: State, at: Moment, level: api.LogLevel, message: str, song: Song) {
+    let details = std.json.object()
+    details.push("trackId", .Str(song.track.id.clone()))
+    details.push("segmentId", .Str(song.segment.id.clone()))
+    log_client(mut s, at, level, .Playback, message, .Some(details.finish()))
+}
+
+/// One new entry. An entry that's there already is left out.
+priv fn add_log(mut logs: Logs, move entry: api.LogEntry) {
+    if logs.items.any({ item => item.entry.id == entry.id }) { return }
+    if entry.level == .Error && !logs.is_open { logs.unread_errors += 1 }
+    logs.items.push(log_item(entry))
+    drop_oldest(mut logs)
+}
+
+/// The engine's latest entries, asked for when the connection to it opens: entries that came
+/// meanwhile, or since a connection was lost, are among them.
+priv fn merge_logs(mut logs: Logs, move entries: Vec<api.LogEntry>) {
+    let known: Set<str> = []
+    for item in logs.items { known.insert(item.entry.id.clone()) }
+    let new_errors: u64 = 0
+    let is_first = logs.items.len() == 0
+    for entry in move entries {
+        if known.insert(entry.id.clone()) {
+            if entry.level == .Error { new_errors += 1 }
+            logs.items.push(log_item(entry))
+        }
+    }
+    logs.items.sort_by { a, b =>
+        a.entry.timestamp.cmp(b.entry.timestamp)
+            .then_with { => text.locale_compare(.Root, a.entry.id, b.entry.id) }
+    }
+    drop_oldest(mut logs)
+    if logs.is_open { return }
+    logs.unread_errors = if is_first {
+        logs.items.count { item => item.entry.level == .Error }
+    } else {
+        logs.unread_errors + new_errors
+    }
+}
+
+priv fn drop_oldest(mut logs: Logs) {
+    if logs.items.len() > MAX_LOG_ITEMS { logs.items.drop_front(logs.items.len() - MAX_LOG_ITEMS) }
+}
+
+priv fn log_item(move entry: api.LogEntry) -> LogItem {
+    entry.message = shortened(entry.message, MAX_MESSAGE)
+    if entry.details is .Some(details) { entry.details = .Some(shortened_strings(details)) }
+    let details = if entry.details is .Some(value) { value.encode() } else { "" }
+    let words = "${level_name(entry.level)} ${category_name(entry.category)} ${category_name_vi(entry.category)} ${entry.message} $details"
+    LogItem { searchable: text.to_lower_case("$words ${text.normalize_vi(words)}"), entry }
+}
+
+/// `long` cut to `limit` UTF-16 units, with a note that it was cut.
+priv fn shortened(long: str, limit: u64) -> str {
+    if long.len() <= limit { return long.clone() }
+    let short = std.text.with_capacity(limit + 16)
+    let units: u64 = 0
+    for ch: u32 in long.chars() {
+        units += if ch > 0xFFFF { 2 } else { 1 }
+        if units > limit { return "$short... [truncated]" }
+        std.text.push_scalar(mut short, ch)
+    }
+    short
+}
+
+priv fn shortened_strings(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Str(long) => .Str(shortened(long, MAX_DETAIL)),
+        .List(items) => {
+            let short: buf<std.json.Value> = std.buf.new()
+            for i in 0..items.len() { short.push(shortened_strings(items.get(i))) }
+            .List { items: short }
+        }
+        .Object { keys, values } => {
+            let short = std.json.object()
+            for i in 0..keys.len() { short.push(keys.get(i), shortened_strings(values.get(i))) }
+            short.finish()
+        }
+        .Null | .Bool(_) | .Number(_) => value.clone(),
+    }
+}
+
+priv fn level_name(level: api.LogLevel) -> str {
+    match level { .Info => "info", .Warn => "warn", .Error => "error", .Success => "success" }
+}
+
+priv fn category_name(category: api.LogCategory) -> str {
+    match category { .Download => "download", .Playback => "playback", .System => "system" }
+}
+
+/// A search finds the Vietnamese names of the categories in either language.
+priv fn category_name_vi(category: api.LogCategory) -> str {
+    match category { .Download => "tải nhạc", .Playback => "phát nhạc", .System => "hệ thống" }
+}
+
+priv fn passes_filter(entry: api.LogEntry, filter: LogFilter) -> bool {
+    match filter {
+        .All => true,
+        .Error => entry.level == .Error,
+        .Download => entry.category == .Download,
+        .Playback => entry.category == .Playback,
+        .System => entry.category == .System,
+    }
+}
+
+/// How many entries a filter lets through.
+pub fn Logs.count(logs: Logs, filter: LogFilter) -> u64 { logs.items.count { item => passes_filter(item.entry, filter) } }
+
+/// The places in `items` of what the drawer shows: what the filter lets through and holds every word
+/// of the search.
+pub fn Logs.shown(logs: Logs) -> Vec<u64> {
+    let words = text.tokenize_query(logs.query)
+    let shown: Vec<u64> = []
+    for i in 0..logs.items.len() {
+        let item = logs.items[i]
+        if passes_filter(item.entry, logs.filter) && words.all({ word => item.searchable.contains(word) }) { shown.push(i) }
+    }
+    shown
+}
+
+/// The entries shown, one per line, as they are copied.
+priv fn logs_text(logs: Logs, utc_offset_minutes: i64) -> str {
+    let lines: Vec<str> = []
+    for i in logs.shown() {
+        let entry = logs.items[i].entry
+        let level = std.text.ascii_upper_str(level_name(entry.level))
+        let category = std.text.ascii_upper_str(category_name(entry.category))
+        let details = match entry.details {
+            .Some(value) => match value { .Str(plain) => " | details: $plain", _ => " | details: ${value.encode()}" },
+            .None => "",
+        }
+        lines.push("[${log_time(entry.timestamp, utc_offset_minutes)}] [$level] [$category] ${entry.message}$details")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// `hh:mm:ss.mmm` on the user's clock.
+pub fn log_time(unix_ms: i64, utc_offset_minutes: i64) -> str {
+    let day: i64 = 86_400_000
+    let of_day = ((unix_ms + utc_offset_minutes * 60_000) % day + day) % day
+    let seconds = of_day / 1000
+    "${padded(seconds / 3600, 2)}:${padded(seconds / 60 % 60, 2)}:${padded(seconds % 60, 2)}.${padded(of_day % 1000, 3)}"
+}
+
+priv fn padded(n: i64, width: u64) -> str {
+    let digits = "$n"
+    while digits.len() < width { digits = "0$digits" }
+    digits
+}

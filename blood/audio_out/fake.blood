@@ -1,0 +1,125 @@
+/// A player for the tests of other packages: the real engine and mixer on a clock the test moves, with
+/// songs that exist by name only. It makes no sound, starts no thread and needs nothing from Windows.
+namespace audio_out
+
+/// A song a [[Player.Fake]] can play.
+@derive(Copy, Eq, Show)
+pub struct FakeSong {
+    pub seconds: f64
+    /// What opening it fails with.
+    pub error: Option<playback.SongError> = .None
+    /// The sample it consists of, by which this package's own tests recognise it in the mix.
+    priv sample: f32 = 0.0
+}
+
+/// How a test runs a [[Player.Fake]].
+pub shareable service FakeControl {
+    /// Makes `source` playable; a source nobody added is unreadable.
+    fn add_song(source: str, song: FakeSong);
+    /// Lets time pass, in steps of 10 ms.
+    fn advance(ms: u64);
+    /// Every command since the last call, oldest first.
+    fn take_commands() -> Vec<playback.Command>;
+}
+
+pub layer Player.Fake: Player, FakeControl {
+    let fake: std.sync.Mutex<Fake> = fake_open()
+
+    fn send(command: playback.Command) {
+        fake.with { mut f =>
+            f.commands.push(command.clone())
+            fake_send(mut f, command)
+        }
+    }
+    /// Never waits: time only passes when the test says so.
+    fn events(timeout_ns: u64) -> Option<Vec<playback.Event>> {
+        fake.with { mut f => if f.is_stopped { .None } else { .Some(std.mem.take(mut f.e.events)) } }
+    }
+    fn snapshot() -> playback.Snapshot { fake.with { mut f => engine_snapshot(f.e, f.now) } }
+    fn run(role: u64) {}
+    fn stop() { fake.with { mut f => f.is_stopped = true } }
+
+    fn add_song(source: str, song: FakeSong) { fake.with { mut f => f.library.insert(source.clone(), song) } }
+    fn advance(ms: u64) { fake.with { mut f => for _ in 0..ms / FAKE_STEP_MS { fake_step(mut f) } } }
+    fn take_commands() -> Vec<playback.Command> { fake.with { mut f => std.mem.take(mut f.commands) } }
+}
+
+priv const FAKE_STEP_MS: u64 = 10
+
+priv struct Fake {
+    priv e: Engine
+    priv m: Mixer
+    priv rings: Vec<Ring>
+    priv now: u64 = 1_000_000_000
+    priv library: Map<str, FakeSong>
+    /// The sample of each deck's song and how many frames of it are still to come.
+    priv pending: Vec<(f32, u64)>
+    /// The last step's mix.
+    priv block: Vec<f32>
+    priv commands: Vec<playback.Command> = []
+    priv is_stopped: bool = false
+    /// The decoders stand still, as on a disk that doesn't answer.
+    priv is_stalled: bool = false
+}
+
+priv fn fake_open() -> std.sync.Mutex<Fake> { std.sync.Mutex.new(fake_new()) }
+
+priv fn fake_new() -> Fake {
+    let f = Fake {
+        e: engine_new(FIRST_RATE), m: mixer_new(FIRST_RATE), rings: [ring_new() for _ in 0..DECKS], library: Map.new(),
+        pending: [(0.0f32, 0u64) for _ in 0..DECKS], block: Vec.filled(FIRST_RATE.to_u64() * FAKE_STEP_MS / 1000 * 2, 0.0),
+    }
+    engine_output(mut f.e, .Ready)
+    f.e.events.clear()
+    f
+}
+
+priv fn fake_send(mut f: Fake, command: playback.Command) {
+    engine_command(mut f.e, command, f.now)
+    fake_settle(mut f)
+}
+
+/// Carries out orders and mix commands until nothing is left to pass on.
+priv fn fake_settle(mut f: Fake) {
+    while f.e.orders.len() + f.e.mix.len() > 0 {
+        for (slot, command) in std.mem.take(mut f.e.mix) { mixer_apply(mut f.m, slot, command) }
+        std.mem.take(mut f.e.orders).drain_with { move o => fake_obey(mut f, move o) }
+    }
+}
+
+priv fn fake_obey(mut f: Fake, move o: (u64, Order)) {
+    let (slot, order) = move o
+    match order {
+        .Stop => if f.e.slots[slot].decoder is .Stopping { ticket } { engine_decoder_news(mut f.e, .Idle { slot, ticket }, f.now) }
+        .Open { ticket, path, start, rate } => {
+            let song = f.library.lookup(path) ?? FakeSong { seconds: 0.0, error: .Some(.Unreadable) }
+            if song.error is .Some(error) {
+                engine_decoder_news(mut f.e, .Failed { slot, ticket, error }, f.now)
+                return
+            }
+            f.pending[slot] = (song.sample, seek_frame(song.seconds - start, rate))
+            ring_reset(f.rings[slot])
+            fake_decode(mut f, slot)
+            engine_decoder_news(mut f.e, .Ready { slot, ticket }, f.now)
+        }
+    }
+}
+
+priv fn fake_decode(mut f: Fake, slot: u64) {
+    let (sample, left) = f.pending[slot]
+    let frames = std.num.min(left, RING_FRAMES - ring_buffered(f.rings[slot]))
+    let _ = ring_write(f.rings[slot], Vec.filled(frames * 2, sample))
+    f.pending[slot] = (sample, left - frames)
+    if left == frames { ring_finish(f.rings[slot]) }
+}
+
+priv fn fake_step(mut f: Fake) {
+    if !f.is_stalled { for slot in 0..DECKS { if f.e.slots[slot].decoder is .Working { .. } { fake_decode(mut f, slot) } } }
+    mixer_render(mut f.m, f.rings, mut f.block)
+    f.now += FAKE_STEP_MS * NS_PER_MS
+    for i in 0..DECKS { f.e.heads[i] = mixer_head(f.m, i) }
+    for (slot, news) in f.m.news { engine_mix_news(mut f.e, slot, news) }
+    f.m.news.clear()
+    engine_tick(mut f.e, f.now)
+    fake_settle(mut f)
+}

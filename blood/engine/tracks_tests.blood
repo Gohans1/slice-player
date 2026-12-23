@@ -1,0 +1,102 @@
+namespace engine
+
+test "editing a track cleans its texts, checks its volume and announces what it is now" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Program, winsqlite.Open(":memory:", .{}), ingest.Ingest.Memory(ingest.IngestConfig { paths: ingest.LibraryPaths.of(temp.path(), "") }), Settings.File(path_in(temp.path(), "settings.json")) } {
+            fill_library(1)?
+
+            let renamed = track_of(.UpdateTrack { id: "t1", title: .Some("\u{a0} Bài\n1 "), artist: .Some(" ") })?
+            assert renamed.title == "Bài 1"
+            assert renamed.artist == ""
+            assert Announced.announced() == ["track edited t1, general"]
+            let quieter = track_of(.UpdateTrack { id: "t1", volume: .Some(0.55) })?
+            assert quieter.volume == 0.55
+            assert Announced.announced() == ["track edited t1, volume"]
+
+            assert refusal(.UpdateTrack { id: "t1", title: .Some(" \n") }) == .Some(.Invalid("Title cannot be empty"))
+            assert refusal(.UpdateTrack { id: "t1", volume: .Some(1.5) }) == .Some(.Invalid("Volume must be a number between 0.0 and 1.0"))
+            assert refusal(.UpdateTrack { id: "gone", volume: .Some(0.5) }) == .Some(.NotFound("Track not found"))
+            assert track_of(.UpdateTrack { id: "t1" })?.title == "Bài 1"
+            assert Announced.announced().is_empty()
+        }
+    }
+}
+
+test "only a single track comes with its peaks" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Program, winsqlite.Open(":memory:", .{}), ingest.Ingest.Memory(ingest.IngestConfig { paths: ingest.LibraryPaths.of(temp.path(), "") }), Settings.File(path_in(temp.path(), "settings.json")) } {
+            fill_library(1)?
+
+            assert track_of(.GetTrack("t1"))?.peaks_json == .Some("[0.1,0.5]")
+            let .Tracks(tracks) = run(.ListTracks)? else { fail Unexpected { what: "no tracks" } }
+            assert tracks.len() == 1
+            assert tracks[0].peaks_json is .None
+        }
+    }
+}
+
+test "deleting tracks takes along their segments and playlist items, and announces each" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Program, winsqlite.Open(":memory:", .{}), ingest.Ingest.Memory(ingest.IngestConfig { paths: ingest.LibraryPaths.of(temp.path(), "") }), Settings.File(path_in(temp.path(), "settings.json")) } {
+            fill_library(3)?
+            let list = playlist_of(.CreatePlaylist { name: "List" })?
+            let slices: Vec<str> = []
+            for track_id in ["t1", "t2"] {
+                slices.push(segment_of(.CreateSegment { track_id: track_id.clone(), name: "Slice", start_time: 1.0, end_time: 9.0 })?.id.clone())
+                let _ = add_item(list.id, track_id, .None)?
+            }
+            let _ = Announced.announced()
+
+            assert run(.DeleteTrack("t1"))? is .Done
+            assert Announced.announced() == [
+                "track deleted t1", "segment deleted t1/${slices[0]}", "items changed ${list.id}", "items changed anywhere",
+            ]
+            let .TracksDeleted(result) = run(.DeleteTracks(["t2", " t3 ", "t2", "gone"]))? else { fail Unexpected { what: "no count" } }
+            assert result.count == 2
+            let news = Announced.announced()
+            assert news[0] == "segments deleted 1"
+            assert news[1] == "tracks deleted t2,t3" || news[1] == "tracks deleted t3,t2"
+            assert news[2..] == ["items changed ${list.id}", "items changed anywhere"]
+            assert items_of(list.id)?.is_empty()
+            assert refusal(.DeleteTrack("t1")) == .Some(.NotFound("Track not found"))
+        }
+    }
+}
+
+test "deleting a track keeps a cached file another track still plays, and the user's own files" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let paths = ingest.LibraryPaths.of(temp.path(), "")
+        provide { Program, winsqlite.Open(":memory:", .{}), ingest.Ingest.Memory(ingest.IngestConfig { paths: paths.clone() }), Settings.File(path_in(temp.path(), "settings.json")) } {
+            store.migrate()?
+            std.sys.Fs.make_dir_all(paths.audio_dir)?
+            let shared = path_in(paths.audio_dir, "loc_aaaaaaaaaaaa.flac")
+            let batch_shared = path_in(paths.audio_dir, "loc_bbbbbbbbbbbb.flac")
+            let own = path_in(temp.path(), "own.flac")
+            for path in [shared.clone(), batch_shared.clone(), own.clone()] { std.sys.write_text(path, "audio")? }
+            for (id, path) in [
+                ("loc_one", shared.clone()), ("loc_two", shared.clone()), ("loc_three", batch_shared.clone()), ("loc_four", batch_shared.clone()),
+                ("loc_own", own.clone()),
+            ] {
+                add_song(id, .Some(path.clone()))?
+            }
+
+            let _ = run(.DeleteTrack("loc_one"))?
+            assert std.sys.Fs.exists(shared)?
+            let _ = run(.DeleteTrack("loc_two"))?
+            assert !std.sys.Fs.exists(shared)?
+            let _ = run(.DeleteTracks(["loc_three"]))?
+            assert std.sys.Fs.exists(batch_shared)?
+            let _ = run(.DeleteTracks(["loc_four", "loc_own"]))?
+            assert !std.sys.Fs.exists(batch_shared)?
+            assert std.sys.Fs.exists(own)?
+        }
+    }
+}

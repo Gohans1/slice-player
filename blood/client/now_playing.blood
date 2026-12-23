@@ -1,0 +1,145 @@
+/// The song playing where the user looks: which row it is, where it plays from, and the way there.
+namespace client
+
+/// What the queue plays from, for its name and icon.
+@derive(Eq, Show)
+pub enum PlaybackSource {
+    Playlist { id: str },
+    HomeShelf { shelf: text.HomeShelf },
+    Page { mode: text.PlaybackMode },
+}
+
+pub fn State.playback_source(s: State) -> PlaybackSource {
+    if s.player.playlist_id() is .Some(id) { return .Playlist { id } }
+    if s.player.origin is .Some(origin) && origin is .Home { shelf } { return .HomeShelf { shelf } }
+    .Page { mode: s.player.mode }
+}
+
+pub fn State.playback_source_name(s: State) -> str {
+    let l = s.locale
+    match s.playback_source() {
+        .Playlist(id) => if find_playlist(s.playlists, id) is .Some(playlist) { playlist.name.clone() } else { i18n.playlist.custom_header(l) },
+        .HomeShelf(shelf) => match shelf {
+            .RecentlyAdded => i18n.home.recently_added(l),
+            .HeavyRotation => i18n.home.heavy_rotation(l),
+        },
+        .Page(mode) => match mode {
+            .SlicesOnly => i18n.categories.slices(l),
+            .OriginalOnly => i18n.categories.tracks(l),
+            .Mixed => i18n.categories.mixed(l),
+        },
+    }
+}
+
+/// Whether `row` of the page shown is the song playing, or paused.
+pub fn State.is_song_row(s: State, row: Row) -> bool {
+    let .Some(song) = s.player.song else { return false }
+    match row {
+        .Track(at) => {
+            let track = s.library.tracks.get_view(at) ?? return false
+            is_whole_track(song.segment) && song.segment.track_id == track.id
+        }
+        .Slice { segment, .. } => {
+            let slice = s.library.segments.get_view(segment) ?? return false
+            song.segment.id == slice.id
+        }
+        .Item(at) => {
+            let .Some(open) = s.view.playlist else { return false }
+            let item = open.items.get_view(at) ?? return false
+            s.player.playlist_id() == .Some(open.id.clone()) && is_playlist_song(s.player, song, item)
+        }
+    }
+}
+
+/// `item` is of the playlist playing.
+priv fn is_playlist_song(p: Player, song: Song, item: api.PlaylistItemWithDetails) -> bool {
+    if p.index is .Some(at) && p.queue().get_view(at) is .Some(entry) && entry.queue_item_id is .Some(id) { return id == item.id }
+    if item.segment is .Some(slice) { return song.segment.id == slice.id }
+    is_whole_track(song.segment) && song.segment.track_id == item.track.id
+}
+
+/// The song to be scrolled to once its row is listed.
+@derive(Copy)
+priv struct Reveal {
+    until_ms: f64,
+}
+
+priv const REVEAL_MS: f64 = 2000.0
+
+/// Opens the page or playlist the queue plays from, at the song.
+priv fn go_to_source(mut s: State, mut c: Step) {
+    match s.playback_source() {
+        // Home's song lists are only on Home
+        .HomeShelf(_) => {
+            show_category(mut s, mut c, .Home)
+            return
+        }
+        .Playlist(id) => open_playlist(mut s, mut c, id),
+        .Page(mode) => show_category(mut s, mut c, .Library { mode }),
+    }
+    reveal_song(mut s, c.at)
+}
+
+priv fn reveal_song(mut s: State, at: Moment) { s.view.reveal = .Some(Reveal { until_ms: at.steady_ms + REVEAL_MS }) }
+
+/// Shows the song where it's listed: in the playlist open when that has it, else at its source.
+priv fn show_song(mut s: State, mut c: Step) {
+    if s.view.playlist is .Some(open) {
+        let plays_other = s.player.playlist_id() is .Some(id) && id != open.id
+        if !plays_other && text.find_active_playlist_item_index(open.items, active_playback(s.player, false)) is .Some(_) {
+            reveal_song(mut s, c.at)
+            return
+        }
+    }
+    go_to_source(mut s, mut c)
+}
+
+priv fn active_playback(p: Player, by_entry: bool) -> text.ActivePlayback {
+    let active = text.ActivePlayback {}
+    if by_entry && p.index is .Some(at) && p.queue().get_view(at) is .Some(entry) { active.queue_item_id = entry.queue_item_id.clone() }
+    if p.song is .Some(song) {
+        active.track_id = .Some(song.track.id.clone())
+        active.segment_id = .Some(song.segment.id.clone())
+    }
+    active.is_fallback_segment = .Some(!(p.song is .Some(song) && !is_whole_track(song.segment)))
+    active
+}
+
+/// Scrolls to the song asked for as soon as it's among the rows.
+priv fn settle_reveal(mut s: State, mut c: Step) {
+    let .Some(reveal) = s.view.reveal else { return }
+    if c.at.steady_ms > reveal.until_ms {
+        s.view.reveal = .None
+    } else if song_row(s) is .Some(row) {
+        s.view.reveal = .None
+        c.effects.push(.ShowRow { row })
+    }
+}
+
+/// The place in `View.shown` of the song playing.
+priv fn song_row(s: State) -> Option<u64> {
+    let library = s.library
+    let active = active_playback(s.player, true)
+    if s.view.playlist is .Some(open) {
+        let items: Vec<api.PlaylistItemWithDetails> = []
+        for row in s.view.shown {
+            if row is .Item(at) { items.push(open.items[at].clone()) }
+        }
+        return text.find_active_playlist_item_index(items, active)
+    }
+    let .Library(mode) = s.view.category else { return .None }
+    match mode {
+        .Mixed => {
+            let items = s.view.shown.map { row => mixed_item(library, row) }
+            text.find_active_mixed_item_index(items, active)
+        }
+        .SlicesOnly => {
+            let items = s.view.shown.map { row => slice_item(library, row) }
+            text.find_active_slice_item_index(items, active.segment_id)
+        }
+        .OriginalOnly => {
+            let tracks = s.view.shown.map { row => library.tracks[row_track(row)].clone() }
+            text.find_active_track_index(tracks, active.track_id, active.is_fallback_segment)
+        }
+    }
+}

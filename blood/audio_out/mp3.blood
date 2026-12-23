@@ -1,0 +1,146 @@
+/// MPEG-1 Layer III files: the frames, and the delay and length their Xing/LAME header declares.
+namespace audio_out
+
+priv const MP3_FRAMES: u64 = 1152
+/// The delay every Layer III decoder adds, which a LAME header's own delay doesn't count.
+priv const MP3_DECODER_DELAY: u64 = 529
+/// Windows' decoder drops this many frames of its own delay from the first output after it opens.
+priv const MP3_DROPPED: u64 = 528
+/// A frame may use bits from up to nine frames before it, and overlaps with one more.
+priv const MP3_PREROLL: u64 = 10
+/// How far to look for the next frame past damaged bytes.
+priv const MP3_RESYNC: u64 = 65_536
+
+@derive(Copy)
+priv struct Mp3Frame { priv size: u64, priv rate: u32, priv channels: u32 }
+
+priv struct Mp3Stream {
+    priv rate: u32
+    priv channels: u32
+    priv header: Vec<u8>
+    /// Offset of each audio frame up to the furthest point read so far.
+    priv offsets: Vec<u64>
+    /// Where the search for the next offset goes on.
+    priv scanned: u64
+    priv priming: u64
+    /// The song's length, if a header declares it. The bitrate doesn't tell: it may change.
+    priv frames: Option<u64>
+    priv next: u64 = 0
+}
+
+priv const MP3_BITRATES: [u64; 16] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
+
+/// Reads an MPEG-1 Layer III frame header. Other layers and the low-rate versions are left to ffmpeg.
+priv fn mp3_header(b: [u8]) -> Option<Mp3Frame> {
+    if b.len() < 4 || b[0] != 0xff || (b[1] & 0xfe) != 0xfa { return .None }
+    let bitrate = MP3_BITRATES[(b[2] >> 4).to_u64()]
+    let rate_index = (b[2] >> 2) & 3
+    if bitrate == 0 || rate_index == 3 { return .None }
+    let rate = [44_100u32, 48_000, 32_000][rate_index.to_u64()]
+    let padding = ((b[2] >> 1) & 1).to_u64()
+    .Some(Mp3Frame {
+        size: 144_000 * bitrate / rate.to_u64() + padding,
+        rate,
+        channels: if (b[3] >> 6) == 3 { 1 } else { 2 },
+    })
+}
+
+/// The next frame from `at` on that another frame, or the end of the file, follows.
+priv fn mp3_sync(mut f: SongFile, at: u64) -> Option<(u64, Mp3Frame)> needs { std.sys.Fs } fails { playback.SongError } {
+    for here in at..std.num.min(f.size, at + MP3_RESYNC) {
+        let .Some(frame) = mp3_header(file_bytes(mut f, here, 4)?) else { continue }
+        let after = here + frame.size
+        if after == f.size { return .Some((here, frame)) }
+        if after > f.size { continue }
+        let follower = file_bytes(mut f, after, 4)?
+        let is_tag = follower.len() >= 3 && (std.bytes.eq(follower[0..3], b"TAG") || std.bytes.eq(follower[0..3], b"APE"))
+        if is_tag || mp3_header(follower) is .Some(_) { return .Some((here, frame)) }
+    }
+    .None
+}
+
+/// The byte after the ID3v2 tag, if there is one.
+priv fn after_id3(mut f: SongFile) -> u64 needs { std.sys.Fs } fails { playback.SongError } {
+    let b = file_bytes(mut f, 0, 10)?
+    if b.len() < 10 || !std.bytes.eq(b[0..3], b"ID3") { return 0 }
+    let size = 0u64
+    for i in 6..10u64 { size = (size << 7) | (b[i] & 127).to_u64() }
+    let footer = if (b[5] & 0x10) != 0 { 10u64 } else { 0 }
+    10 + size + footer
+}
+
+priv fn mp3_open(mut f: SongFile) -> Mp3Stream needs { std.sys.Fs } fails { playback.SongError } {
+    let start = after_id3(mut f)?
+    let (at, first) = mp3_sync(mut f, start)? ?? fail .Unsupported
+    let frames: Option<u64> = .None
+    let data = file_exactly(mut f, at, first.size)?
+    let side_info = if first.channels == 1 { 17u64 } else { 32 }
+    let xing = 4 + side_info
+    let is_header = data.len() >= xing + 8
+        && (std.bytes.eq(data[xing..xing + 4], b"Xing") || std.bytes.eq(data[xing..xing + 4], b"Info"))
+
+    let priming = 0u64
+    let scanned = at
+    if is_header {
+        scanned = at + first.size
+        let flags = std.bytes.load_u32_be(data, xing + 4)
+        if (flags & 1) != 0 && data.len() >= xing + 12 {
+            let count = std.bytes.load_u32_be(data, xing + 8).to_u64()
+            // A writer that never came back to fill it in leaves zero.
+            if count > 0 { frames = .Some(count * MP3_FRAMES) }
+        }
+        let lame = xing + 8
+        for (bit, size) in [(1u32, 4u64), (2, 4), (4, 100), (8, 4)] {
+            if (flags & bit) != 0 { lame += size }
+        }
+        if data.len() >= lame + 24 && data[lame] != 0 {
+            let packed = std.bytes.load_u24_be(data, lame + 21).to_u64()
+            priming = (packed >> 12) + MP3_DECODER_DELAY
+            // The end padding counts the decoder's delay as part of itself.
+            let trimmed = (packed >> 12) + (packed & 0xfff)
+            if frames is .Some(all) { frames = .Some(all.saturating_sub(trimmed)) }
+        }
+    }
+    // MPEGLAYER3WAVEFORMAT past its wave part: id, flags, block size, frames per block, codec delay.
+    let header = std.bytes.Bytes.new()
+    header.push_u16_le(1)
+    header.push_u32_le(2)
+    header.push_u16_le(first.size.to_u16())
+    header.push_u16_le(1)
+    header.push_u16_le(0)
+    Mp3Stream {
+        rate: first.rate, channels: first.channels, header: std.bytes.Bytes.into_vec(move header),
+        offsets: [], scanned, priming, frames,
+    }
+}
+
+/// Finds frame offsets until there are more than `index` of them; false when the file has fewer.
+priv fn mp3_scan(mut s: Mp3Stream, mut f: SongFile, index: u64) -> bool needs { std.sys.Fs } fails { playback.SongError } {
+    while s.offsets.len() <= index {
+        let .Some((at, frame)) = mp3_sync(mut f, s.scanned)? else { return false }
+        if frame.rate != s.rate || frame.channels != s.channels { return false }
+        s.offsets.push(at)
+        s.scanned = at + frame.size
+    }
+    true
+}
+
+/// Moves to the packet at least the pre-roll ahead of song frame `frame`, and returns the song frame
+/// the decoder's first output belongs to.
+priv fn mp3_seek(mut s: Mp3Stream, mut f: SongFile, frame: u64) -> i64 needs { std.sys.Fs } fails { playback.SongError } {
+    let index = (frame + s.priming) / MP3_FRAMES
+    if !mp3_scan(mut s, mut f, index)? { index = s.offsets.len() }
+    s.next = index.saturating_sub(MP3_PREROLL)
+    (s.next * MP3_FRAMES + MP3_DROPPED).to_i64() - s.priming.to_i64()
+}
+
+/// The next packet; `None` after the last one.
+priv fn mp3_next(mut s: Mp3Stream, mut f: SongFile) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { playback.SongError } {
+    if !mp3_scan(mut s, mut f, s.next)? { return .None }
+    let at = s.offsets[s.next]
+    let frame = mp3_header(file_exactly(mut f, at, 4)?) ?? fail .Damaged
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(file_bytes(mut f, at, frame.size)?)
+    s.next += 1
+    .Some(move packet)
+}

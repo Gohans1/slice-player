@@ -1,0 +1,114 @@
+/// What the interface remembers between runs.
+namespace client
+
+priv enum Saving {
+    Idle,
+    /// The changes on their way to the engine.
+    Sent { changes: std.OrderedMap<str, std.json.Value> },
+    /// The last changes never got there. They go again with the next one, or once the engine is back.
+    Stuck,
+}
+
+/// Changes that wait for the ones before them: at most one request is on its way, so a later value
+/// can't be overtaken by an earlier one.
+pub struct Settings {
+    priv waiting: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new(),
+    priv saving: Saving = .Idle,
+}
+
+priv const QUEUE_KEY: str = "slice_player_queue"
+priv const CROSSFADE_KEY: str = "slice_player_crossfade"
+priv const MASTER_VOLUME_KEY: str = "slice_player_master_volume"
+priv const VIEW_KEY: str = "slice_player_view"
+priv const LAST_SHUFFLED_KEY: str = "slice_player_last_shuffle_playlist_id"
+
+priv fn save_setting(mut s: State, key: str, value: str) {
+    s.settings.waiting.insert(key.clone(), .Str(value.clone()))
+    if s.settings.saving is .Stuck { s.settings.saving = .Idle }
+}
+
+/// Sends what is to be saved, once the changes before it have arrived.
+priv fn send_settings(mut s: State, mut c: Step) {
+    if !(s.settings.saving is .Idle) { return }
+    queue_unsaved(mut s)
+    send_waiting(mut s, mut c)
+}
+
+/// The page or window is going away: everything goes at once, with the time heard last.
+priv fn send_last_settings(mut s: State, mut c: Step) {
+    s.player.is_unsaved = true
+    queue_unsaved(mut s)
+    send_waiting(mut s, mut c)
+}
+
+priv fn send_waiting(mut s: State, mut c: Step) {
+    if s.settings.waiting.len() == 0 { return }
+    let changes = std.mem.take(mut s.settings.waiting)
+    let sent = std.json.object()
+    changes.for_each { key, value => sent.push(key, value.clone()) }
+    s.settings.saving = .Sent { changes }
+    ask(mut c, .SavedSettings, .ChangeSettings { changes: sent.finish() })
+}
+
+priv fn on_settings_saved(mut settings: Settings, outcome: Outcome) {
+    let saving = std.mem.replace(mut settings.saving, .Idle)
+    if outcome is .Unreachable { .. } && move saving is .Sent { changes } {
+        let unsaved = changes.into_entries()
+        for (key, value) in move unsaved {
+            if !settings.waiting.contains(key) { settings.waiting.insert(key, value) }
+        }
+        settings.saving = .Stuck
+    }
+}
+
+/// The engine is back.
+priv fn retry_settings(mut settings: Settings) { if settings.saving is .Stuck { settings.saving = .Idle } }
+
+/// What the last runs left. Nothing is kept for a setting that is missing or unreadable.
+priv fn on_settings(mut s: State, mut c: Step, outcome: Outcome) {
+    let .Reply(.Settings { values }) = outcome else { return }
+    if s.saved_queue is .Restored { return }
+    let language = i18n.detect(stored_text(s.settings, values, i18n.STORAGE_KEY), s.languages)
+    s.locale = language.locale
+    if stored_text(s.settings, values, i18n.STORAGE_KEY) is .None { save_setting(mut s, i18n.STORAGE_KEY, language.code) }
+    s.view.is_grid = stored_text(s.settings, values, VIEW_KEY) == .Some("grid")
+    s.last_shuffled_playlist = stored_text(s.settings, values, LAST_SHUFFLED_KEY)
+    s.player.is_crossfade = stored_text(s.settings, values, CROSSFADE_KEY) != .Some("off")
+    if stored_text(s.settings, values, MASTER_VOLUME_KEY) is .Some(volume) {
+        s.player.master_volume = playback.safe_volume(std.num.parse_f64(volume) ?? DEFAULT_VOLUME)
+    }
+    tell_player(mut c, .SetMasterVolume(s.player.master_volume))
+    tell_player(mut c, crossfade_command(s.player))
+    s.saved_queue = .Kept { json: if values.get_view(QUEUE_KEY) is .Some(queue) { .Some(queue.encode()) } else { .None } }
+    if s.is_library_whole { restore_queue(mut s, mut c) }
+}
+
+/// A setting that was changed since the program started counts as missing: the change is newer.
+priv fn stored_text(settings: Settings, values: std.json.Value, key: str) -> Option<str> {
+    if settings.waiting.contains(key) { return .None }
+    let value = values.get_view(key) ?? return .None
+    value.as_str()
+}
+
+/// Until the saved queue came back, the one built on startup isn't saved over it.
+priv fn queue_unsaved(mut s: State) {
+    if !s.player.is_unsaved || !(s.saved_queue is .Restored) { return }
+    s.player.is_unsaved = false
+    let value = std.json.Value.parse(text.save_queue(queue_state(s.player))) ?? return
+    s.settings.waiting.insert(QUEUE_KEY.clone(), value)
+}
+
+priv fn queue_state(p: Player) -> text.QueueState {
+    text.QueueState {
+        playback_mode: p.mode,
+        queue_origin: p.origin.clone(),
+        active_playlist_playing_id: p.playlist_id(),
+        is_shuffle: p.is_shuffle,
+        is_loop_queue: p.is_loop_queue,
+        is_loop_track: p.is_loop_track,
+        queue: p.queue().to_owned(),
+        active_playlist_original_queue: if p.from is .Playlist(playlist) { playlist.in_order.clone() } else { [] },
+        queue_index: p.index,
+        current_time: p.seconds,
+    }
+}

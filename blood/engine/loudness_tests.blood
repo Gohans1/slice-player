@@ -1,0 +1,89 @@
+namespace engine
+
+priv fn measure() needs { Services, Loudness } fails { sql.Error } {
+    let .Some(turn) = Loudness.begin() else { return }
+    defer Loudness.end()
+    measure_missing_loudness(turn)?
+}
+
+priv fn true_peak_of(id: str) -> Option<f64> needs { sql.Db } fails { sql.Error, Unexpected } {
+    let .Some(track) = store.get_track(id)? else { fail Unexpected { what: "no track" } }
+    if track.loudness is .None { return .None }
+    track.true_peak
+}
+
+@timeout(ms: 600_000)
+test "songs without a loudness are measured, and again when their file is replaced" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Program, winsqlite.Open(":memory:", .{}), ingest.Ingest.Memory(ingest.IngestConfig { paths: ingest.LibraryPaths.of(temp.path(), "") }), Settings.File(path_in(temp.path(), "settings.json")) } {
+            store.migrate()?
+            let loud = path_in(temp.path(), "loud.opus")
+            let quiet = path_in(temp.path(), "quiet.opus")
+            tone(loud, 0.5)?
+            tone(quiet, 0.25)?
+            add_song("song", .Some(loud))?
+
+            measure()?
+            assert ((true_peak_of("song")? ?? 0.0) + 6.0).abs() < 0.7
+            assert Announced.announced() == ["loudness measured"]
+            measure()?
+            assert Announced.announced().is_empty()
+
+            let _ = store.update_track("song", api.TrackUpdates { file_path: .Set(quiet) })?
+            measure()?
+            assert ((true_peak_of("song")? ?? 0.0) + 12.0).abs() < 0.7
+        }
+    }
+}
+
+@timeout(ms: 600_000)
+test "a song that can't be measured is passed over" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Program, winsqlite.Open(":memory:", .{}), ingest.Ingest.Memory(ingest.IngestConfig { paths: ingest.LibraryPaths.of(temp.path(), "") }), Settings.File(path_in(temp.path(), "settings.json")) } {
+            store.migrate()?
+            let good = path_in(temp.path(), "good.opus")
+            let corrupt = path_in(temp.path(), "corrupt.opus")
+            tone(good, 0.5)?
+            std.sys.write_text(corrupt, "not audio")?
+            add_song("good", .Some(good))?
+            add_song("corrupt", .Some(corrupt))?
+
+            measure()?
+
+            assert true_peak_of("good")? is .Some(_)
+            assert true_peak_of("corrupt")? is .None
+        }
+    }
+}
+
+@timeout(ms: 600_000)
+test "nothing is measured during a pause, and resuming catches up" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let paths = ingest.LibraryPaths.of(temp.path(), path_in(temp.path(), "music.db"))
+        provide { Program, winsqlite.Open(paths.db_path, .{}), ingest.Ingest.Memory(ingest.IngestConfig { paths: paths.clone() }), Settings.File(path_in(temp.path(), "settings.json")) } {
+            store.migrate()?
+            let song = path_in(temp.path(), "song.opus")
+            tone(song, 0.5)?
+            add_song("song", .Some(song))?
+
+            Loudness.pause()
+            measure()?
+            assert true_peak_of("song")? is .None
+
+            scope {
+                let worker = fork { run_loudness_worker() }
+                Loudness.resume()
+                let measured = try wait_until({ => (true_peak_of("song") ?? .None) is .Some(_) })
+                Loudness.stop()
+                std.tasks.Task.join_ok(move worker)
+                measured?
+            }
+        }
+    }
+}

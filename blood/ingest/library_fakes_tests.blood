@@ -1,0 +1,145 @@
+/// What the tests of this package share: a library in a temporary folder, a listener for what is
+/// announced, sounds made by ffmpeg and a stand-in for yt-dlp.
+namespace ingest
+
+priv const PATIENCE_NS: u64 = 60 * 1_000_000_000
+
+priv service Announced {
+    /// `created <id>`, `updated <id>` and so on, in order.
+    fn announced() -> Vec<str>
+}
+
+priv layer Announcements: api.Events, Announced {
+    let seen: Shared<Mutex<Vec<str>>> = Shared.new_mutex(Vec.new())
+    fn emit(event: api.Event) {
+        let line = match event {
+            .TrackCreated(track_id) => "created $track_id",
+            .TrackUpdated(track_id) => "updated $track_id",
+            .SegmentDeleted(segment) => "segment deleted ${segment.segment_id}",
+            .LibraryRestored(_) => "restored",
+            _ => "other",
+        }
+        seen.with_mutex { seen => seen.push(line.clone()) }
+    }
+    fn announced() -> Vec<str> { seen.with_mutex { seen => seen.clone() } }
+}
+
+priv layer SilentLog: Log {
+    fn add(_level: api.LogLevel, _category: api.LogCategory, _message: str, _details: Option<std.json.Value>) {}
+}
+
+priv fn config_in(dir: str, ytdlp: str) -> IngestConfig needs { std.sys.Fs } {
+    IngestConfig { paths: LibraryPaths.of(path_in(dir, "data"), path_in(path_in(dir, "data"), "music.db")), ytdlp: ytdlp.clone() }
+}
+
+priv fn ffmpeg(args: [str]) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, ExtractionError } {
+    let all: Vec<str> = ["-v", "error", "-y"]
+    for arg in args { all.push(arg.clone()) }
+    let out = media.run_tool("ffmpeg", all, std.time.seconds(60), false, { => false })?
+    if !out.success() { fail ExtractionError { message: out.stderr } }
+}
+
+/// A sine wave of `seconds` in whatever format the name of `path` asks for.
+priv fn tone(path: str, seconds: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, ExtractionError } {
+    std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), path) ?? ".")?
+    ffmpeg(["-f", "lavfi", "-i", "sine=f=440:d=$seconds", path.clone()])?
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), path) ?? ".")?
+    std.sys.write_text(path, text)?
+}
+
+/// The names in a folder, sorted; none if it doesn't exist.
+priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return [] }
+    let names: Vec<str> = [entry.name.clone() for entry in entries]
+    names.sort()
+    names
+}
+
+/// Waits for `is_done`, far longer than it takes even on a busy computer.
+priv fn wait_until(is_done: () -> bool) needs { std.sys.Clock } fails { ExtractionError } {
+    let deadline = std.sys.Clock.now() + PATIENCE_NS
+    while !is_done() {
+        if std.sys.Clock.now() >= deadline { fail ExtractionError { message: "waited for something that never happened" } }
+        std.sys.Clock.sleep(POLL)
+    }
+}
+
+priv fn status_of(track_id: str) -> Option<api.TrackStatus> needs { sql.Db } {
+    match (try store.get_track(track_id)) { .Ok(.Some(track)) => .Some(track.status), _ => .None }
+}
+
+priv fn add_track(id: str, source_type: api.SourceType, source_uri: str, status: api.TrackStatus, file_path: Option<str>) needs { sql.Db } fails { sql.Error } {
+    let _ = store.create_track(api.NewTrack {
+        id: id.clone(), source_type, source_uri: source_uri.clone(), title: id.clone(), duration: 100.0, status,
+        error_message: if status is .Error { .Some("Network failure") } else { .None }, file_path: file_path.clone(),
+    })?
+}
+
+/// What the stand-in does when it's asked to download.
+@derive(Copy)
+priv enum Pretend { Download, Fail, FailUntilFallback, Hang }
+
+/// Blood starts no batch files, so the stand-in is a real program: C#, for which every Windows has a
+/// compiler.
+priv const FAKE_YTDLP: str = "
+using System;
+using System.IO;
+static class FakeYtdlp {
+    static int Main(string[] args) {
+        string dir = AppDomain.CurrentDomain.BaseDirectory;
+        File.AppendAllText(Path.Combine(dir, \"calls.log\"), string.Join(\"\\t\", args) + \"\\n\");
+        if (Array.IndexOf(args, \"-J\") >= 0) {
+            byte[] metadata = File.ReadAllBytes(Path.Combine(dir, \"metadata.json\"));
+            Console.OpenStandardOutput().Write(metadata, 0, metadata.Length);
+            return 0;
+        }
+        string file = args[Array.IndexOf(args, \"-o\") + 1].Replace(\"%(ext)s\", \"opus\").Replace(\"%%\", \"%\");
+        switch (File.ReadAllText(Path.Combine(dir, \"pretend.txt\"))) {
+            case \"Fail\":
+                Console.Error.WriteLine(\"WARNING: something\");
+                Console.Error.WriteLine(\"ERROR: [youtube] Video unavailable\");
+                return 1;
+            case \"FailUntilFallback\":
+                if (string.Join(\" \", args).Contains(\"player_client=mweb\")) break;
+                Console.Error.WriteLine(\"ERROR: Sign in to confirm you're not a bot\");
+                return 1;
+            case \"Hang\":
+                File.WriteAllText(file + \".part\", \"half\");
+                System.Threading.Thread.Sleep(600000);
+                break;
+        }
+        File.Copy(Path.Combine(dir, \"song.opus\"), file, true);
+        return 0;
+    }
+}
+"
+
+/// A program that takes yt-dlp's arguments and notes them in `calls.log`. For `-J` it prints
+/// `metadata`; to download, it copies `song.opus` from its folder.
+priv fn fake_ytdlp(dir: str, metadata: str, pretend: Pretend) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, ExtractionError }
+{
+    put(path_in(dir, "metadata.json"), metadata)?
+    let instruction = match pretend { .Download => "Download", .Fail => "Fail", .FailUntilFallback => "FailUntilFallback", .Hang => "Hang" }
+    put(path_in(dir, "pretend.txt"), instruction)?
+    let source = path_in(dir, "yt-dlp.cs")
+    put(source, FAKE_YTDLP)?
+    let program = path_in(dir, "yt-dlp.exe")
+    let compiler = "C:/Windows/Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    let out = media.run_tool(compiler, ["/nologo", "/out:$program", source], std.time.seconds(120), true, { => false })?
+    if !out.success() { fail ExtractionError { message: std.text.from_utf8_lossy(out.stdout) } }
+    program
+}
+
+/// The arguments of every call the stand-in got.
+priv fn calls_of_ytdlp(dir: str) -> Vec<Vec<str>> needs { std.sys.Fs } {
+    let log = std.sys.Fs.read(path_in(dir, "calls.log")) catch { std.sys.IoError { .. } => return [] }
+    [[arg.clone() for arg in line.split("\t")] for line in std.text.from_utf8_lossy(log).split("\n") if !line.is_empty()]
+}
+
+/// No program can be started, as if none were installed.
+priv layer NoPrograms: std.sys.Process needs { std.sys.Process } { .. }

@@ -1,0 +1,62 @@
+/// The player: [[playback.Command]]s in, [[playback.Event]]s and snapshots out. It works through a
+/// fixed set of roles, which the program runs on threads of its own.
+namespace audio_out
+
+/// How many roles [[Player.run]] has. Each takes a thread until [[Player.stop]].
+pub const ROLES: u64 = DECKS + 2
+
+pub shareable service Player {
+    /// Asks for something. Returns at once; what comes of it arrives as events.
+    fn send(command: playback.Command);
+    /// Waits up to `timeout_ns` for events and takes them: none after a quiet wait, `None` once the
+    /// player was stopped. One thread at a time may collect.
+    fn events(timeout_ns: u64) -> Option<Vec<playback.Event>>;
+    /// What is heard right now, to the frame: cheap enough for every picture a playhead is drawn in.
+    fn snapshot() -> playback.Snapshot;
+    /// Carries out role `role` of [[ROLES]] on the calling thread, until the player is stopped.
+    fn run(role: u64);
+    /// Silences the player for good and ends its roles.
+    fn stop();
+}
+
+/// Plays on Windows' default device. `ffmpeg` is the program for the formats Windows and Blood can't
+/// decode; it is only started for those.
+pub layer Player.Native(move ffmpeg: str): Player needs { Win, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let engine: std.sync.Mutex<Engine> = engine_open()
+    let desk: std.sync.Mutex<Desk> = desk_open()
+    let gear: Gear = gear_open(ffmpeg)
+    defer gear_close(move gear)
+    let orders: Vec<std.sync.Channel<Order>> = orders_open()
+    defer orders_close(move orders)
+    let work: std.sync.Channel<()> = bell_open()
+    defer bell_close(move work)
+    let news: std.sync.Channel<()> = bell_open()
+    defer bell_close(move news)
+
+    fn send(command: playback.Command) {
+        drive(Machine { engine, desk, gear, orders, work, news }, .Command(command.clone()))
+        let _ = work.try_send(())
+    }
+    fn events(timeout_ns: u64) -> Option<Vec<playback.Event>> { wait_events(Machine { engine, desk, gear, orders, work, news }, timeout_ns) }
+    fn snapshot() -> playback.Snapshot { take_snapshot(Machine { engine, desk, gear, orders, work, news }) }
+    fn run(role: u64) { machine_run(Machine { engine, desk, gear, orders, work, news }, role) }
+    fn stop() { machine_stop(Machine { engine, desk, gear, orders, work, news }) }
+}
+
+priv fn machine_run(m: Machine, role: u64) needs { Win, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    // Windows runs these threads ahead of ordinary ones, so a busy machine doesn't delay a song.
+    let index = 0u32
+    let priority = Win.mmcss_enter(if role == 0 { utf16z("Pro Audio") } else { utf16z("Audio") }, mut index)
+    with_com() {
+        if role == 0 { output_run(m) } else if role == 1 { conductor_run(m) } else { feeder_run(m, role - 2) }
+    }
+    if priority != 0 { let _ = Win.mmcss_leave(priority) }
+}
+
+/// ASCII text as Windows wants it, closing zero included.
+priv fn utf16z(text: str) -> Vec<u16> {
+    let units: Vec<u16> = Vec.with_capacity(text.len() + 1)
+    for i in 0..text.len() { units.push(text.byte(i).to_u16()) }
+    units.push(0)
+    units
+}

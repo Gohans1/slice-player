@@ -1,0 +1,95 @@
+/// What every ingest answers with, and the changes to a track they share.
+namespace ingest
+
+pub const MAX_DURATION_SECONDS: f64 = 1800.0
+/// Containers round a song's length up a little, so one of exactly 30 minutes may look longer.
+const DURATION_EPSILON_SECONDS: f64 = 2.0
+const MIN_DURATION_SECONDS: f64 = 0.5
+
+priv fn refused(message: str) -> api.IngestResult {
+    api.IngestResult { success: false, message: .Some(message.clone()), tracks: .None }
+}
+
+priv fn accepted(tracks: Vec<api.Track>, message: str) -> api.IngestResult {
+    api.IngestResult { success: true, message: .Some(message.clone()), tracks: .Some(tracks.clone()) }
+}
+
+/// Trims whitespace and one pair of surrounding quotes, as pasted paths and links often carry.
+pub fn clean_input(raw: str) -> str {
+    let text = raw.trim()
+    let from: u64 = if text.starts_with("\"") || text.starts_with("'") { 1 } else { 0 }
+    let to = if text.len() > from && (text.ends_with("\"") || text.ends_with("'")) { text.len() - 1 } else { text.len() }
+    text[from..to].clone()
+}
+
+priv fn round2(value: f64) -> f64 { (value * 100.0).round() / 100.0 }
+
+priv fn whole(value: f64) -> str { std.text.fmt_f64_fixed(value.round(), 0) }
+
+priv fn mark_error(track_id: str, message: str) needs { sql.Db, api.Events, std.sys.Stdio } {
+    let _ = store.update_track(track_id, api.TrackUpdates { status: .Some(.Error), error_message: .Set(message.clone()) }) catch {
+        e => {
+            std.sys.Stdio.eprintln("[Ingest] could not mark track $track_id as failed: $e")
+            .None
+        }
+    }
+    api.Events.emit(.TrackUpdated { track_id: track_id.clone() })
+}
+
+/// Fits a track's segments to its new duration and announces what became of them.
+priv fn reconcile_segments(track_id: str, duration: f64) needs { sql.Db, api.Events, std.sys.Stdio } {
+    let changed = store.reconcile_track_segments(track_id, duration) catch {
+        e => {
+            std.sys.Stdio.eprintln("[Ingest] Segment reconciliation failed for track $track_id: $e")
+            return
+        }
+    }
+    for id in changed.pruned { api.Events.emit(.SegmentDeleted { segment: api.SegmentRef { segment_id: id.clone(), track_id: track_id.clone() } }) }
+    for id in changed.clamped { api.Events.emit(.SegmentUpdated { segment: api.SegmentRef { segment_id: id.clone(), track_id: track_id.clone() } }) }
+}
+
+/// Peaks and loudness of a song. Without a working ffmpeg there are none, but the song still plays,
+/// and a ready track that lacks them is measured later.
+priv fn measure(path: str, is_cancelled: () -> bool) -> Option<media.AudioAnalysisResult>
+    needs { media.WaveformJobs, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { media.AnalysisError }
+{
+    match (try media.analyze_audio_file_with(path, media.WAVEFORM_POINTS, is_cancelled)) {
+        .Ok(analysis) => .Some(analysis),
+        .Err(.DecoderUnavailable(reason)) => {
+            std.sys.Stdio.eprintln("[Ingest] $path is not measured yet: $reason")
+            .None
+        }
+        .Err(e) => fail e,
+    }
+}
+
+priv fn peaks_json(analysis: Option<media.AudioAnalysisResult>) -> Option<str> {
+    if analysis is .Some(result) { .Some(std.json.encode(result.peaks)) } else { .None }
+}
+
+priv fn measured_loudness(analysis: Option<media.AudioAnalysisResult>) -> (Option<f64>, Option<f64>) {
+    if analysis is .Some(result) && result.loudness is .Some(measured) {
+        (.Some(measured.loudness), .Some(measured.true_peak))
+    } else {
+        (.None, .None)
+    }
+}
+
+/// The fields of a track that come from its audio.
+priv fn ready_track(file_path: str, duration: f64, analysis: Option<media.AudioAnalysisResult>) -> api.TrackUpdates {
+    let (loudness, true_peak) = measured_loudness(analysis)
+    api.TrackUpdates {
+        file_path: .Set(file_path.clone()),
+        duration: .Some(duration),
+        peaks_json: set_or_clear(peaks_json(analysis)),
+        status: .Some(.Ready),
+        error_message: .Clear,
+        loudness: set_or_clear(loudness),
+        true_peak: set_or_clear(true_peak),
+    }
+}
+
+priv fn set_or_clear<T>(move value: Option<T>) -> std.FieldPatch<T> {
+    match move value { .Some(known) => .Set(known), .None => .Clear }
+}

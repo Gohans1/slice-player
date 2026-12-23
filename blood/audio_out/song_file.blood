@@ -1,0 +1,52 @@
+/// Random access to a song file through one buffer, so opening or seeking reads only what it needs.
+/// The file is read rather than mapped: a mapped file can't be deleted or replaced while it plays.
+namespace audio_out
+
+priv const WINDOW_BYTES: u64 = 65_536
+
+priv linear struct SongFile {
+    priv fd: std.os.Fd
+    priv size: u64
+    /// The bytes of the file from `at` on.
+    priv window: std.bytes.Bytes
+    priv at: u64 = 0
+}
+
+priv fn file_open(path: str) -> SongFile needs { std.sys.Fs } fails { playback.SongError } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        let size = std.sys.Fs.size(fd) catch {
+            e => {
+                std.sys.Fs.close_quiet(move fd)
+                fail e
+            }
+        }
+        SongFile { fd: move fd, size, window: std.bytes.Bytes.with_capacity(WINDOW_BYTES) }
+    } catch { std.sys.IoError { .. } => fail .Unreadable }
+}
+
+priv fn file_close(move f: SongFile) needs { std.sys.Fs } {
+    let SongFile { fd, .. } = move f
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// The `len` bytes at `at`, or fewer where the file ends.
+priv fn file_bytes(mut f: SongFile, at: u64, len: u64) -> [u8] from { f } needs { std.sys.Fs } fails { playback.SongError } {
+    let end = std.num.min(f.size, at.saturating_add(len))
+    if at >= end { return f.window.view_of()[0..0] }
+    if at < f.at || end > f.at + f.window.len() {
+        f.window.clear()
+        f.at = at
+        let want = std.num.max(len, WINDOW_BYTES)
+        let got = std.sys.Fs.read_at(f.fd, at, want, mut f.window) catch { std.sys.IoError { .. } => fail .Unreadable }
+        // The file shrank since it was opened.
+        if at + got < end { fail .Damaged }
+    }
+    f.window.view_of()[at - f.at..end - f.at]
+}
+
+/// Like [[file_bytes]], for a structure that has to be there in full.
+priv fn file_exactly(mut f: SongFile, at: u64, len: u64) -> [u8] from { f } needs { std.sys.Fs } fails { playback.SongError } {
+    if len > f.size || at > f.size - len { fail .Damaged }
+    file_bytes(mut f, at, len)?
+}

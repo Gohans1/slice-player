@@ -1,0 +1,41 @@
+namespace engine
+
+/// Opens and closes the folder, and says what was in the way.
+priv fn refusal_of_folder(dir: str) -> Option<DataFolderError> needs { std.sys.Fs, std.sys.Stdio } {
+    let opened = try DataFolder.open(dir)
+    match move opened {
+        .Ok(folder) => {
+            folder.close()
+            .None
+        }
+        .Err(e) => .Some(e),
+    }
+}
+
+test "a data folder belongs to one program until it is closed" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = path_in(temp.path(), "data")
+
+        let first = DataFolder.open(dir)?
+        let paths = first.paths.clone()
+        let while_open = refusal_of_folder(dir)
+        first.close()
+
+        assert while_open == .Some(.InUse)
+        assert refusal_of_folder(dir) is .None
+        assert std.sys.Fs.exists(paths.audio_dir)?
+        assert std.sys.Fs.exists(paths.thumbs_dir)?
+    }
+}
+
+test "a data folder that can't be made says why" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let file = path_in(temp.path(), "file")
+        std.sys.write_text(file, "x")?
+        assert refusal_of_folder(file) is .Some(.Unusable(_))
+    }
+}

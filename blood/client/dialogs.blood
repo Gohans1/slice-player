@@ -1,0 +1,388 @@
+/// The dialogs, one at a time. They live here because they stay until the engine has answered, and because
+/// no shortcut works while one is open.
+namespace client
+
+pub enum Dialog {
+    Closed,
+    CreatePlaylist(NewPlaylist),
+    Mix(MixDraft),
+    DeletePlaylist { id: str, keep_children: bool, is_sending: bool },
+    Delete { deletion: Deletion, title: str, is_sending: bool },
+    DeleteSelection { progress: SelectionDelete },
+    PickCover { playlist_id: str },
+    Shortcuts,
+    Import,
+    Youtube,
+    Backup,
+}
+
+pub struct NewPlaylist {
+    pub name: str = "",
+    /// The playlist it goes below.
+    pub parent_id: Option<str> = .None,
+    pub error: Option<NameError> = .None,
+    pub is_sending: bool = false,
+    priv then: AfterCreate,
+}
+
+@derive(Copy, Eq, Show)
+pub enum NameError { Missing, NotSaved }
+
+/// What a new playlist is for.
+@derive(Eq, Show)
+pub enum AfterCreate {
+    /// It's opened.
+    Open,
+    /// These songs go into it.
+    Add { items: Vec<api.BatchPlaylistItemInput> },
+}
+
+/// The sources of a mix, new or changed.
+pub struct MixDraft {
+    /// The mix whose sources change, `None` for a new one.
+    pub mix_id: Option<str> = .None,
+    /// At least two, played top to bottom.
+    pub rows: Vec<MixRow>,
+    /// What the user typed; until then the sources name the mix.
+    pub typed_name: Option<str> = .None,
+    pub has_failed: bool = false,
+    pub is_sending: bool = false,
+    priv next_key: u64 = 0,
+}
+
+@derive(Eq, Show)
+pub struct MixRow {
+    /// Stays with the row as it moves.
+    pub key: u64,
+    pub source_id: Option<str>,
+}
+
+@derive(Eq, Show)
+pub enum SelectionDelete {
+    /// The user hasn't confirmed it yet.
+    Asking,
+    /// `rest` waits for the step on its way.
+    Sending { rest: Vec<Deletion>, has_failed: bool },
+}
+
+pub enum DialogMsg {
+    /// Unless it waits for an answer.
+    Close,
+    /// The dialog's button: create, save or delete.
+    Submit,
+    ShowShortcuts,
+    ShowImport,
+    ShowYoutube,
+    ShowBackup,
+    CreatePlaylist { parent_id: Option<str> },
+    /// Creates a playlist for the song of the menu open, or for the selection.
+    CreatePlaylistForMenu,
+    SetPlaylistName { name: str },
+    SetParent { id: Option<str> },
+    /// A new mix, with `source_id` in its first row.
+    CreateMix { source_id: Option<str> },
+    EditMix { id: str },
+    PickSource { key: u64, source_id: Option<str> },
+    AddSourceAfter { index: u64 },
+    RemoveSource { index: u64 },
+    MoveSource { from: u64, to: u64 },
+    SetMixName { name: str },
+    PickCover { playlist_id: str },
+    DeletePlaylist { id: str },
+    KeepChildren { is_kept: bool },
+    /// Asks before deleting what a row shows, or taking it out of the playlist open.
+    DeleteRow { row: Row },
+    DeleteSelection,
+}
+
+/// Characters a playlist's name may have.
+pub const MAX_PLAYLIST_NAME: u64 = 100
+priv const MIN_SOURCES: u64 = 2
+
+priv fn update_dialog(mut s: State, mut c: Step, move msg: DialogMsg) {
+    match move msg {
+        .Close => if !is_waiting(s.dialog) { s.dialog = .Closed },
+        .Submit => submit(mut s, mut c),
+        .ShowShortcuts => s.dialog = .Shortcuts,
+        .ShowImport => s.dialog = .Import,
+        .ShowYoutube => s.dialog = .Youtube,
+        .ShowBackup => s.dialog = .Backup,
+        .CreatePlaylist(parent_id) => s.dialog = .CreatePlaylist(NewPlaylist { parent_id, then: .Open }),
+        .CreatePlaylistForMenu => {
+            let items = menu_songs(s)
+            s.menu = .Closed
+            s.dialog = .CreatePlaylist(NewPlaylist { then: .Add { items } })
+        }
+        .CreateMix(source_id) => {
+            let sources: Vec<str> = if source_id is .Some(id) { [id.clone()] } else { [] }
+            s.dialog = .Mix(mix_draft(s.playlists, .None, sources))
+        }
+        .EditMix(id) => {
+            let mix = find_playlist(s.playlists, id) ?? return
+            let sources = mix.source_ids.clone() ?? []
+            s.dialog = .Mix(mix_draft(s.playlists, .Some(id), sources))
+        }
+        .PickCover(playlist_id) => s.dialog = .PickCover { playlist_id },
+        .DeletePlaylist(id) => s.dialog = .DeletePlaylist { id, keep_children: false, is_sending: false },
+        .DeleteRow(row) => ask_to_delete_row(mut s, row),
+        .DeleteSelection => if s.selection.items.len() > 0 { s.dialog = .DeleteSelection { progress: .Asking } },
+        .KeepChildren(is_kept) => if s.dialog is .DeletePlaylist { id, is_sending: false, .. } {
+            s.dialog = .DeletePlaylist { id: id.clone(), keep_children: is_kept, is_sending: false }
+        },
+        .SetPlaylistName(name) => edit_new_playlist(mut s, { mut draft =>
+            draft.name = name.clone()
+            draft.error = .None
+        }),
+        .SetParent(id) => edit_new_playlist(mut s, { mut draft => draft.parent_id = id.clone() }),
+        .PickSource { key, source_id } => edit_mix(mut s, { mut draft =>
+            pick_source(mut draft.rows, key, source_id)
+        }),
+        .AddSourceAfter(index) => {
+            let candidates = s.playlists.count { playlist => !playlist.is_mix }
+            edit_mix(mut s, { mut draft =>
+                if draft.rows.len() < candidates && index < draft.rows.len() {
+                    draft.rows.insert(index + 1, MixRow { key: draft.next_key, source_id: .None }) ?? {}
+                    draft.next_key += 1
+                }
+            })
+        }
+        .RemoveSource(index) => edit_mix(mut s, { mut draft =>
+            if draft.rows.len() > MIN_SOURCES { let _ = draft.rows.try_remove(index) }
+        }),
+        .MoveSource { from, to } => edit_mix(mut s, { mut draft =>
+            if to < draft.rows.len() && draft.rows.try_remove(from) is .Some(row) { draft.rows.insert(to, row) ?? {} }
+        }),
+        .SetMixName(name) => edit_mix(mut s, { mut draft => draft.typed_name = .Some(name.clone()) }),
+    }
+}
+
+/// Whether the dialog can't be closed, because the engine hasn't answered yet.
+priv fn is_waiting(dialog: Dialog) -> bool {
+    match dialog {
+        .CreatePlaylist(draft) => draft.is_sending,
+        .Mix(draft) => draft.is_sending,
+        .DeletePlaylist { is_sending, .. } | .Delete { is_sending, .. } => is_sending,
+        .DeleteSelection(progress) => progress is .Sending { .. },
+        .Closed | .PickCover(_) | .Shortcuts | .Import | .Youtube | .Backup => false,
+    }
+}
+
+priv fn edit_new_playlist(mut s: State, change: (mut NewPlaylist) -> ()) {
+    match move std.mem.replace(mut s.dialog, .Closed) {
+        .CreatePlaylist(draft) => {
+            if !draft.is_sending { change(mut draft) }
+            s.dialog = .CreatePlaylist(draft)
+        }
+        other => s.dialog = other,
+    }
+}
+
+priv fn edit_mix(mut s: State, change: (mut MixDraft) -> ()) {
+    match move std.mem.replace(mut s.dialog, .Closed) {
+        .Mix(draft) => {
+            if !draft.is_sending {
+                change(mut draft)
+                draft.has_failed = false
+            }
+            s.dialog = .Mix(draft)
+        }
+        other => s.dialog = other,
+    }
+}
+
+/// `source_ids` that are still there, and empty rows up to the two a mix needs.
+priv fn mix_draft(playlists: [api.Playlist], mix_id: Option<str>, source_ids: [str]) -> MixDraft {
+    let draft = MixDraft { mix_id: mix_id.clone(), rows: [] }
+    for id in source_ids {
+        if find_playlist(playlists, id) is .Some(source) && !source.is_mix { push_source(mut draft, .Some(id.clone())) }
+    }
+    while draft.rows.len() < MIN_SOURCES { push_source(mut draft, .None) }
+    draft
+}
+
+priv fn pick_source(mut rows: Vec<MixRow>, key: u64, source_id: Option<str>) {
+    if rows.find_index({ row => row.key == key }) is .Some(at) { rows[at].source_id = source_id.clone() }
+}
+
+priv fn push_source(mut draft: MixDraft, move source_id: Option<str>) {
+    draft.rows.push(MixRow { key: draft.next_key, source_id })
+    draft.next_key += 1
+}
+
+priv fn MixDraft.source_ids(draft: MixDraft) -> Vec<str> {
+    let ids: Vec<str> = []
+    for row in draft.rows {
+        if row.source_id is .Some(id) { ids.push(id.clone()) }
+    }
+    ids
+}
+
+/// The name a new mix gets: the typed one, else its sources' names once there are enough.
+pub fn MixDraft.name(draft: MixDraft, playlists: [api.Playlist]) -> str {
+    if draft.typed_name is .Some(typed) { return typed.clone() }
+    let ids = draft.source_ids()
+    if ids.len() < MIN_SOURCES { return "" }
+    let names = ids.map { id => if find_playlist(playlists, id) is .Some(source) { source.name.clone() } else { "" } }
+    text.default_mix_name(names)
+}
+
+pub fn MixDraft.can_submit(draft: MixDraft, playlists: [api.Playlist]) -> bool {
+    !draft.is_sending && draft.source_ids().len() >= MIN_SOURCES && (draft.mix_id is .Some(_) || text.trim(draft.name(playlists)) != "")
+}
+
+priv fn ask_to_delete_row(mut s: State, row: Row) {
+    let picked = selected_of(s, row) ?? return
+    let title = match row {
+        .Track(track) => s.library.tracks[track].title.clone(),
+        .Slice { segment, .. } => s.library.segments[segment].name.clone(),
+        .Item(item) => if s.view.playlist is .Some(open) { item_title(open.items[item]) } else { "" },
+    }
+    let deletion: Deletion = match picked {
+        .Track(id) => .Tracks { ids: [id.clone()] },
+        .Slice { id, .. } => .Slices { ids: [id.clone()] },
+        .PlaylistItem { id, playlist_id, .. } => .PlaylistItems { playlist_id: playlist_id.clone(), item_ids: [id.clone()] },
+    }
+    s.dialog = .Delete { deletion, title, is_sending: false }
+}
+
+/// What the dialog open asks before it deletes, `None` for one that doesn't.
+pub fn State.confirmation(s: State) -> Option<Confirmation> {
+    let l = s.locale
+    match s.dialog {
+        .Delete { deletion, title, .. } => .Some(match deletion {
+            .Tracks(_) => Confirmation { title: i18n.library.confirm_delete_track(l), description: i18n.library.confirm_delete_track_detail(l, title) },
+            .Slices(_) => Confirmation { title: i18n.library.confirm_delete_slice(l), description: i18n.library.confirm_delete_slice_detail(l, title) },
+            .PlaylistItems { .. } => Confirmation {
+                title: i18n.library.confirm_delete_playlist_item_title(l),
+                description: i18n.library.confirm_delete_playlist_item(l, title),
+            },
+        }),
+        .DeleteSelection(_) => .Some(confirm_selection(s)),
+        _ => .None,
+    }
+}
+
+priv fn submit(mut s: State, mut c: Step) {
+    if is_waiting(s.dialog) { return }
+    s.dialog = match move std.mem.replace(mut s.dialog, .Closed) {
+        .CreatePlaylist(draft) => {
+            create_playlist(mut c, mut draft)
+            .CreatePlaylist(draft)
+        }
+        .Mix(draft) => {
+            save_mix(mut c, mut draft, s.playlists)
+            .Mix(draft)
+        }
+        .DeletePlaylist { id, keep_children, .. } => {
+            let gone: Vec<str> = [id.clone()]
+            if !keep_children {
+                for playlist in s.playlists {
+                    if playlist.parent_id == .Some(id.clone()) { gone.push(playlist.id.clone()) }
+                }
+            }
+            ask(mut c, .DeletedPlaylist { gone }, .DeletePlaylist { id: id.clone(), keep_children })
+            .DeletePlaylist { id, keep_children, is_sending: true }
+        }
+        .Delete { deletion, title, .. } => {
+            send_deletion(mut s, mut c, deletion.clone(), .Dialog)
+            .Delete { deletion, title, is_sending: true }
+        }
+        .DeleteSelection(_) => {
+            let rest = deletion_steps(plan_deletion(s.selection))
+            if rest.try_remove(0) is .Some(first) {
+                send_deletion(mut s, mut c, first, .Selection)
+                .DeleteSelection { progress: .Sending { rest, has_failed: false } }
+            } else {
+                .Closed
+            }
+        }
+        other => other,
+    }
+}
+
+priv fn create_playlist(mut c: Step, mut draft: NewPlaylist) {
+    let name = text.trim(draft.name)
+    if name == "" {
+        draft.error = .Some(.Missing)
+        return
+    }
+    draft.error = .None
+    draft.is_sending = true
+    ask(mut c, .CreatedPlaylist, .CreatePlaylist { name, parent_id: draft.parent_id.clone() })
+}
+
+priv fn save_mix(mut c: Step, mut draft: MixDraft, playlists: [api.Playlist]) {
+    if !draft.can_submit(playlists) { return }
+    draft.has_failed = false
+    draft.is_sending = true
+    let source_ids = draft.source_ids()
+    if draft.mix_id is .Some(id) {
+        ask(mut c, .SavedMix { mix_id: .Some(id.clone()) }, .SetMixSources { playlist_id: id.clone(), source_ids })
+    } else {
+        ask(mut c, .SavedMix { mix_id: .None }, .CreateMix { name: text.trim(draft.name(playlists)), source_ids })
+    }
+}
+
+priv fn on_playlist_created(mut s: State, mut c: Step, move outcome: Outcome) {
+    match move std.mem.replace(mut s.dialog, .Closed) {
+        .CreatePlaylist(draft) => if move outcome is .Reply(.Playlist { playlist }) {
+            let id = playlist.id.clone()
+            s.playlists.insert(0, playlist) ?? {}
+            load_playlists(mut s, mut c)
+            match draft.then {
+                .Open => open_playlist(mut s, mut c, id),
+                .Add(items) => add_to_playlist(mut c, id, items, .NewPlaylist),
+            }
+        } else {
+            draft.is_sending = false
+            draft.error = .Some(.NotSaved)
+            s.dialog = .CreatePlaylist(draft)
+        }
+        other => s.dialog = other,
+    }
+}
+
+priv fn on_mix_saved(mut s: State, mut c: Step, mix_id: Option<str>, move outcome: Outcome) {
+    match move std.mem.replace(mut s.dialog, .Closed) {
+        .Mix(draft) => if move outcome is .Reply(.Playlist { playlist }) {
+            if mix_id is .Some(id) {
+                if s.view.playlist_id() == .Some(id.clone()) { s.reopen.is_due = true }
+                load_playlists(mut s, mut c)
+            } else {
+                let id = playlist.id.clone()
+                s.playlists.insert(0, playlist) ?? {}
+                load_playlists(mut s, mut c)
+                open_playlist(mut s, mut c, id)
+            }
+        } else {
+            draft.is_sending = false
+            draft.has_failed = true
+            s.dialog = .Mix(draft)
+        }
+        other => s.dialog = other,
+    }
+}
+
+priv fn on_playlist_deleted(mut s: State, mut c: Step, gone: Vec<str>, outcome: Outcome) {
+    s.dialog = .Closed
+    if is_saved(mut s, c.at, outcome, .DeletePlaylist) {
+        forget_playlists(mut s, mut c, gone)
+        load_playlists(mut s, mut c)
+    }
+}
+
+/// Goes on with deleting the selection. What failed stays selected, along with everything else.
+priv fn delete_next_step(mut s: State, mut c: Step, is_done: bool) {
+    match move std.mem.replace(mut s.dialog, .Closed) {
+        .DeleteSelection { progress: .Sending { rest, has_failed } } => {
+            let failed = has_failed || !is_done
+            if rest.try_remove(0) is .Some(next) {
+                s.dialog = .DeleteSelection { progress: .Sending { rest, has_failed: failed } }
+                send_deletion(mut s, mut c, next, .Selection)
+            } else if !failed {
+                clear_selection(mut s.selection)
+            }
+        }
+        other => s.dialog = other,
+    }
+}

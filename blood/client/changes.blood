@@ -1,0 +1,67 @@
+/// Changes that fail with nothing else on screen to say so: the menu that started them has closed, or
+/// what they changed has quietly gone back. Dialogs that show their own error don't use these.
+namespace client
+
+@derive(Copy, Eq, Show)
+pub enum Change {
+    RenamePlaylist,
+    DeletePlaylist,
+    SetPlaylistCover,
+    AddToPlaylist,
+    RemoveFromPlaylist,
+    ReorderPlaylist,
+    DeleteTracks,
+    DeleteSlices,
+    RetryDownload,
+    TrackVolume,
+}
+
+/// Stays until the user dismisses it. A change that keeps failing has one notice, not several.
+@derive(Copy, Eq, Show)
+pub struct Notice {
+    pub change: Change,
+    /// How many songs, slices or items it was about.
+    pub count: u64,
+    /// The HTTP status the engine turned it down with, `None` when it couldn't be reached.
+    pub status: Option<u16>,
+}
+
+pub fn Notice.title(n: Notice, l: i18n.Locale) -> str {
+    match n.change {
+        .RenamePlaylist => i18n.change_failed.rename_playlist(l),
+        .DeletePlaylist => i18n.change_failed.delete_playlist(l),
+        .SetPlaylistCover => i18n.change_failed.set_playlist_cover(l),
+        .AddToPlaylist => i18n.change_failed.add_to_playlist(l),
+        .RemoveFromPlaylist => i18n.change_failed.remove_from_playlist(l),
+        .ReorderPlaylist => i18n.change_failed.reorder_playlist(l),
+        .DeleteTracks => i18n.change_failed.delete_tracks(l, n.count),
+        .DeleteSlices => i18n.change_failed.delete_slices(l, n.count),
+        .RetryDownload => i18n.change_failed.retry_download(l),
+        .TrackVolume => i18n.change_failed.track_volume(l),
+    }
+}
+
+pub fn Notice.description(n: Notice, l: i18n.Locale) -> str {
+    if n.status is .Some(status) { i18n.change_failed.rejected(l, status.to_u64()) } else { i18n.change_failed.unreachable(l) }
+}
+
+/// Tells the user when a change didn't save. The details go to System Logs, in English like the rest.
+/// True when it did save.
+priv fn is_saved(mut s: State, at: Moment, outcome: Outcome, change: Change, count: u64 = 1) -> bool {
+    let notice = Notice { change, count, status: .None }
+    let details = match outcome {
+        .Reply(_) => return true,
+        .Refused { status, .. } => {
+            // What a proxy in front of the engine answers when it can't reach it
+            if status != 502 && status != 503 && status != 504 { notice.status = .Some(status) }
+            " (HTTP $status)"
+        }
+        .Unreachable(reason) => ": $reason",
+    }
+    log_client(mut s, at, .Error, .System, "${notice.title(i18n.Locale.of("en"))}$details", .None)
+    dismiss_notice(mut s.notices, change)
+    s.notices.push(notice)
+    false
+}
+
+priv fn dismiss_notice(mut notices: Vec<Notice>, change: Change) { notices.retain { other => other.change != change } }

@@ -1,0 +1,14 @@
+/// The interface without its looks (`namespace client`): one `State`, one `Msg`, and `update`, which
+/// takes a message and answers with the `Effect`s the program has to carry out. Time and randomness
+/// come in from outside, so the native program, the web program and a test run it alike.
+Package {
+    name: "client"
+    caps: []
+    deps: [
+        Dep { name: "api" },
+        Dep { name: "engine_api" },
+        Dep { name: "i18n" },
+        Dep { name: "text" },
+        Dep { name: "playback" },
+    ]
+}

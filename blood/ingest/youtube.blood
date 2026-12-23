@@ -1,0 +1,234 @@
+/// YouTube links: asks yt-dlp what is behind one and queues the songs for download.
+namespace ingest
+
+pub const MAX_PLAYLIST_ITEMS: u64 = 5000
+const INVALID_LINK_MESSAGE: str = "URL không hợp lệ. Chỉ chấp nhận link YouTube!"
+const METADATA_LINE_TIMEOUT_NS: u64 = 600 * 1_000_000_000
+const METADATA_POLL: std.time.Duration = std.time.Duration { ns: 100_000_000 }
+
+/// What the user is told about a link that gave nothing.
+@derive(Eq, Show)
+struct LinkError { message: str }
+
+struct QueuedDownload { track_id: str, title: str, url: str, is_new: bool }
+
+/// What a link's entries became.
+struct LinkedSongs {
+    tracks: Vec<api.Track>,
+    ids: Set<str>,
+    queued: Vec<QueuedDownload>,
+    skipped_duration: u64,
+    skipped_invalid: u64,
+}
+
+/// Queues the video or the first 5000 videos of the playlist behind a link.
+pub fn ingest_youtube_url(raw_url: str) -> api.IngestResult
+    needs { Ingest, Log, api.Events, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+{
+    let url = clean_input(raw_url)
+    let lower = std.text.ascii_lower_str(url)
+    if !lower.starts_with("http://") && !lower.starts_with("https://") { url = "https://$url" }
+    if !is_valid_youtube_url(url) {
+        log_download(.Warn, "URL không hợp lệ: $raw_url")
+        return refused("URL không hợp lệ. Chỉ chấp nhận link YouTube (youtube.com, m.youtube.com, music.youtube.com, hoặc youtu.be)!")
+    }
+    let .Some(operation) = Ingest.begin(.None) else { return refused(INGEST_PAUSED_MESSAGE) }
+    defer Ingest.end(operation)
+    ingest_link(url, operation) catch {
+        LinkError { message } => refused(message),
+        e => {
+            log_download_with(.Error, "Lỗi xử lý YouTube: $e", [("error", json_text("$e")), ("url", json_text(url))])
+            refused("Lỗi xử lý YouTube: $e")
+        }
+    }
+}
+
+priv fn ingest_link(url: str, operation: u64) -> api.IngestResult
+    needs { Ingest, Log, api.Events, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { LinkError, sql.Error }
+{
+    log_download(.Info, "Bắt đầu quét metadata YouTube: $url")
+    let found = read_metadata(url, operation)?
+    let entries: Vec<std.json.Value> = []
+    let is_playlist = false
+    match found.get_view("entries") {
+        .Some(.List { items }) => {
+            is_playlist = true
+            for item in items.view_of()[0..std.num.min(items.len(), MAX_PLAYLIST_ITEMS)] { entries.push(item.clone()) }
+        }
+        _ => entries.push(found.clone()),
+    }
+    if entries.is_empty() { fail LinkError { message: "Không tìm thấy bài hát nào (playlist rỗng hoặc video ở chế độ riêng tư)!" } }
+
+    let songs = queue_youtube_entries(entries)?
+    for song in songs.queued {
+        api.Events.emit(if song.is_new { .TrackCreated { track_id: song.track_id.clone() } } else { .TrackUpdated { track_id: song.track_id.clone() } })
+    }
+    for song in songs.queued {
+        // The songs of a playlist get one line together.
+        if Ingest.queue_download(song.track_id, song.url) && !is_playlist {
+            log_download_with(.Info, "Đã đưa vào hàng đợi tải: [${song.title}]", [("trackId", json_text(song.track_id))])
+        }
+    }
+    let total = songs.tracks.len()
+    if total == 0 {
+        fail LinkError { message: "Mọi video trong link đều vượt quá giới hạn 30 phút (${whole(MAX_DURATION_SECONDS)}s), là livestream hoặc không hợp lệ!" }
+    }
+    let queued = songs.queued.len()
+    if is_playlist && queued > 0 { log_count(.Info, "Đã nạp $queued bài hát từ playlist vào hàng đợi tải.", queued) }
+    if songs.skipped_duration > 0 {
+        log_count(.Warn, "Bỏ qua ${songs.skipped_duration} bài trong playlist do thời lượng vượt quá 30 phút.", songs.skipped_duration)
+    }
+    if songs.skipped_invalid > 0 {
+        log_count(.Warn, "Bỏ qua ${songs.skipped_invalid} video không hợp lệ, riêng tư hoặc livestream trong playlist.", songs.skipped_invalid)
+    }
+    log_count(.Success, "Đã xử lý YouTube URL: tạo/cập nhật $total bài hát", total)
+    accepted(songs.tracks, if is_playlist { "Đã xử lý $total bài hát từ playlist ($queued bài được đưa vào hàng đợi tải)." } else { "Đã nạp thành công bài hát vào hàng đợi tải." })
+}
+
+priv fn log_count(level: api.LogLevel, message: str, count: u64) needs { Log } {
+    log_download_with(level, message, [("count", json_number("$count"))])
+}
+
+/// Waits for one of the two places at yt-dlp: at most 20 links wait, none longer than 10 minutes.
+priv fn wait_for_metadata_turn(operation: u64) needs { Ingest, std.sys.Clock } fails { LinkError } {
+    let deadline = std.sys.Clock.now() + METADATA_LINE_TIMEOUT_NS
+    loop {
+        match Ingest.metadata_turn(operation) {
+            .Now => return,
+            .LineIsFull => fail LinkError { message: "Máy chủ đang bận xử lý nhiều yêu cầu tải nhạc, vui lòng thử lại sau." },
+            .Later => {},
+        }
+        if Ingest.is_cancelled(operation) { fail LinkError { message: CANCELLED_MESSAGE } }
+        if std.sys.Clock.now() >= deadline {
+            fail LinkError { message: "Quá thời gian chờ hàng đợi xử lý YouTube (chờ quá 10 phút)" }
+        }
+        std.sys.Clock.sleep(METADATA_POLL)
+    }
+}
+
+priv fn read_metadata(url: str, operation: u64) -> std.json.Value
+    needs { Ingest, Log, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { LinkError }
+{
+    wait_for_metadata_turn(operation) catch { e => {
+        log_download_with(.Error, "Lỗi xử lý YouTube: ${e.message}", [("error", json_text(e.message)), ("url", json_text(url))])
+        fail LinkError { message: "Lỗi xử lý YouTube: ${e.message}" }
+    } }
+    let args: Vec<str> = [
+        "--flat-playlist", "--playlist-end", "$MAX_PLAYLIST_ITEMS", "--match-filter", MATCH_FILTER,
+        "-J", "--skip-download", "--socket-timeout", "30", "--", url.clone(),
+    ]
+    let out = with_client_fallback({ login => run_ytdlp(login, args, true, { => Ingest.is_cancelled(operation) }) })
+    // Lets the next link go on while this one is written to the library.
+    Ingest.leave_metadata_line(operation)
+    if out.ending is .Cancelled { fail LinkError { message: CANCELLED_MESSAGE } }
+    let text = std.text.from_utf8_lossy(out.stdout)
+    if !out.success() || text.trim().is_empty() {
+        let message = metadata_failure(out)
+        log_download_with(.Error, "Lỗi quét metadata YouTube: $message", [("exitCode", json_number("${out.ending.exit_code()}")), ("url", json_text(url))])
+        fail LinkError { message }
+    }
+    let unreadable = LinkError { message: "yt-dlp JSON parse error: ${if out.error_text().is_empty() { first_chars(text, 150) } else { out.error_text() }}" }
+    let start = text.find("{") catch { NotFound {} => fail unreadable }
+    let end = text.rfind("}") catch { NotFound {} => fail unreadable }
+    if end < start { fail unreadable }
+    std.json.Value.parse(text[start..end + 1]) catch { std.json.Bad { .. } => fail unreadable }
+}
+
+priv fn metadata_failure(out: media.ToolOutput) -> str {
+    match out.ending {
+        .TimedOut => "Quá thời gian trích xuất thông tin YouTube (timeout 5 phút)",
+        .Exited(NETWORK_UNREACHABLE) => "Lỗi kết nối mạng: Không thể kết nối tới máy chủ YouTube (Network unreachable / Code 101)",
+        .Exited(0) => "Video không đáp ứng điều kiện (vượt quá 30 phút, livestream hoặc bị chặn)",
+        _ => {
+            let reason = out.error_text()
+            "yt-dlp error (exit code ${out.ending.exit_code()}): ${if reason.is_empty() { "No metadata returned" } else { reason }}"
+        }
+    }
+}
+
+priv fn first_chars(text: str, count: u64) -> str {
+    let out = ""
+    let taken: u64 = 0
+    for c in std.text.chars(text) {
+        if taken == count { break }
+        out.push_char(c)
+        taken += 1
+    }
+    out
+}
+
+/// Adds the new songs as queued tracks and queues the unfinished ones again, all or none.
+priv fn queue_youtube_entries(entries: [std.json.Value]) -> LinkedSongs needs { Ingest, sql.Db, std.sys.Stdio } fails { sql.Error } {
+    let active: Set<str> = Set.new()
+    for id in Ingest.download_order() { let _ = active.insert(id.clone()) }
+    sql.tx_write { tx =>
+        provide { sql.InTx(tx.id()) } {
+            let songs = LinkedSongs { tracks: [], ids: Set.new(), queued: [], skipped_duration: 0, skipped_invalid: 0 }
+            for entry in entries { queue_youtube_entry(entry, active, mut songs)? }
+            songs
+        }
+    }?
+}
+
+priv fn queue_youtube_entry(entry: std.json.Value, active: Set<str>, mut songs: LinkedSongs) needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    let id = match entry.get_view("id") {
+        .Some(.Str { value }) => value.clone(),
+        .Some(.Number { value }) => value.text.clone(),
+        _ => "",
+    }
+    let title = text_field(entry, "title")
+    if !is_video_id(id) || title.is_empty() || is_unavailable_title(title) {
+        songs.skipped_invalid += 1
+        return
+    }
+    if is_livestream(entry) {
+        std.sys.Stdio.eprintln("[Skip] Bỏ qua livestream hoặc lịch phát sóng sắp diễn ra: $title")
+        songs.skipped_invalid += 1
+        return
+    }
+    let duration = number_field(entry, "duration")
+    if duration > MAX_DURATION_SECONDS {
+        std.sys.Stdio.eprintln("[Skip] Track \"$title\" exceeds 30m limit (${whole(duration)}s)")
+        songs.skipped_duration += 1
+        return
+    }
+    let track_id = "yt_$id"
+    if !songs.ids.insert(track_id.clone()) { return }
+    let url = "https://www.youtube.com/watch?v=$id"
+    let listed: Vec<std.json.Value> = match entry.get_view("thumbnails") { .Some(.List { items }) => [item.clone() for item in items.view_of()], _ => [] }
+    let thumbnail_url = resolve_best_youtube_thumbnail(id, listed, .Some(text_field(entry, "thumbnail")))
+
+    let track = match store.get_track(track_id)? {
+        .None => {
+            let uploader = text_field(entry, "uploader")
+            songs.queued.push(QueuedDownload { track_id: track_id.clone(), title: title.clone(), url: url.clone(), is_new: true })
+            store.create_track(api.NewTrack {
+                id: track_id,
+                source_type: .Youtube,
+                source_uri: url,
+                title,
+                artist: if uploader.is_empty() { text_field(entry, "channel") } else { uploader },
+                duration,
+                thumbnail_url,
+                status: .Queued,
+            })?
+        }
+        .Some(known) => {
+            if known.status is .Ready || active.contains(track_id) {
+                known
+            } else {
+                songs.queued.push(QueuedDownload { track_id: track_id.clone(), title: known.title.clone(), url, is_new: false })
+                let updates = api.TrackUpdates { status: .Some(.Queued), error_message: .Clear, thumbnail_url: .Some(thumbnail_url) }
+                store.update_track(track_id, updates)? ?? known
+            }
+        }
+    }
+    songs.tracks.push(track)
+}
+
+priv fn is_livestream(entry: std.json.Value) -> bool {
+    if entry.get_view("is_live") is .Some(.Bool(true)) { return true }
+    match text_field(entry, "live_status") { "is_live" | "is_upcoming" | "post_live" => true, _ => false }
+}

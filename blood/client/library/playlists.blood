@@ -1,0 +1,158 @@
+/// The playlists, and what is changed in them.
+namespace client
+
+pub enum PlaylistMsg {
+    Rename { id: str, name: str },
+    /// `None` goes back to the mosaic.
+    SetCover { id: str, track_id: Option<str> },
+}
+
+/// Whether the open playlist is asked for again once the playlists are here.
+priv struct Reopen {
+    is_due: bool = false,
+    /// Playlists whose items changed: due when the open one shows items of theirs.
+    changed: Vec<str> = [],
+}
+
+/// Where songs were added to a playlist from.
+@derive(Copy, Eq, Show)
+pub enum AddedFrom { SongMenu, SelectionMenu, NewPlaylist }
+
+/// How a playlist was before its order changed here, for when the change doesn't save.
+@derive(Eq)
+pub struct OrderBefore {
+    playlist_id: str,
+    items: Vec<api.PlaylistItemWithDetails>,
+    /// Its queue, when it was the one playing.
+    queue: Option<PlaylistQueue>,
+}
+
+priv fn update_playlists(mut s: State, mut c: Step, msg: PlaylistMsg) {
+    match msg {
+        .Rename { id, name } => {
+            let trimmed = text.trim(name)
+            if trimmed == "" || find_playlist(s.playlists, id) is .Some(playlist) && playlist.name == trimmed { return }
+            ask(mut c, .ChangedPlaylist(.RenamePlaylist), .RenamePlaylist { id: id.clone(), name: trimmed })
+        }
+        .SetCover { id, track_id } => {
+            ask(mut c, .ChangedPlaylist(.SetPlaylistCover), .SetPlaylistCover { id: id.clone(), track_id: track_id.clone() })
+        }
+    }
+}
+
+priv fn find_playlist(playlists: [api.Playlist], id: str) -> Option<view api.Playlist> {
+    let at = playlists.find_index({ playlist => playlist.id == id }) ?? return .None
+    .Some(playlists[at])
+}
+
+/// Only the answer to the last call counts, and it asks for the open playlist as `State.reopen` says.
+priv fn load_playlists(mut s: State, mut c: Step) {
+    s.playlists_load += 1
+    ask(mut c, .Playlists { number: s.playlists_load }, .ListPlaylists)
+}
+
+/// The items of the playlist `id` changed.
+priv fn reload_items_of(mut s: State, mut c: Step, id: str) {
+    s.reopen.changed.push(id.clone())
+    load_playlists(mut s, mut c)
+}
+
+priv fn on_playlists(mut s: State, mut c: Step, number: u64, move outcome: Outcome) {
+    if number != s.playlists_load { return }
+    if move outcome is .Reply(.Playlists { playlists }) {
+        s.playlists = playlists
+        if s.view.playlist is .Some(_) { s.view.outdated = .Rows }
+    }
+    let reopen = std.mem.replace(mut s.reopen, Reopen {})
+    let open_id = s.view.playlist_id()
+    if reopen.is_due || reopen.changed.any({ id => text.shows_items_of(open_id, id, s.playlists) }) { reload_playlist(mut s, mut c) }
+}
+
+priv fn on_playlist_changed(mut s: State, mut c: Step, change: Change, outcome: Outcome) {
+    if is_saved(mut s, c.at, outcome, change) { load_playlists(mut s, mut c) }
+}
+
+/// Adds songs and slices to a playlist: a single one at its top, several at its end.
+priv fn add_to_playlist(mut c: Step, playlist_id: str, items: Vec<api.BatchPlaylistItemInput>, from: AddedFrom) {
+    let asked = Asked.AddedToPlaylist { playlist_id: playlist_id.clone(), from }
+    if items.len() == 1 && from != .SelectionMenu {
+        ask(mut c, asked, .AddPlaylistItem { playlist_id: playlist_id.clone(), item: items[0].clone() })
+    } else if items.len() > 0 {
+        ask(mut c, asked, .AddPlaylistItems { playlist_id: playlist_id.clone(), items: items.clone() })
+    }
+}
+
+priv fn on_added(mut s: State, mut c: Step, playlist_id: str, from: AddedFrom, move outcome: Outcome) {
+    let is_added = is_saved(mut s, c.at, outcome, .AddToPlaylist)
+    match move outcome {
+        .Reply(.PlaylistItem { item }) => queue_added(mut s, playlist_id, [item]),
+        .Reply(.ItemsAdded { result }) => queue_added(mut s, playlist_id, result.items),
+        _ => {}
+    }
+    if is_added { reload_items_of(mut s, mut c, playlist_id) }
+    match from {
+        .SongMenu => on_membership_changed(mut s, mut c, is_added),
+        .SelectionMenu => on_selection_added(mut s, mut c, playlist_id, is_added),
+        .NewPlaylist => {}
+    }
+}
+
+/// A playlist playing goes on with the songs added to it. A mix may hold them already, from another of
+/// its playlists.
+priv fn queue_added(mut s: State, playlist_id: str, added: Vec<api.PlaylistItemWithDetails>) {
+    if plays_as_listed(s.player) || !text.shows_items_of(s.player.playlist_id(), playlist_id, s.playlists) { return }
+    let .Some(playing) = take_playlist(mut s.player) else { return }
+    let full_track_name = i18n.table.full_track(s.locale)
+    for item in added {
+        let entry = playlist_queue_item(s.library, item, full_track_name)
+        let is_queued = playing.items.any { other => other.queue_item_id == entry.queue_item_id || other.segment.id == entry.segment.id }
+        if !is_queued {
+            playing.items.push(entry.clone())
+            playing.in_order.push(entry)
+            s.player.is_unsaved = true
+        }
+    }
+    s.player.from = .Playlist(playing)
+}
+
+/// Shows and plays the new order at once; it goes back if it doesn't save.
+priv fn reorder_playlist(mut s: State, mut c: Step, playlist_id: str, item_ids: Vec<str>) {
+    let .Some(open) = std.mem.take(mut s.view.playlist) else { return }
+    let before = OrderBefore { playlist_id: playlist_id.clone(), items: open.items.clone(), queue: .None }
+    let place = Map.with_capacity<str, u64>(item_ids.len())
+    for i in 0..item_ids.len() { place.insert(item_ids[i].clone(), i) }
+    open.items.sort_by { a, b => (place.lookup(a.id) ?? 0).cmp(place.lookup(b.id) ?? 0) }
+    s.view.playlist = .Some(open)
+    s.view.outdated = .Rows
+    if s.playlists.find_index({ playlist => playlist.id == playlist_id }) is .Some(at) { s.playlists[at].is_custom_ordered = true }
+    if s.player.playlist_id() == .Some(playlist_id.clone()) {
+        let entry = current_entry(s.player)
+        if take_playlist(mut s.player) is .Some(playing) {
+            before.queue = .Some(playing.clone())
+            sort_by_ids(mut playing.in_order, item_ids)
+            if !s.player.is_shuffle { sort_by_ids(mut playing.items, item_ids) }
+            s.player.from = .Playlist(playing)
+        }
+        follow_entry(mut s.player, entry)
+        s.player.is_unsaved = true
+    }
+    ask(mut c, .Reordered(before), .ReorderPlaylist { playlist_id: playlist_id.clone(), item_ids: item_ids.clone() })
+}
+
+priv fn on_reordered(mut s: State, at: Moment, move before: OrderBefore, outcome: Outcome) {
+    if is_saved(mut s, at, outcome, .ReorderPlaylist) { return }
+    if s.view.playlist_id() == .Some(before.playlist_id.clone()) { set_open_items(mut s.view, before.items) }
+    if s.player.playlist_id() == .Some(before.playlist_id.clone()) && before.queue is .Some(queue) {
+        let entry = current_entry(s.player)
+        s.player.from = .Playlist(queue.clone())
+        follow_entry(mut s.player, entry)
+        s.player.is_unsaved = true
+    }
+}
+
+/// These playlists are gone.
+priv fn forget_playlists(mut s: State, mut c: Step, ids: Vec<str>) {
+    if s.view.playlist_id() is .Some(id) && ids.contains(id) { close_playlist(mut s, mut c) }
+    if s.player.playlist_id() is .Some(id) && ids.contains(id) { leave_playlist(mut s.player, mut c) }
+    deselect_playlists(mut s.selection, ids)
+}

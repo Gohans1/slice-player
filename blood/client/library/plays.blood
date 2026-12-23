@@ -1,0 +1,218 @@
+/// Starting to play from what the user looks at: a row, a whole page, a playlist, a shelf on Home.
+namespace client
+
+/// Play and Shuffle start now; the others queue. With nothing queued to follow, they play too.
+@derive(Copy, Eq, Show)
+pub enum PlayChoice { Play, Shuffle, Queue(Placement) }
+
+pub enum PlayMsg {
+    /// A click on a row of the page shown: plays it, or pauses or resumes it when it's the song playing.
+    Row { row: Row },
+    /// The songs of the page shown, only those the search left.
+    Page { choice: PlayChoice },
+    /// A library page from the sidebar or, `from_home`, from its tile on Home: all it lists.
+    LibraryPage { mode: text.PlaybackMode, choice: PlayChoice, from_home: bool },
+    Playlist { id: str, choice: PlayChoice, from_home: bool },
+    /// Shuffles a playlist behind the song playing, which goes on.
+    ShuffleBehindSong { playlist_id: str },
+    /// A song of a shelf on Home, followed by the ones after it.
+    ShelfSong { shelf: text.HomeShelf, index: u64 },
+    Shelf { shelf: text.HomeShelf, is_shuffle: bool },
+}
+
+/// The last row clicked. Rapid clicks on it again are double clicks, not requests to pause.
+priv struct RowClick {
+    row_id: str,
+    at_ms: f64,
+    /// The `Player.request` of the song it started. `None` when it paused or resumed one.
+    started: Option<u64>,
+}
+
+/// A second click this soon after starting a song doesn't pause it.
+priv const REPEAT_CLICK_MS: f64 = 600.0
+priv const TOGGLE_COOLDOWN_MS: f64 = 300.0
+/// From the moment the song is heard.
+priv const PLAY_COOLDOWN_MS: f64 = 500.0
+
+/// A playlist to play once its items are here.
+@derive(Eq)
+pub struct PlaylistPlay {
+    playlist_id: str,
+    choice: PlayChoice,
+    start: PlaylistStart,
+    origin: text.QueueOrigin,
+}
+
+priv fn update_plays(mut s: State, mut c: Step, msg: PlayMsg) {
+    match msg {
+        .Row(row) => click_row(mut s, mut c, row),
+        .Page(choice) => if s.view.playlist is .None && s.view.category is .Library(mode) {
+            let items = queue_items_of(mut s.ids, s.library, mode, s.view.shown, full_track_name(s))
+            let origin = search_origin(s.view, items.len()) ?? text.QueueOrigin.System { from_home: false }
+            play_items(mut s, mut c, mode, items, choice, origin)
+        }
+        .LibraryPage { mode, choice, from_home } => {
+            let rows = library_rows(s, mode)
+            let items = queue_items_of(mut s.ids, s.library, mode, rows, full_track_name(s))
+            play_items(mut s, mut c, mode, items, choice, .System { from_home })
+        }
+        .Playlist { id, choice, from_home } => start_playlist(mut s, mut c, PlaylistPlay {
+            playlist_id: id.clone(),
+            choice,
+            start: .First,
+            origin: .Playlist { from_home },
+        }),
+        .ShuffleBehindSong(id) => {
+            s.last_shuffled_playlist = .Some(id.clone())
+            save_setting(mut s, LAST_SHUFFLED_KEY, id)
+            start_playlist(mut s, mut c, PlaylistPlay {
+                playlist_id: id.clone(),
+                choice: .Shuffle,
+                start: .KeepSong,
+                origin: .Playlist { from_home: false },
+            })
+        }
+        .ShelfSong { shelf, index } => {
+            let items = shelf_items(mut s, shelf)
+            play_from_page(mut s, mut c, .OriginalOnly, items, index, .Home { shelf })
+        }
+        .Shelf { shelf, is_shuffle } => {
+            let items = shelf_items(mut s, shelf)
+            play_page(mut s, mut c, .OriginalOnly, items, is_shuffle, .Home { shelf })
+        }
+    }
+}
+
+priv fn full_track_name(s: State) -> str { i18n.table.full_track(s.locale) }
+
+/// The search whose matches are to play, `None` when nothing is searched.
+priv fn search_origin(view: View, count: u64) -> Option<text.QueueOrigin> {
+    if !is_searching(view) { return .None }
+    .Some(.Search { query: text.trim(view.query), count: .Some(count) })
+}
+
+/// The songs of a library page's rows that can play.
+priv fn queue_items_of(mut ids: Ids, library: Library, mode: text.PlaybackMode, rows: [Row], full_track_name: str) -> Vec<text.QueueItem> {
+    let items: Vec<text.QueueItem> = []
+    for row in rows {
+        let track = library.tracks[row_track(row)]
+        if is_playable(track) {
+            let item = if row is .Slice { segment, .. } {
+                new_queue_item(mut ids, library.segments[segment].clone(), track.clone())
+            } else {
+                whole_track_item(mut ids, track, full_track_name)
+            }
+            item.queue_item_id = .Some(row_key(library, mode, row))
+            items.push(item)
+        }
+    }
+    items
+}
+
+priv fn play_items(mut s: State, mut c: Step, mode: text.PlaybackMode, move items: Vec<text.QueueItem>, choice: PlayChoice, move origin: text.QueueOrigin) {
+    if choice is .Queue(placement) {
+        let via_home = origin is .System { from_home } && from_home
+        if enqueue(mut s, items, placement, text.QueueSource { source: page_source(mode), via_home }) { return }
+    }
+    play_page(mut s, mut c, mode, items, choice is .Shuffle, origin)
+}
+
+priv fn shelf_items(mut s: State, shelf: text.HomeShelf) -> Vec<text.QueueItem> {
+    let shelves = s.home_shelves()
+    let places: Vec<u64> = match shelf {
+        .HeavyRotation => shelves.heavy_rotation.map({ song => song.track }),
+        .RecentlyAdded => shelves.recently_added,
+    }
+    let name = full_track_name(s)
+    let items: Vec<text.QueueItem> = []
+    for at in places { items.push(whole_track_item(mut s.ids, s.library.tracks[at], name)) }
+    items
+}
+
+/// Plays the playlist now if its items are here, else once they are.
+priv fn start_playlist(mut s: State, mut c: Step, move play: PlaylistPlay) {
+    if s.view.playlist is .Some(open) && open.id == play.playlist_id && open.items.len() > 0 {
+        let items = open.items.clone()
+        play_playlist_items(mut s, mut c, play, items)
+    } else {
+        let id = play.playlist_id.clone()
+        ask(mut c, .PlayPlaylist(play), .GetPlaylist { id })
+    }
+}
+
+priv fn on_playlist_to_play(mut s: State, mut c: Step, move play: PlaylistPlay, move outcome: Outcome) {
+    if move outcome is .Reply(.PlaylistDetail { detail }) { play_playlist_items(mut s, mut c, play, detail.items) }
+}
+
+priv fn play_playlist_items(mut s: State, mut c: Step, move play: PlaylistPlay, move listed: Vec<api.PlaylistItemWithDetails>) {
+    let playable: Vec<api.PlaylistItemWithDetails> = []
+    for item in move listed {
+        if is_playable(item.track) { playable.push(item) }
+    }
+    if play.origin is .Search { query, .. } {
+        let found = text.search_items(mut s.search, playable, query, { (item: api.PlaylistItemWithDetails) -> text.SearchableFields => item_fields(item) })
+        playable = found.map { at => playable[at].clone() }
+    }
+    let name = full_track_name(s)
+    let items: Vec<text.QueueItem> = []
+    for at in playlist_order(s, play.playlist_id, playable) { items.push(playlist_queue_item(s.library, playable[at], name)) }
+    if play.choice is .Queue(placement) {
+        let via_home = play.origin is .Playlist { from_home } && from_home
+        let source = text.QueueSource { source: .Playlist { id: play.playlist_id.clone() }, via_home }
+        if items.len() == 0 || enqueue(mut s, items, placement, source) { return }
+    }
+    play_playlist(mut s, mut c, play.playlist_id, items, play.choice is .Shuffle, play.start, play.origin)
+}
+
+/// At the library's volume: the item can be from before it was changed.
+priv fn playlist_queue_item(library: Library, item: api.PlaylistItemWithDetails, full_track_name: str) -> text.QueueItem {
+    let volume = if library.track(item.track.id) is .Some(known) { known.volume } else { item.track.volume }
+    text.QueueItem {
+        queue_item_id: .Some(item.id.clone()),
+        track: api.Track { volume, ..item.track.clone() },
+        segment: item.segment.clone() ?? text.create_default_full_segment(item.track, full_track_name),
+    }
+}
+
+priv fn click_row(mut s: State, mut c: Step, row: Row) {
+    let id = row_id(s, row) ?? return
+    if !is_row_playable(s, row) { return }
+    let now = c.at.steady_ms
+    let is_song = s.is_song_row(row)
+    if s.view.last_click is .Some(click) && click.row_id == id {
+        let is_busy = if click.started is .Some(request) {
+            request == s.player.request && (s.player.phase is .Starting || now < s.player.settled_ms + PLAY_COOLDOWN_MS)
+        } else {
+            now < click.at_ms + TOGGLE_COOLDOWN_MS
+        }
+        if is_busy { return }
+    }
+    // A double click on another row than the last one still counts from when that one started
+    if is_song && s.view.last_click is .Some(click) && click.started is .Some(_) && now < click.at_ms + REPEAT_CLICK_MS { return }
+    if is_song {
+        toggle_play(mut s, mut c)
+    } else {
+        play_row(mut s, mut c, row, id)
+    }
+    let started: Option<u64> = if is_song { .None } else { .Some(s.player.request) }
+    s.view.last_click = .Some(RowClick { row_id: id, at_ms: now, started })
+}
+
+priv fn is_row_playable(s: State, row: Row) -> bool {
+    if row is .Item(at) { return s.view.playlist is .Some(open) && is_playable(open.items[at].track) }
+    is_playable(s.library.tracks[row_track(row)])
+}
+
+priv fn play_row(mut s: State, mut c: Step, row: Row, id: str) {
+    if s.view.playlist_id() is .Some(playlist_id) {
+        let origin = search_origin(s.view, s.view.shown.len()) ?? text.QueueOrigin.Playlist { from_home: false }
+        start_playlist(mut s, mut c, PlaylistPlay { playlist_id, choice: .Play, start: .Item { id: id.clone() }, origin })
+        return
+    }
+    let .Library(mode) = s.view.category else { return }
+    let items = queue_items_of(mut s.ids, s.library, mode, s.view.shown, full_track_name(s))
+    let key = row_key(s.library, mode, row)
+    let index = items.find_index({ item => item.queue_item_id is .Some(own) && own == key }) ?? return
+    let origin = search_origin(s.view, items.len()) ?? text.QueueOrigin.System { from_home: false }
+    play_from_page(mut s, mut c, mode, items, index, origin)
+}

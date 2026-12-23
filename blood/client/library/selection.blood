@@ -1,0 +1,145 @@
+/// The rows picked for changing several at once. The selection outlives a change of view.
+namespace client
+
+@derive(Eq, Show)
+pub enum Selected {
+    Track { id: str },
+    Slice { id: str, track_id: str },
+    PlaylistItem { id: str, playlist_id: str, track_id: str, segment_id: Option<str> },
+}
+
+pub fn Selected.id(selected: Selected) -> str {
+    match selected { .Track(id) | .Slice { id, .. } | .PlaylistItem { id, .. } => id.clone() }
+}
+
+pub struct Selection {
+    /// In the order they were picked.
+    pub items: std.OrderedMap<str, Selected> = std.OrderedMap.new(),
+    /// The row picked or dropped last, where a range starts.
+    priv anchor: Option<str> = .None,
+}
+
+pub fn Selection.contains(selection: Selection, id: str) -> bool { selection.items.contains(id) }
+
+@derive(Copy)
+pub enum SelectionMsg {
+    /// Picks or drops a row of the page shown. `to_here` picks every row between the last one and this.
+    Toggle { row: Row, to_here: bool },
+    /// Picks every row shown, or drops them all when they are all picked.
+    ToggleShown,
+    Clear,
+}
+
+priv fn update_selection(mut s: State, msg: SelectionMsg) {
+    match msg {
+        .Toggle { row, to_here } => toggle_selected(mut s, row, to_here),
+        .ToggleShown => {
+            let rows = selectable_rows(s)
+            if s.is_all_shown_selected() {
+                for row in rows { let _ = s.selection.items.remove(row.id()) }
+            } else {
+                for row in rows { s.selection.items.insert(row.id(), row.clone()) }
+            }
+        }
+        .Clear => clear_selection(mut s.selection),
+    }
+}
+
+priv fn clear_selection(mut selection: Selection) {
+    selection.items = std.OrderedMap.new()
+    selection.anchor = .None
+}
+
+pub fn State.is_all_shown_selected(s: State) -> bool {
+    s.view.shown.len() > 0 && s.view.shown.all { row => row_id(s, row) is .Some(id) && s.selection.contains(id) }
+}
+
+priv fn toggle_selected(mut s: State, row: Row, to_here: bool) {
+    let picked = selected_of(s, row) ?? return
+    let id = picked.id()
+    let anchor = std.mem.replace(mut s.selection.anchor, .Some(id.clone()))
+    if to_here && anchor is .Some(from) {
+        let rows = selectable_rows(s)
+        if rows.find_index({ other => other.id() == from }) is .Some(first) && rows.find_index({ other => other.id() == id }) is .Some(last) {
+            for i in std.num.min(first, last)..std.num.max(first, last) + 1 { s.selection.items.insert(rows[i].id(), rows[i].clone()) }
+            return
+        }
+    }
+    if s.selection.items.remove(id) is .None { s.selection.items.insert(id, picked) }
+}
+
+priv fn selectable_rows(s: State) -> Vec<Selected> {
+    let rows: Vec<Selected> = []
+    for row in s.view.shown {
+        if selected_of(s, row) is .Some(picked) { rows.push(picked) }
+    }
+    rows
+}
+
+/// `None` for a row that is no longer there.
+priv fn selected_of(s: State, row: Row) -> Option<Selected> {
+    match row {
+        .Track(at) => {
+            let track = s.library.tracks.get_view(at) ?? return .None
+            .Some(.Track { id: track.id.clone() })
+        }
+        .Slice { segment, .. } => {
+            let slice = s.library.segments.get_view(segment) ?? return .None
+            .Some(.Slice { id: slice.id.clone(), track_id: slice.track_id.clone() })
+        }
+        .Item(at) => {
+            let .Some(open) = s.view.playlist else { return .None }
+            let item = open.items.get_view(at) ?? return .None
+            .Some(.PlaylistItem {
+                id: item.id.clone(),
+                playlist_id: open.id.clone(),
+                track_id: item.track.id.clone(),
+                segment_id: if item.segment is .Some(slice) { .Some(slice.id.clone()) } else { .None },
+            })
+        }
+    }
+}
+
+/// The id of the track, slice or playlist item a row shows.
+pub fn row_id(s: State, row: Row) -> Option<str> {
+    let picked = selected_of(s, row) ?? return .None
+    .Some(picked.id())
+}
+
+priv fn deselect(mut selection: Selection, ids: [str]) {
+    for id in ids { let _ = selection.items.remove(id) }
+}
+
+priv fn deselect_playlists(mut selection: Selection, playlist_ids: Vec<str>) {
+    let gone: Vec<str> = []
+    selection.items.for_each { id, picked =>
+        if picked is .PlaylistItem { playlist_id, .. } && playlist_ids.contains(playlist_id) { gone.push(id.clone()) }
+    }
+    deselect(mut selection, gone)
+}
+
+/// Drops what is gone. An item of a playlist that isn't open can't be looked up: it stays while its track
+/// is there.
+priv fn prune_selection(mut s: State) {
+    if s.selection.items.len() == 0 { return }
+    let open_id = s.view.playlist_id()
+    let open_items: Set<str> = Set.new()
+    if s.view.playlist is .Some(open) {
+        for item in open.items { let _ = open_items.insert(item.id.clone()) }
+    }
+    let gone: Vec<str> = []
+    let library = s.library
+    s.selection.items.for_each { id, picked =>
+        let is_there = match picked {
+            .Track(_) => library.track(id) is .Some(_),
+            .Slice { .. } => library.segment(id) is .Some(_),
+            .PlaylistItem { playlist_id, track_id, .. } => {
+                open_items.contains(id) || open_id != .Some(playlist_id.clone()) && library.track(track_id) is .Some(_)
+            }
+        }
+        if !is_there { gone.push(id.clone()) }
+    }
+    if gone.len() == 0 { return }
+    deselect(mut s.selection, gone)
+    if s.selection.anchor is .Some(anchor) && !s.selection.items.contains(anchor) { s.selection.anchor = .None }
+}

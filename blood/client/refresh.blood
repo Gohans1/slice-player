@@ -1,0 +1,229 @@
+/// Bringing the library up to date, and the player with it.
+namespace client
+
+priv enum LibraryLoad {
+    Idle,
+    Tracks { number: u64 },
+    /// The tracks are here and wait for the slices, so both change at once.
+    Slices { number: u64, tracks: Vec<api.Track> },
+}
+
+/// The queue the last run saved.
+priv enum SavedQueue {
+    /// The settings aren't here yet.
+    Unknown,
+    /// Comes back with the first whole refresh.
+    Kept { json: Option<str> },
+    /// From now on the queue is saved as it changes.
+    Restored,
+}
+
+/// `what` is `Tracks` for a light refresh, which leaves the slices alone. A newer refresh takes the place
+/// of one still on its way, and brings the slices if that one was to.
+priv fn refresh_library(mut s: State, mut c: Step, what: Refreshed) {
+    if what == .Everything { s.are_slices_due = true }
+    s.library_loads += 1
+    s.library_load = .Tracks { number: s.library_loads }
+    s.is_loading_tracks = s.library.tracks.len() == 0
+    ask(mut c, .Tracks { number: s.library_loads }, .ListTracks)
+}
+
+priv fn on_tracks(mut s: State, mut c: Step, number: u64, move outcome: Outcome) {
+    if !(s.library_load is .Tracks { number: current } && current == number) { return }
+    s.library_load = .Idle
+    let .Reply(.Tracks { tracks }) = outcome else {
+        s.is_loading_tracks = false
+        return
+    }
+    keep_pending_volumes(mut tracks, s.volumes)
+    if s.are_slices_due || newly_ready(s.library, tracks).len() > 0 {
+        s.are_slices_due = true
+        s.library_load = .Slices { number, tracks }
+        ask(mut c, .Slices { number }, .ListSegments)
+        return
+    }
+    s.is_loading_tracks = false
+    if tracks != s.library.tracks { commit_tracks(mut s, mut c, tracks) }
+}
+
+priv fn on_slices(mut s: State, mut c: Step, number: u64, move outcome: Outcome) {
+    if !(s.library_load is .Slices { number: current, .. } && current == number) { return }
+    let loaded = std.mem.replace(mut s.library_load, .Idle)
+    s.is_loading_tracks = false
+    // Without the slices nothing changes: the next refresh brings both
+    let .Reply(.Segments { segments }) = outcome else { return }
+    let .Slices { tracks, .. } = loaded else { return }
+    s.are_slices_due = false
+    keep_pending_volumes(mut tracks, s.volumes)
+    commit_library(mut s, mut c, tracks, segments)
+}
+
+priv fn keep_pending_volumes(mut tracks: Vec<api.Track>, volumes: Map<str, PendingVolume>) {
+    if volumes.len() == 0 { return }
+    for i in 0..tracks.len() {
+        if volumes.get_view(tracks[i].id) is .Some(pending) { tracks[i].volume = pending.volume }
+    }
+}
+
+/// The tracks of `tracks` that weren't ready in `library`.
+priv fn newly_ready(library: Library, tracks: [api.Track]) -> Vec<str> {
+    let ids: Vec<str> = []
+    for track in tracks {
+        let was_ready = library.track(track.id) is .Some(old) && old.status == .Ready
+        if track.status == .Ready && !was_ready { ids.push(track.id.clone()) }
+    }
+    ids
+}
+
+priv fn commit_tracks(mut s: State, mut c: Step, move tracks: Vec<api.Track>) {
+    set_tracks(mut s.library, tracks)
+    let rules = queue_rules(s)
+    let entry = current_entry(s.player)
+    for page in mut s.player.pages { refresh_page_tracks(mut page, s.library, rules) }
+    refresh_playlist(mut s.player, s.library, rules, .Tracks)
+    settle_player(mut s, mut c, entry)
+    library_changed(mut s, mut c)
+}
+
+priv fn commit_library(mut s: State, mut c: Step, move tracks: Vec<api.Track>, move segments: Vec<api.Segment>) {
+    let ready = newly_ready(s.library, tracks)
+    leave_empty_playlist(mut s.player)
+    set_tracks(mut s.library, tracks)
+    set_segments(mut s.library, segments)
+    let rules = queue_rules(s)
+    let entry = current_entry(s.player)
+    let playing: Option<str> = if s.player.song is .Some(song) { .Some(song.segment.id.clone()) } else { .None }
+    let own_list = plays_own_list(s.player)
+    for mode in PLAYBACK_MODES {
+        let at = page_index(mode)
+        let is_playing_page = mode == s.player.mode
+        let listed: Set<str> = Set.new()
+        if is_playing_page && own_list {
+            for item in s.player.pages[at].items { listed.insert(item.queue_item_id.clone() ?? "") }
+        }
+        refresh_page(mut s.player.pages[at], s.library, PageRefresh {
+            mode,
+            newly_ready: ready.clone(),
+            playing: if is_playing_page { playing.clone() } else { .None },
+        }, rules, mut s.ids, mut s.rng)
+        // What the library gained goes to the page's own list, not to a search or a shelf playing in its place
+        if is_playing_page && own_list {
+            let items = std.mem.take(mut s.player.pages[at].items)
+            items.retain { item => listed.contains(item.queue_item_id ?? "") }
+            s.player.pages[at].items = items
+        }
+    }
+    refresh_playlist(mut s.player, s.library, rules, .Everything)
+    settle_player(mut s, mut c, entry)
+    follow_slice(mut s, mut c)
+    s.is_library_whole = true
+    restore_queue(mut s, mut c)
+    library_changed(mut s, mut c)
+}
+
+priv fn library_changed(mut s: State, mut c: Step) {
+    s.view.outdated = .Rows
+    poll_downloads(mut s, mut c)
+}
+
+/// Whether the queue is a search or a Home shelf, which plays as it was.
+priv fn plays_as_listed(p: Player) -> bool { p.origin is .Some(origin) && origin is .Search { .. } | .Home { .. } }
+
+priv fn plays_own_list(p: Player) -> bool { p.from is .Page && plays_as_listed(p) }
+
+priv fn refresh_playlist(mut p: Player, library: Library, rules: QueueRules, what: Refreshed) {
+    let .Some(playlist) = take_playlist(mut p) else { return }
+    playlist.items = refreshed_items(playlist.items, library, rules, what)
+    playlist.in_order = refreshed_items(playlist.in_order, library, rules, what)
+    p.from = .Playlist(playlist)
+}
+
+/// Finds the song playing in the queue again after a refresh, and brings it up to date. When it's gone,
+/// the one that came to its place takes over.
+priv fn settle_player(mut s: State, mut c: Step, entry: Option<text.QueueItem>) {
+    s.player.is_unsaved = true
+    follow_entry(mut s.player, entry)
+    if s.player.from is .Playlist(playlist) && playlist.items.len() == 0 {
+        clear_song(mut s.player, mut c)
+        s.player.index = .None
+    }
+    let .Some(song) = s.player.song.clone() else { return }
+    if playable(s.library, song.track.id) is .Some(track) {
+        if track.volume != song.track.volume {
+            tell_player(mut c, .SetVolume(playback.safe_volume(track.volume)))
+        }
+        s.player.song = .Some(Song { track: track.to_owned(), segment: song.segment })
+    } else {
+        remove_tracks(mut s, mut c, [song.track.id.clone()])
+    }
+}
+
+/// The slice playing was changed somewhere else: it ends where it ends now. A slice that is gone gives
+/// way to the next song.
+priv fn follow_slice(mut s: State, mut c: Step) {
+    let .Some(song) = s.player.song.clone() else { return }
+    if is_whole_track(song.segment) { return }
+    if s.library.segment(song.segment.id) is .Some(fresh) {
+        change_song_slice(mut s.player, mut c, fresh.to_owned())
+    } else {
+        remove_segments(mut s, mut c, [song.segment.id.clone()])
+    }
+}
+
+priv fn change_song_slice(mut p: Player, mut c: Step, move fresh: api.Segment) {
+    let .Some(song) = p.song.clone() else { return }
+    let old = song.segment
+    if fresh.start_time == old.start_time && fresh.end_time == old.end_time && fresh.name == old.name && fresh.color == old.color {
+        return
+    }
+    let slice = playback.Slice { start: fresh.start_time, end: fresh.end_time }
+    p.song = .Some(Song { track: song.track, segment: fresh })
+    tell_player(mut c, .SetSlice(slice))
+    if p.seconds < slice.start || p.seconds > slice.end {
+        p.seconds = slice.start
+        tell_player(mut c, .Seek { seconds: slice.start })
+    }
+}
+
+/// The queue the last run was left with, paused where it was, unless something already plays.
+priv fn restore_queue(mut s: State, mut c: Step) {
+    if !(s.saved_queue is .Kept { .. }) { return }
+    let .Kept(.Some(json)) = std.mem.replace(mut s.saved_queue, .Restored) else { return }
+    if s.player.song is .Some(_) { return }
+    let saved = text.load_saved_queue(json, s.library.tracks, s.library.segments, queue_rules(s).full_track_name) ?? return
+    s.player.mode = saved.playback_mode
+    s.player.origin = saved.queue_origin
+    s.player.is_shuffle = saved.is_shuffle
+    s.player.is_loop_queue = saved.is_loop_queue
+    s.player.is_loop_track = saved.is_loop_track
+    s.player.index = saved.queue_index
+    s.player.seconds = saved.current_time
+    if saved.queue_index is .Some(at) {
+        let item = saved.queue[at]
+        tell_player(mut c, .SetVolume(playback.safe_volume(item.track.volume)))
+        s.player.song = .Some(Song { track: item.track.clone(), segment: item.segment.clone() })
+    }
+    if saved.active_playlist_playing_id is .Some(id) {
+        s.player.from = .Playlist(PlaylistQueue { id, items: saved.queue, in_order: saved.active_playlist_original_queue })
+    } else {
+        s.player.from = .Page
+        s.player.pages[page_index(saved.playback_mode)] = PageQueue { items: saved.queue, is_shuffled: saved.is_shuffle }
+    }
+}
+
+/// Once per session, a queue that ran empty is filled again with the page it plays from.
+priv fn refill_queue(mut s: State) {
+    if s.has_refilled || s.player.queue().len() > 0 || !s.library.tracks.any(is_playable) { return }
+    s.has_refilled = true
+    let mode = s.player.mode
+    let page = PageQueue { is_shuffled: s.player.pages[page_index(mode)].is_shuffled }
+    page.items = page_items(mode, s.library, page, queue_rules(s), mut s.ids)
+    if page.is_shuffled { s.rng.shuffle(mut page.items) }
+    let entry = current_entry(s.player)
+    s.player.is_shuffle = page.is_shuffled
+    s.player.pages[page_index(mode)] = page
+    s.player.from = .Page
+    s.player.origin = .Some(.System { from_home: false })
+    s.player.is_unsaved = true
+    follow_entry(mut s.player, entry)
+}

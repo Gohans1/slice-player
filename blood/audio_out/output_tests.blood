@@ -1,0 +1,50 @@
+namespace audio_out
+
+/// The device of an output that rests: nothing touches it until a deck plays.
+priv fn idle_device() -> Device { Device { client: 0, render: 0, id: DeviceId { units: [] }, rate: FIRST_RATE, capacity: 0, latency: 0 } }
+
+/// Keeps the desk's lock until told, and says when it has it.
+priv fn hold(desk: std.sync.Mutex<Desk>, is_taken: Atomic<bool>, is_over: Atomic<bool>) {
+    desk.with { mut _ =>
+        is_taken.store(true, .Release)
+        while !is_over.load(.Acquire) {}
+    }
+}
+
+test "a command that comes while the desk is taken still reaches an output at rest" {
+    provide { std.Unsafe } {
+        provide { Win, std.sys.Host, std.tasks.PoolTasks } {
+            let engine = engine_open()
+            let desk = desk_open()
+            let gear = gear_open("")
+            let orders = orders_open()
+            let work = bell_open()
+            let news = bell_open()
+            let is_taken: Atomic<bool> = Atomic.new(false)
+            // As `dispatch` leaves it: the command on the desk, and one pulse to say so.
+            desk.with { mut d => d.commands.push((0, .SetLevel(0.5))) }
+            let _ = Win.set_event(gear.pulse)
+            let is_over: Atomic<bool> = Atomic.new(false)
+            std.tasks.for_n_unordered(3, 3) { i =>
+                if i == 0 { hold(desk, is_taken, is_over) } else if i == 1 {
+                    std.sys.Clock.sleep(std.time.millis(100))
+                    is_over.store(true, .Release)
+                } else {
+                    while !is_taken.load(.Acquire) { std.sys.Clock.sleep(std.time.millis(1)) }
+                    let o = Output { mixer: mixer_new(FIRST_RATE), block: [], mixed_until: 0, last_sound: 0 }
+                    let link = resting_step(Machine { engine, desk, gear, orders, work, news }, mut o, idle_device())
+                    match move link {
+                        .Resting { device } | .Running { device } => { let Device { .. } = move device }
+                        .Missing { .. } => (),
+                    }
+                }
+            }
+            assert std.sync.Mutex.into_inner(move desk).commands.len() == 0
+            let _ = std.sync.Mutex.into_inner(move engine)
+            bell_close(move news)
+            bell_close(move work)
+            orders_close(move orders)
+            gear_close(move gear)
+        }
+    }
+}

@@ -1,0 +1,43 @@
+/// What an export and a restore need from the engine around them.
+namespace ingest
+
+@derive(Copy, Eq, Show)
+enum BackupWork { None, Exporting, Restoring }
+
+/// Lets one export or restore run at a time.
+pub shareable service BackupLock {
+    /// Whether this caller may export. If so, it calls `finish` when it's done.
+    fn begin_export() -> bool
+    /// Whether this caller may restore. If so, it calls `finish` when it's done.
+    fn begin_restore() -> bool
+    fn finish()
+    fn is_restoring() -> bool
+}
+
+/// One per running engine.
+pub layer BackupLock.Memory: BackupLock {
+    let work: Shared<Mutex<BackupWork>> = Shared.new_mutex(BackupWork.None)
+
+    fn begin_export() -> bool { work.with_mutex { work => start(mut work, .Exporting) } }
+    fn begin_restore() -> bool { work.with_mutex { work => start(mut work, .Restoring) } }
+    fn finish() { work.with_mutex { work => work = .None } }
+    fn is_restoring() -> bool { work.with_mutex { work => work is .Restoring } }
+}
+
+priv fn start(mut work: BackupWork, wanted: BackupWork) -> bool {
+    if !(work is .None) { return false }
+    work = wanted
+    true
+}
+
+/// The parts of the engine that write to the library, which a restore has to stop. The engine
+/// provides it.
+pub shareable service LibraryWriters {
+    /// Refuses new requests that change the library and starts no more loudness measurements.
+    fn pause()
+    fn resume()
+    /// Returns once no request that changes the library is running.
+    fn drain_requests()
+    /// Returns once no loudness measurement is running.
+    fn drain_analysis()
+}

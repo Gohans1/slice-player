@@ -1,0 +1,125 @@
+/// What the tests of this package share: a program around the engine that notes every event, a
+/// library to start with, and sounds made by ffmpeg.
+namespace engine
+
+priv const PATIENCE_NS: u64 = 60 * 1_000_000_000
+
+/// Something other than what the test needs to go on.
+@derive(Show)
+priv struct Unexpected { what: str }
+
+priv service Announced {
+    /// What was announced since the last call, in order.
+    fn announced() -> Vec<str>
+}
+
+priv layer Announcements: api.Events, Announced {
+    let seen: Shared<Mutex<Vec<str>>> = Shared.new_mutex(Vec.new())
+    fn emit(event: api.Event) {
+        let line = described(event)
+        seen.with_mutex { seen => seen.push(line.clone()) }
+    }
+    fn announced() -> Vec<str> {
+        seen.with_mutex { seen =>
+            let lines = seen.clone()
+            seen.clear()
+            lines
+        }
+    }
+}
+
+priv fn described(event: api.Event) -> str {
+    match event {
+        .TrackCreated(id) => "track created $id",
+        .TrackUpdated(id) => "track updated $id",
+        .TrackEdited { track, edit } => "track edited ${track.id}, ${match edit { .General => "general", .Volume => "volume" }}",
+        .LoudnessMeasured => "loudness measured",
+        .TrackDeleted(id) => "track deleted $id",
+        .TracksDeleted(ids) => "tracks deleted ${std.text.join(ids, ",")}",
+        .SegmentUpdated(segment) => "segment updated ${segment.track_id}/${segment.segment_id}",
+        .SegmentDeleted(segment) => "segment deleted ${segment.track_id}/${segment.segment_id}",
+        .SegmentsDeleted(segments) => "segments deleted ${segments.len()}",
+        .SelectionDeleted { segment_ids, segments } => "selection deleted ${segment_ids.len()}/${segments.len()}",
+        .PlaylistCreated(playlist) => "playlist created ${playlist.name}",
+        .PlaylistUpdated(playlist) => "playlist updated ${playlist.name}",
+        .PlaylistDeleted(id) => "playlist deleted $id",
+        .PlaylistItemsChanged(id) => "items changed ${id ?? "anywhere"}",
+        .AppLog(entry) => "log ${entry.message}",
+        .LogsCleared => "logs cleared",
+        .LibraryRestored(_) => "library restored",
+    }
+}
+
+/// Everything a program provides, except what depends on the data folder.
+priv bundle Program = {
+    std.tasks.PoolTasks, winsqlite.Lib, media.FileAttributes, Announcements, Parts,
+}
+
+priv fn path_in(dir: str, name: str) -> str { std.path.join_in(std.path.host_flavor(), dir, name) }
+
+/// A library of songs `t1` to `t<count>`, 100 seconds each.
+priv fn fill_library(count: u64) needs { sql.Db } fails { sql.Error } {
+    store.migrate()?
+    for i in 1..count + 1 { add_song("t$i", .None)? }
+}
+
+priv fn add_song(id: str, file_path: Option<str>) needs { sql.Db } fails { sql.Error } {
+    let _ = store.create_track(api.NewTrack {
+        id: id.clone(), source_type: .Local, source_uri: "C:/Music/$id.mp3", title: "Song $id", artist: "Artist",
+        duration: 100.0, file_path: file_path.clone(), peaks_json: .Some("[0.1,0.5]"), volume: .Some(0.8),
+    })?
+}
+
+/// Why the engine turned `request` down.
+priv fn refusal(request: engine_api.Request) -> Option<engine_api.Error> needs { Services } {
+    let reply = try run(request)
+    match reply { .Ok(_) => .None, .Err(e) => .Some(e.clone()) }
+}
+
+priv fn track_of(request: engine_api.Request) -> api.Track needs { Services } fails { engine_api.Error, Unexpected } {
+    let .Track(track) = run(request)? else { fail Unexpected { what: "not a track" } }
+    track
+}
+
+priv fn segment_of(request: engine_api.Request) -> api.Segment needs { Services } fails { engine_api.Error, Unexpected } {
+    let .Segment(segment) = run(request)? else { fail Unexpected { what: "not a segment" } }
+    segment
+}
+
+priv fn playlist_of(request: engine_api.Request) -> api.Playlist needs { Services } fails { engine_api.Error, Unexpected } {
+    let .Playlist(playlist) = run(request)? else { fail Unexpected { what: "not a playlist" } }
+    playlist
+}
+
+/// The items of a playlist as `track` or `track/segment`, in order.
+priv fn items_of(playlist_id: str) -> Vec<str> needs { Services } fails { engine_api.Error, Unexpected } {
+    let .PlaylistDetail(detail) = run(.GetPlaylist(playlist_id.clone()))? else { fail Unexpected { what: "not a playlist" } }
+    [if item.segment_id is .Some(segment_id) { "${item.track_id}/$segment_id" } else { item.track_id.clone() } for item in detail.items]
+}
+
+priv fn add_item(playlist_id: str, track_id: str, segment_id: Option<str>) -> api.PlaylistItemWithDetails
+    needs { Services }
+    fails { engine_api.Error, Unexpected }
+{
+    let item = api.BatchPlaylistItemInput { track_id: track_id.clone(), segment_id: segment_id.clone() }
+    let .PlaylistItem(added) = run(.AddPlaylistItem { playlist_id: playlist_id.clone(), item })? else { fail Unexpected { what: "not an item" } }
+    added
+}
+
+/// Two seconds of a sine wave whose peaks are at `amplitude`, in the format the name asks for.
+priv fn tone(path: str, amplitude: f64) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Unexpected } {
+    let wave = "aevalsrc=$amplitude*sin(2*PI*440*t):s=48000:d=2"
+    let out = media.run_tool("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", wave, path.clone()], std.time.seconds(60), false, { => false })?
+    if !out.success() { fail Unexpected { what: out.stderr } }
+}
+
+/// Waits for `is_done`, far longer than it takes even on a busy computer.
+priv fn wait_until(is_done: () -> bool) needs { std.sys.Clock } fails { Unexpected } {
+    let deadline = std.sys.Clock.now() + PATIENCE_NS
+    while !is_done() {
+        if std.sys.Clock.now() >= deadline { fail Unexpected { what: "waited for something that never happened" } }
+        std.sys.Clock.sleep(POLL)
+    }
+}
+
+priv fn text_in(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) }

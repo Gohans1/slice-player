@@ -1,0 +1,175 @@
+/// What the player's threads share. The engine sits under a lock that everybody but the output thread
+/// may wait for; the desk is where the output thread, which never waits, trades with the rest. Lock
+/// order: engine, then desk.
+namespace audio_out
+
+/// The mixer's rate until a device says otherwise.
+priv const FIRST_RATE: u32 = 48_000
+
+/// The trading place. The output thread only tries its lock, and comes back a moment later when it is
+/// taken; everybody else holds it just long enough to copy.
+priv struct Desk {
+    priv commands: Vec<(u64, MixCommand)> = []
+    /// Room is reserved for all that the decks can cause before the engine frees one of them.
+    priv news: Vec<(u64, MixNews)>
+    priv heads: Vec<Head>
+    /// Frames mixed but not heard yet at `written_at`.
+    priv queued: u64 = 0
+    priv written_at: u64 = 0
+    priv output: playback.OutputState = .Opening
+    priv rate: u32 = FIRST_RATE
+    /// Counts the mixers: another rate takes a new one, and commands meant for the old one are void.
+    priv mixer: u64 = 0
+    /// The device that plays.
+    priv device: Option<DeviceId> = .None
+    /// That device isn't the default one any more.
+    priv is_device_outdated: bool = false
+}
+
+/// The parts that need no lock.
+priv struct Gear {
+    priv rings: Vec<Ring>
+    /// A Windows event: the device wants more sound, or the desk has commands.
+    priv pulse: u64
+    priv is_closing: Atomic<bool>
+    /// The ffmpeg program.
+    priv ffmpeg: str
+}
+
+/// Everything the roles share, on loan from the layer that owns it: a linear struct of its own could
+/// not be shared between threads.
+@derive(Copy)
+priv struct Machine {
+    priv engine: view std.sync.Mutex<Engine>
+    priv desk: view std.sync.Mutex<Desk>
+    priv gear: view Gear
+    /// One channel per decoder.
+    priv orders: view Vec<std.sync.Channel<Order>>
+    /// Wakes the conductor.
+    priv work: view std.sync.Channel<()>
+    /// Wakes whoever collects events.
+    priv news: view std.sync.Channel<()>
+}
+
+priv fn engine_open() -> std.sync.Mutex<Engine> { std.sync.Mutex.new(engine_new(FIRST_RATE)) }
+
+priv fn desk_open() -> std.sync.Mutex<Desk> {
+    std.sync.Mutex.new(Desk { news: Vec.with_capacity(MIX_NEWS_MAX), heads: [Head {} for _ in 0..DECKS] })
+}
+
+priv fn gear_open(ffmpeg: str) -> Gear needs { Win } {
+    Gear {
+        rings: [ring_new() for _ in 0..DECKS],
+        pulse: Win.create_event(0, 0, 0, 0),
+        is_closing: Atomic.new(false),
+        ffmpeg: ffmpeg.clone(),
+    }
+}
+
+priv fn gear_close(move g: Gear) needs { Win } { let _ = Win.close_handle(g.pulse) }
+
+priv fn gear_stop(g: Gear) needs { Win } {
+    g.is_closing.store(true, .Release)
+    let _ = Win.set_event(g.pulse)
+}
+
+priv fn is_closing(g: Gear) -> bool { g.is_closing.load(.Acquire) }
+
+priv fn orders_open() -> Vec<std.sync.Channel<Order>> {
+    let orders = Vec.new_linear<std.sync.Channel<Order>>()
+    // An open and the stop that ends it are the most a decoder ever has waiting.
+    for _ in 0..DECKS { orders.push_linear(std.sync.Channel.new<Order>(2)) }
+    orders
+}
+
+priv fn orders_close(move orders: Vec<std.sync.Channel<Order>>) { orders.drain_with { move one => one.release() } }
+
+/// A bell holds one ring: whoever waits looks at everything there is when it goes.
+priv fn bell_open() -> std.sync.Channel<()> { std.sync.Channel.new<()>(1) }
+priv fn bell_close(move bell: std.sync.Channel<()>) { bell.release() }
+
+/// Tells every role to return.
+priv fn machine_stop(m: Machine) needs { Win } {
+    gear_stop(m.gear)
+    m.work.close()
+    m.news.close()
+    for i in 0..DECKS { m.orders[i].close() }
+}
+
+/// Gives the engine something to deal with, after what the output thread left and before passing on
+/// what it decides.
+priv fn drive(m: Machine, input: Input) needs { Win, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    m.engine.with { mut e => drive_engine(m, mut e, input, now) }
+}
+
+priv fn drive_engine(m: Machine, mut e: Engine, input: Input, now: u64) needs { Win } {
+    collect(m, mut e, now)
+    engine_input(mut e, input, now)
+    while !hand_over(m, mut e) { collect(m, mut e, now) }
+    dispatch(m, mut e)
+}
+
+/// Takes the mixer's news off the desk.
+priv fn collect(m: Machine, mut e: Engine, now: u64) {
+    let news: Vec<(u64, MixNews)> = []
+    let (output, mixer, rate) = m.desk.with { mut d =>
+        // Another mixer has other decks: the last word about the old ones is what the engine has.
+        if d.mixer == e.mixer {
+            for i in 0..DECKS { e.heads[i] = d.heads[i] }
+            e.queued = d.queued
+            e.written_at = d.written_at
+            for n in d.news { news.push(n) }
+            d.news.clear()
+        }
+        (d.output, d.mixer, d.rate)
+    }
+    for (slot, n) in news { engine_mix_news(mut e, slot, n) }
+    if mixer != e.mixer { engine_new_mixer(mut e, mixer, rate, now) }
+    engine_output(mut e, output)
+}
+
+/// Puts the engine's commands on the desk, unless they are for a mixer that is gone.
+priv fn hand_over(m: Machine, mut e: Engine) -> bool {
+    let is_taken = m.desk.with { mut d =>
+        if d.mixer == e.mixer {
+            for (slot, command) in e.mix {
+                // Until the mixer gets to it, the head would still be that of the deck's last song.
+                if command is .Start { .. } { d.heads[slot] = Head {} }
+                d.commands.push((slot, command))
+            }
+        }
+        d.mixer == e.mixer
+    }
+    is_taken
+}
+
+/// Wakes those who have something to do now.
+priv fn dispatch(m: Machine, mut e: Engine) needs { Win } {
+    if e.mix.len() > 0 {
+        e.mix.clear()
+        let _ = Win.set_event(m.gear.pulse)
+    }
+    std.mem.take(mut e.orders).drain_with { move o =>
+        let (slot, order) = move o
+        // Closed when the player is; the decoder is on its way out then.
+        let _ = m.orders[slot].try_send(move order)
+    }
+    if e.events.len() > 0 { let _ = m.news.try_send(()) }
+}
+
+/// Waits up to `timeout_ns` for events and takes them. `None` once the player is closed.
+priv fn wait_events(m: Machine, timeout_ns: u64) -> Option<Vec<playback.Event>> {
+    let ready = m.engine.with { mut e => std.mem.take(mut e.events) }
+    if ready.len() == 0 {
+        let _ = m.news.recv_timeout(timeout_ns)
+        ready = m.engine.with { mut e => std.mem.take(mut e.events) }
+    }
+    if is_closing(m.gear) { .None } else { .Some(move ready) }
+}
+
+priv fn take_snapshot(m: Machine) -> playback.Snapshot needs { Win, std.sys.Clock } {
+    drive(m, .Tick)
+    let now = std.sys.Clock.now()
+    m.engine.with { mut e => engine_snapshot(e, now) }
+}

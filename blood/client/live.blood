@@ -1,0 +1,143 @@
+/// Following the engine: its events, a connection that is lost and comes back, and downloads that go on.
+namespace client
+
+@derive(Copy)
+pub struct Live {
+    /// Events come in.
+    pub is_connected: bool = false,
+    /// The library refresh that waits for more events.
+    priv library_wait: Option<LibraryWait> = .None,
+    /// Numbers the waits: a later event starts the wait over.
+    priv waits: u64 = 0,
+    /// The last wait for more events about playlists.
+    priv playlists_wait: u64 = 0,
+    priv is_polling: bool = false,
+}
+
+@derive(Copy)
+priv struct LibraryWait {
+    number: u64,
+    what: Refreshed,
+}
+
+pub enum LiveMsg {
+    /// The answer to `Effect.Connect`: events come in from now on.
+    Connected,
+    /// The connection was lost, or never came to be.
+    Disconnected,
+    Event(api.Event),
+}
+
+priv const RECONNECT_MS: u64 = 2000
+/// Many events come at once: one refresh answers them all.
+priv const LIBRARY_WAIT_MS: u64 = 250
+priv const RESTORED_WAIT_MS: u64 = 100
+priv const PLAYLISTS_WAIT_MS: u64 = 150
+priv const POLL_MS: u64 = 2500
+
+/// Asks for everything there is when the program starts.
+priv fn start(mut s: State, mut c: Step) {
+    ask(mut c, .Settings, .GetSettings)
+    refresh_library(mut s, mut c, .Everything)
+    load_playlists(mut s, mut c)
+    load_home(mut s, mut c)
+    c.effects.push(.Connect)
+}
+
+priv fn update_live(mut s: State, mut c: Step, move msg: LiveMsg) {
+    match move msg {
+        .Connected => {
+            s.live.is_connected = true
+            retry_settings(mut s.settings)
+            if s.saved_queue is .Unknown { ask(mut c, .Settings, .GetSettings) }
+            ask(mut c, .Logs, .ListLogs { limit: .Some(engine_api.MAX_LOGS) })
+        }
+        .Disconnected => {
+            s.live.is_connected = false
+            start_timer(mut c, .Reconnect, RECONNECT_MS)
+        }
+        .Event(event) => on_event(mut s, mut c, event),
+    }
+}
+
+priv fn on_event(mut s: State, mut c: Step, move event: api.Event) {
+    match move event {
+        .AppLog(entry) => add_log(mut s.logs, entry),
+        .LogsCleared => clear_logs(mut s.logs),
+        // A volume or a Sound Check measurement changes the songs, not what the library lists
+        .LoudnessMeasured => refresh_soon(mut s, mut c, .Tracks, LIBRARY_WAIT_MS),
+        .TrackEdited { edit, .. } => refresh_soon(mut s, mut c, if edit == .Volume { .Tracks } else { .Everything }, LIBRARY_WAIT_MS),
+        .TrackCreated(_) | .TrackUpdated(_) | .SegmentUpdated(_) => refresh_soon(mut s, mut c, .Everything, LIBRARY_WAIT_MS),
+        .TrackDeleted(track_id) => {
+            remove_tracks(mut s, mut c, [track_id])
+            refresh_soon(mut s, mut c, .Everything, LIBRARY_WAIT_MS)
+        }
+        .TracksDeleted(track_ids) => {
+            remove_tracks(mut s, mut c, track_ids)
+            refresh_soon(mut s, mut c, .Everything, LIBRARY_WAIT_MS)
+        }
+        .SegmentDeleted(segment) => {
+            remove_segments(mut s, mut c, [segment.segment_id])
+            refresh_soon(mut s, mut c, .Everything, LIBRARY_WAIT_MS)
+        }
+        .SegmentsDeleted(segments) => {
+            let ids = segments.map { segment => segment.segment_id.clone() }
+            remove_segments(mut s, mut c, ids)
+            refresh_soon(mut s, mut c, .Everything, LIBRARY_WAIT_MS)
+        }
+        .SelectionDeleted { segment_ids, .. } => {
+            remove_segments(mut s, mut c, segment_ids)
+            refresh_soon(mut s, mut c, .Everything, LIBRARY_WAIT_MS)
+        }
+        .PlaylistCreated(playlist) | .PlaylistUpdated(playlist) => refresh_playlists_soon(mut s, mut c, .Some(playlist.id)),
+        .PlaylistDeleted(playlist_id) => {
+            forget_playlists(mut s, mut c, [playlist_id.clone()])
+            refresh_playlists_soon(mut s, mut c, .Some(playlist_id))
+        }
+        .PlaylistItemsChanged(playlist_id) => refresh_playlists_soon(mut s, mut c, playlist_id),
+        .LibraryRestored(_) => {
+            refresh_soon(mut s, mut c, .Everything, RESTORED_WAIT_MS)
+            // The restored library has its own listening history
+            load_home(mut s, mut c)
+        }
+    }
+}
+
+priv fn refresh_soon(mut s: State, mut c: Step, what: Refreshed, after_ms: u64) {
+    let is_whole = what == .Everything || s.live.library_wait is .Some(waiting) && waiting.what == .Everything
+    s.live.waits += 1
+    s.live.library_wait = .Some(LibraryWait { number: s.live.waits, what: if is_whole { .Everything } else { .Tracks } })
+    start_timer(mut c, .RefreshLibrary { wait: s.live.waits }, after_ms)
+}
+
+priv fn on_library_wait_over(mut s: State, mut c: Step, wait: u64) {
+    let .Some(waiting) = s.live.library_wait else { return }
+    if waiting.number != wait { return }
+    let what = waiting.what
+    s.live.library_wait = .None
+    refresh_library(mut s, mut c, what)
+    s.reopen.is_due = true
+    load_playlists(mut s, mut c)
+}
+
+/// `playlist_id` is `None` when the engine doesn't know which one changed.
+priv fn refresh_playlists_soon(mut s: State, mut c: Step, playlist_id: Option<str>) {
+    if playlist_id is .Some(id) { s.reopen.changed.push(id.clone()) } else { s.reopen.is_due = true }
+    s.live.waits += 1
+    s.live.playlists_wait = s.live.waits
+    start_timer(mut c, .RefreshPlaylists { wait: s.live.waits }, PLAYLISTS_WAIT_MS)
+}
+
+/// Asks again and again while songs download, in case an event is missed.
+priv fn poll_downloads(mut s: State, mut c: Step) {
+    if s.live.is_polling || !s.library.tracks.any(is_pending) { return }
+    s.live.is_polling = true
+    start_timer(mut c, .PollDownloads, POLL_MS)
+}
+
+priv fn on_poll(mut s: State, mut c: Step) {
+    s.live.is_polling = false
+    if !s.library.tracks.any(is_pending) { return }
+    refresh_library(mut s, mut c, .Tracks)
+    poll_downloads(mut s, mut c)
+}

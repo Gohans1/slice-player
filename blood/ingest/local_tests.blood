@@ -1,0 +1,219 @@
+namespace ingest
+
+@timeout(ms: 600_000)
+test "paths that can't be a song are refused with the reason" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}), media.WaveformJobs.Memory, Announcements, SilentLog } {
+        store.migrate()?
+        let temp = std.test.TempDir.with_prefix("ingest")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Ingest.Memory(config_in(temp.path(), "yt-dlp")) } {
+            for (path, reason) in [
+                ("C:/non_existent_folder/missing_song.flac", "không tồn tại"), ("C:/Users/test.exe", "không được hỗ trợ (.exe)"),
+                ("\\\\evil-server\\share\\song.flac", "UNC"), ("C:/no_extension", "không có phần mở rộng"),
+            ] {
+                let result = ingest_local_file(path, .None)
+                assert !result.success
+                assert (result.message ?? "").contains(reason)
+            }
+            for (path, reason) in [
+                ("\\\\evil-server\\share\\music", "UNC"), ("CON", "thiết bị"), ("C:/music:stream", "Alternate Data Stream"),
+                ("C:/non_existent_music_dir_12345", "không tồn tại"),
+            ] {
+                let result = ingest_local_directory(path)
+                assert !result.success
+                assert (result.message ?? "").contains(reason)
+            }
+        }
+    }
+}
+
+@timeout(ms: 600_000)
+test "a local file becomes a ready track with its tags, waveform and loudness" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}), media.WaveformJobs.Memory, Announcements, SilentLog } {
+        store.migrate()?
+        let temp = std.test.TempDir.with_prefix("ingest")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Ingest.Memory(config_in(temp.path(), "yt-dlp")) } {
+            let path = path_in(temp.path(), "Tên bài hát.mp3")
+            ffmpeg(["-f", "lavfi", "-i", "sine=f=440:d=3", "-metadata", "artist=Somebody", path.clone()])?
+
+            let result = ingest_local_file("\"$path\"", .None)
+
+            assert result.success
+            let track = (result.tracks ?? [])[0]
+            assert track.id == local_track_id(path)
+            assert track.title == "Tên bài hát"
+            assert track.artist == "Somebody"
+            assert track.status == .Ready
+            assert (track.duration - 3.0).abs() < 0.2
+            let stored = store.get_track(track.id)?.get()?
+            assert std.json.decode<Vec<f64>>(stored.peaks_json ?? "")?.len() == 1000
+            assert stored.loudness is .Some(_)
+            assert stored.true_peak is .Some(_)
+            assert Announced.announced() == ["created ${track.id}"]
+        }
+    }
+}
+
+@timeout(ms: 600_000)
+test "a file that became shorter updates its track and drops the slices past its end" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}), media.WaveformJobs.Memory, Announcements, SilentLog } {
+        store.migrate()?
+        let temp = std.test.TempDir.with_prefix("ingest")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Ingest.Memory(config_in(temp.path(), "yt-dlp")) } {
+            let path = path_in(temp.path(), "song.wav")
+            tone(path, 4)?
+            let id = (ingest_local_file(path, .None).tracks ?? [])[0].id
+            let _ = store.create_segment(api.NewSegment { id: "seg_late", track_id: id.clone(), name: "Late", start_time: 3.0, end_time: 3.9 })?
+            mark_error(id, "old")
+            tone(path, 2)?
+
+            assert ingest_local_file(path, .None).success
+
+            let track = store.get_track(id)?.get()?
+            assert (track.duration - 2.0).abs() < 0.1
+            assert track.status == .Ready
+            assert track.error_message == .None
+            assert store.get_segment("seg_late")? is .None
+            assert Announced.announced() == ["created $id", "updated $id", "segment deleted seg_late", "updated $id"]
+        }
+    }
+}
+
+@timeout(ms: 600_000)
+test "of an mp4 only the audio goes to the cache, and one without audio is refused" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}), media.WaveformJobs.Memory, Announcements, SilentLog } {
+        store.migrate()?
+        let temp = std.test.TempDir.with_prefix("ingest")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Ingest.Memory(config_in(temp.path(), "yt-dlp")) } {
+            let video = path_in(temp.path(), "clip.mp4")
+            let silent = path_in(temp.path(), "silent.mp4")
+            ffmpeg(["-f", "lavfi", "-i", "color=c=blue:s=64x64:d=2", "-f", "lavfi", "-i", "sine=f=330:d=2", "-shortest", "-c:a", "aac", video.clone()])?
+            ffmpeg(["-f", "lavfi", "-i", "color=c=blue:s=64x64:d=2", silent.clone()])?
+
+            let track = (ingest_local_file(video, .None).tracks ?? [])[0]
+            let audio_dir = Ingest.config().paths.audio_dir
+            assert track.file_path == .Some(path_in(audio_dir, "${track.id}.m4a"))
+            assert track.source_uri == video
+            assert has_audio_stream(track.file_path ?? "", { => false })
+            assert ingest_local_file(silent, .None).message == .Some("File MP4 không chứa luồng âm thanh nào.")
+            assert names_in(audio_dir) == ["${track.id}.m4a"]
+        }
+    }
+}
+
+@timeout(ms: 600_000)
+test "a folder gives every audio file in it" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}), media.WaveformJobs.Memory, Announcements, SilentLog } {
+        store.migrate()?
+        let temp = std.test.TempDir.with_prefix("ingest")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Ingest.Memory(config_in(temp.path(), "yt-dlp")) } {
+            let folder = path_in(temp.path(), "album")
+            tone(path_in(folder, "02.flac"), 1)?
+            tone(path_in(folder, "01.wav"), 1)?
+            put(path_in(folder, "03.mp3"), "not audio")?
+            put(path_in(folder, "cover.txt"), "not audio")?
+
+            let result = ingest_local_directory(folder)
+
+            assert [track.title.clone() for track in result.tracks ?? []] == ["01", "02"]
+            assert result.message == .Some("Đã nạp thành công 2/3 bài hát. (1 bài lỗi)")
+        }
+    }
+}
+
+@timeout(ms: 600_000)
+test "a file that a track already plays stays that track" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}), media.WaveformJobs.Memory, Announcements, SilentLog } {
+        store.migrate()?
+        let temp = std.test.TempDir.with_prefix("ingest")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Ingest.Memory(config_in(temp.path(), "yt-dlp")) } {
+            let path = path_in(temp.path(), "song.wav")
+            tone(path, 1)?
+            add_track("loc_000000000000", .Local, "C:\\elsewhere\\song.wav", .Ready, .Some(path.clone()))?
+
+            assert (ingest_local_file(path, .None).tracks ?? [])[0].id == "loc_000000000000"
+            assert store.list_tracks()?.len() == 1
+        }
+    }
+}
+
+@timeout(ms: 600_000)
+test "nothing new starts while ingest is paused" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}), media.WaveformJobs.Memory, Announcements, SilentLog } {
+        store.migrate()?
+        let temp = std.test.TempDir.with_prefix("ingest")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Ingest.Memory(config_in(temp.path(), "yt-dlp")) } {
+            let path = path_in(temp.path(), "song.wav")
+            tone(path, 1)?
+            Ingest.pause()
+            assert ingest_local_file(path, .None).message == .Some(INGEST_PAUSED_MESSAGE)
+            assert ingest_local_directory(temp.path()).message == .Some(INGEST_PAUSED_MESSAGE)
+            assert ingest_youtube_url("https://youtu.be/dQw4w9WgXcQ").message == .Some(INGEST_PAUSED_MESSAGE)
+            assert (try upload("song.wav", b"RIFF")) is .Err(UploadError { message }) && message == INGEST_PAUSED_MESSAGE
+            Ingest.resume()
+            assert ingest_local_file(path, .None).success
+        }
+    }
+}
+
+priv fn cancel_once_ingesting(track_id: str) -> bool needs { Ingest, media.WaveformJobs, sql.Db, std.sys.Fs, std.sys.Clock } fails { ExtractionError, sql.Error } {
+    wait_until({ => Ingest.is_ingesting_track(track_id) })?
+    cancel_download_if_active(track_id)
+    let is_settled = !Ingest.is_ingesting_track(track_id)
+    let _ = store.delete_track(track_id)?
+    is_settled
+}
+
+@timeout(ms: 600_000)
+test "a delete waits for an ingest of the track, which then can't bring it back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, winsqlite.Lib, winsqlite.Open(":memory:", .{}), media.WaveformJobs.Memory, Announcements, SilentLog } {
+        store.migrate()?
+        let temp = std.test.TempDir.with_prefix("ingest")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Ingest.Memory(config_in(temp.path(), "yt-dlp")) } {
+            let path = path_in(temp.path(), "long.mp3")
+            ffmpeg(["-f", "lavfi", "-i", "anoisesrc=d=1500:a=0.2:r=8000", "-ac", "1", "-b:a", "8k", path.clone()])?
+            let id = local_track_id(path)
+            add_track(id, .Local, path, .Ready, .Some(path.clone()))?
+
+            let (result, was_settled) = all { ingest_local_file(path, .None), cancel_once_ingesting(id)? }
+
+            assert was_settled
+            assert !result.success
+            assert store.get_track(id)? is .None
+            assert std.sys.Fs.exists(path)?
+        }
+    }
+}
+
+@timeout(ms: 600_000)
+test "without a working ffmpeg a song still plays, and is measured the next time" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}), media.WaveformJobs.Memory, Announcements, SilentLog } {
+        store.migrate()?
+        let temp = std.test.TempDir.with_prefix("ingest")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Ingest.Memory(config_in(temp.path(), "yt-dlp")) } {
+            let path = path_in(temp.path(), "song.opus")
+            tone(path, 3)?
+            let id = local_track_id(path)
+            for _ in 0..2 {
+                provide { NoPrograms } { assert ingest_local_file(path, .None).success }
+                let waiting = store.get_track(id)?.get()?
+                assert waiting.status == .Ready
+                assert waiting.peaks_json is .None
+                assert waiting.loudness is .None
+
+                assert ingest_local_file(path, .None).success
+                let measured = store.get_track(id)?.get()?
+                assert measured.peaks_json is .Some(_)
+                assert measured.loudness is .Some(_)
+            }
+        }
+    }
+}

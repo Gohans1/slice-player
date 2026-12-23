@@ -1,0 +1,194 @@
+/// The first half of a restore: everything in the archive is checked and put beside its destination.
+/// The library itself isn't touched.
+namespace ingest
+
+/// What an archive held.
+struct IncomingLibrary { files: Vec<RestoredFile>, manifest: Option<std.json.Value> }
+
+struct ArchiveTotals { entries: u64, bytes: u64, seen: Set<str> }
+
+priv fn stage_library(archive: str, paths: LibraryPaths) -> IncomingLibrary
+    needs { winsqlite.Lib, std.sys.Fs }
+    fails { BackupError }
+{
+    let incoming = read_archive(archive, paths) catch {
+        e => fail refusal(sanitize_internal_paths("Không thể giải nén file backup: ${e.message()}")),
+    }
+    let songs: Set<str> = Set.new()
+    let database = ""
+    for file in incoming.files {
+        match file.place {
+            .Audio => { let _ = songs.insert(file.name.clone()) },
+            .Database => database = file.incoming(paths),
+            .DatabaseJournal | .DatabaseWal | .DatabaseShm | .Cookies | .Cover => {},
+        }
+    }
+    if database.is_empty() { fail refusal("File backup không hợp lệ: thiếu file music.db cơ sở dữ liệu.") }
+    adopt_incoming_db(database, songs, paths.audio_dir)?
+    incoming
+}
+
+priv fn read_archive(archive: str, paths: LibraryPaths) -> IncomingLibrary
+    needs { std.sys.Fs }
+    fails { BackupError }
+{
+    let reader = ArchiveReader.open(archive)?
+    defer reader.close()
+    let library = IncomingLibrary { files: [], manifest: .None }
+    let totals = ArchiveTotals { entries: 0, bytes: 0, seen: Set.new() }
+    loop {
+        match reader.next()? {
+            .Entry(header) => {
+                let part = check_entry(header, mut totals)?
+                match part {
+                    .None => skip_entry(mut reader)?,
+                    .Some(.Manifest) => library.manifest = read_manifest(mut reader)?,
+                    .Some(part) => {
+                        let file = RestoredFile.of(part, library.files.len())
+                        stage_entry(mut reader, file.incoming(paths))?
+                        library.files.push(file)
+                    }
+                }
+            }
+            .Data { .. } | .EntryEnd | .NeedMore => {},
+            .End => break,
+        }
+    }
+    reader.read_to_end()?
+    library
+}
+
+/// What an entry is, `None` for a folder. Nothing of an entry is read before it passed here.
+priv fn check_entry(header: tar.Header, mut totals: ArchiveTotals) -> Option<ArchivePart> fails { BackupError } {
+    totals.entries += 1
+    if totals.entries > MAX_ARCHIVE_ENTRIES {
+        fail refusal("File backup vượt quá giới hạn số lượng file cho phép (${totals.entries} > $MAX_ARCHIVE_ENTRIES).")
+    }
+    if header.size > MAX_DB_FILE_BYTES {
+        let megabytes = std.text.fmt_f64_fixed(header.size.to_f64() / BYTES_PER_MB, 1)
+        fail refusal("File cơ sở dữ liệu vượt quá giới hạn cho phép (${megabytes}MB > 500MB).")
+    }
+    match header.kind {
+        .Directory => return .None,
+        .Regular => {},
+        .Symlink | .Hardlink => fail refusal("File không hợp lệ trong gói lưu trữ (symlink hoặc special file)."),
+    }
+    let part = ArchivePart.of(header.path)?
+    // Windows takes two names that differ only in case for the same file.
+    if !totals.seen.insert(std.text.lower(header.path)) { fail refusal("File không hợp lệ trong gói lưu trữ: ${header.path}") }
+    totals.bytes += header.size
+    if header.size > part.max_bytes() || totals.bytes > MAX_TOTAL_EXTRACTED_BYTES {
+        fail refusal("File ${header.path} hoặc tổng dung lượng giải nén vượt quá giới hạn cho phép.")
+    }
+    .Some(part)
+}
+
+priv fn skip_entry(mut reader: ArchiveReader) needs { std.sys.Fs } fails { BackupError } {
+    while !(reader.next()? is .EntryEnd) {}
+}
+
+/// A manifest that can't be read is no reason to refuse the songs.
+priv fn read_manifest(mut reader: ArchiveReader) -> Option<std.json.Value>
+    needs { std.sys.Fs }
+    fails { BackupError }
+{
+    let bytes: Vec<u8> = []
+    loop {
+        match reader.next()? {
+            .Data { at, len } => bytes.push_bytes(reader.tar.buffer()[at..at + len]),
+            .EntryEnd => break,
+            .Entry(_) | .End | .NeedMore => {},
+        }
+    }
+    (try std.json.Value.parse(std.text.from_utf8_lossy(bytes))).ok()
+}
+
+priv fn stage_entry(mut reader: ArchiveReader, path: str) needs { std.sys.Fs } fails { BackupError } {
+    std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), path) ?? ".") catch { e => fail refusal_of(e) }
+    let file = std.sys.Fs.open(path, .CreateNew) catch { e => fail refusal_of(e) }
+    defer std.sys.close_quiet(move file)
+    loop {
+        match reader.next()? {
+            .Data { at, len } => std.sys.Fs.write_all(file, reader.tar.buffer()[at..at + len]) catch { e => fail refusal_of(e) },
+            .EntryEnd => break,
+            .Entry(_) | .End | .NeedMore => {},
+        }
+    }
+    // The old files are deleted after the swap, so the new ones must have reached the disk by then.
+    std.sys.Fs.sync(file, .Stable) catch { e => fail refusal_of(e) }
+}
+
+@derive(sql.Row)
+struct IncomingTrack { id: str, source_type: str, source_uri: str, file_path: Option<str> }
+
+/// Checks a database from outside and makes its tracks point at `songs` in the audio cache, and at
+/// nothing else on this computer.
+priv fn adopt_incoming_db(path: str, songs: Set<str>, audio_dir: str) needs { winsqlite.Lib } fails { BackupError } {
+    try {
+        provide { winsqlite.Open(path, winsqlite.OpenOptions { setup: "PRAGMA trusted_schema = OFF;" }) } {
+            let check = winsqlite.Sqlite.quick_check() catch { e => fail refusal("File cơ sở dữ liệu bị lỗi hỏng (${e.message})") }
+            if check.len() != 1 || check[0] != "ok" {
+                fail refusal("File cơ sở dữ liệu bị lỗi hỏng (quick_check: ${if check.is_empty() { "failed" } else { check[0] }})")
+            }
+            check_incoming_schema()?
+            point_tracks_at(songs, audio_dir)?
+            // The file is moved into place alone, so nothing may be left in a WAL beside it.
+            sql.Db.exec_script("PRAGMA journal_mode = DELETE;") catch { e => fail refusal_of(e) }
+        }
+    } catch {
+        winsqlite.Failure { message, .. } => fail refusal("File cơ sở dữ liệu bị lỗi hỏng ($message)"),
+        _ => ?,
+    }
+}
+
+priv fn check_incoming_schema() needs { sql.Db } fails { BackupError } {
+    let forbidden = sql.scalar<i64>("SELECT COUNT(*) FROM sqlite_master WHERE type IN ('trigger', 'view') OR UPPER(COALESCE(sql, '')) LIKE '%VIRTUAL%'", []) catch { e => fail refusal_of(e) }
+    if forbidden > 0 {
+        fail refusal("File cơ sở dữ liệu không hợp lệ: chứa trigger, view hoặc virtual table không được phép.")
+    }
+    let tables = sql.column<str>(sql"SELECT name FROM sqlite_master WHERE type = 'table'") catch { e => fail refusal_of(e) }
+    if !tables.contains("tracks") || !tables.contains("segments") {
+        fail refusal("File cơ sở dữ liệu không hợp lệ: thiếu cấu trúc bảng của Slice Player.")
+    }
+    check_ids("tracks", sql.column<str>(sql"SELECT id FROM tracks") catch { e => fail refusal_of(e) })?
+    check_ids("segments", sql.column<str>(sql"SELECT id FROM segments") catch { e => fail refusal_of(e) })?
+    if tables.contains("playlists") { check_ids("playlists", sql.column<str>(sql"SELECT id FROM playlists") catch { e => fail refusal_of(e) })? }
+    if tables.contains("playlist_items") { check_ids("playlist_items", sql.column<str>(sql"SELECT id FROM playlist_items") catch { e => fail refusal_of(e) })? }
+}
+
+/// Ids become file names.
+priv fn check_ids(table: str, ids: [str]) fails { BackupError } {
+    if std.slice.any(ids, { id => !media.is_safe_entity_id(id) }) {
+        fail refusal("File cơ sở dữ liệu không hợp lệ: phát hiện ID không an toàn trong bảng $table.")
+    }
+}
+
+priv fn point_tracks_at(songs: Set<str>, audio_dir: str) needs { sql.Db } fails { BackupError } {
+    let tracks = sql"SELECT id, COALESCE(source_type, 'local') AS source_type, COALESCE(source_uri, '') AS source_uri, file_path FROM tracks".query_as<IncomingTrack>() catch { e => fail refusal_of(e) }
+    let adopted: Vec<IncomingTrack> = []
+    for track in move tracks {
+        let had_path = track.file_path
+        track.file_path = song_path(had_path ?? "", songs, audio_dir)
+        if track.source_type != "youtube" {
+            track.source_uri = track.file_path.clone() ?? song_path(track.source_uri, songs, audio_dir) ?? ""
+        } else if !is_valid_youtube_url(track.source_uri) {
+            fail refusal("File cơ sở dữ liệu không hợp lệ: phát hiện YouTube URL không an toàn.")
+        }
+        adopted.push(move track)
+    }
+    save_adopted(adopted) catch { e => fail refusal_of(e) }
+}
+
+priv fn save_adopted(tracks: [IncomingTrack]) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { tx =>
+        for track in tracks {
+            let _ = tx.exec(sql"UPDATE tracks SET file_path = ${track.file_path}, source_uri = ${track.source_uri} WHERE id = ${track.id}")?
+        }
+    }?
+}
+
+/// Where the song that `path` names will be, if the archive holds one of that name.
+priv fn song_path(path: str, songs: Set<str>, audio_dir: str) -> Option<str> {
+    let name = media.get_cross_platform_basename(path)
+    if is_audio_name(name) && songs.contains(name) { .Some(path_in(audio_dir, name)) } else { .None }
+}

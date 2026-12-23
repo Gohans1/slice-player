@@ -1,0 +1,140 @@
+/// Which links are accepted, what yt-dlp's complaints mean and which thumbnail of a video to use.
+namespace ingest
+
+const MAX_VIDEO_ID_BYTES: u64 = 64
+
+/// Whether `url` is an http link to something on youtube.com or youtu.be.
+pub fn is_valid_youtube_url(url: str) -> bool {
+    let lower = std.text.ascii_lower_str(url)
+    let address = lower.strip_prefix("https://") ?? lower.strip_prefix("http://") ?? ""
+    let slash = address.find("/") catch { NotFound {} => return false }
+    if slash + 1 == address.len() || has_space_or_control(address) { return false }
+    let host = address[0..slash].clone()
+    let labels = host.split(".")
+    if std.slice.any(labels, { label => !is_plain_name(label) }) { return false }
+    std.slice.any(["youtube.com", "youtu.be"], { site => host == site || host.ends_with(".$site") })
+}
+
+priv fn has_space_or_control(text: str) -> bool {
+    for c in std.text.chars(text) {
+        if c <= 0x20 || (c >= 0x7f && c <= 0x9f) { return true }
+    }
+    false
+}
+
+/// One or more letters, digits, `_` and `-`.
+priv fn is_plain_name(text: str) -> bool {
+    !text.is_empty() && std.slice.all(std.bytes.of_str(text), { b => std.text.is_ascii_alnum(b) || b == '_' || b == '-' })
+}
+
+priv fn is_video_id(id: str) -> bool { id.len() <= MAX_VIDEO_ID_BYTES && is_plain_name(id) }
+
+/// What a playlist calls a video that can't be watched any more.
+priv fn is_unavailable_title(title: str) -> bool {
+    let lower = std.text.lower(title.trim())
+    match lower {
+        "[private video]" | "[deleted video]" | "[unavailable video]" | "[video riêng tư]" | "[video bị xóa]" => true,
+        _ => false,
+    }
+}
+
+priv fn contains_any(text: str, parts: [str]) -> bool { std.slice.any(parts, { part => text.contains(part) }) }
+
+/// yt-dlp failed for a reason that a fresh login or another client can fix.
+pub fn is_youtube_auth_error(stderr: str) -> bool {
+    let lower = std.text.lower(stderr)
+    if contains_any(lower, ["private video", "members-only", "confirm your age"]) { return false }
+    if contains_any(lower, [
+        "sign in to confirm you're not a bot", "sign in to confirm you’re not a bot", "sign in to confirm you are not a bot",
+        "sign in to view", "login required", "needs to be reloaded", "http error 403", "http error 401", "http error 429",
+    ]) { return true }
+    // Tools write "403: Forbidden" and "403 Forbidden", "po_token" and "PO Token".
+    let spaced = lower.replace(":", " ").replace("-", " ").replace("_", " ")
+    let words = std.text.join([word.clone() for word in std.text.split_whitespace(spaced)], " ")
+    if contains_any(words, ["403 forbidden", "401 unauthorized", "429 too many requests", "po token", "potoken", "proof of origin"]) { return true }
+    std.slice.any(lower.split("\n"), { line =>
+        line.contains("cookie") && contains_any(line, ["expired", "invalid", "corrupt", "failed", "error"])
+    })
+}
+
+pub fn is_youtube_format_or_sabr_error(stderr: str) -> bool {
+    contains_any(std.text.lower(stderr), ["requested format is not available", "forcing sabr streaming", "only images are available for download"])
+}
+
+/// yt-dlp ended well but left the video alone, because of its length, its size or a livestream.
+priv fn is_filtered_out(stderr: str) -> bool {
+    contains_any(std.text.lower(stderr), ["does not pass filter", "larger than max-filesize"])
+}
+
+/// The sizes YouTube names its thumbnails by, best first. A listed thumbnail belongs to the first
+/// one that it's named after or wide enough for.
+struct ThumbTier { name: str, min_width: f64, score: f64 }
+
+const THUMB_TIERS: [ThumbTier; 5] = [
+    ThumbTier { name: "maxresdefault", min_width: 1280.0, score: 1_000_000.0 },
+    ThumbTier { name: "hq720", min_width: std.f64.INFINITY, score: 800_000.0 },
+    ThumbTier { name: "sddefault", min_width: 640.0, score: 500_000.0 },
+    ThumbTier { name: "hqdefault", min_width: 480.0, score: 300_000.0 },
+    ThumbTier { name: "mqdefault", min_width: 320.0, score: 200_000.0 },
+]
+/// Below this, the thumbnail every video should have at a fixed address is the better bet.
+const MIN_LISTED_THUMB_SCORE: f64 = 200_000.0
+
+/// The best thumbnail of a video: yt-dlp's list ranked by quality, never a downscaled `sqp=` copy,
+/// else `default_thumbnail` or the `maxresdefault.jpg` every video should have.
+pub fn resolve_best_youtube_thumbnail(video_id: str, thumbnails: [std.json.Value], default_thumbnail: Option<str>) -> str {
+    let constructed = "https://i.ytimg.com/vi/$video_id/maxresdefault.jpg"
+    let best_url = ""
+    let best_score: f64 = -1.0
+    for thumbnail in thumbnails {
+        let url = text_field(thumbnail, "url")
+        let score = thumb_score(thumbnail, url)
+        if is_usable_thumb_url(url) && score > best_score {
+            best_url = url
+            best_score = score
+        }
+    }
+    if best_url.is_empty() {
+        return match default_thumbnail { .Some(url) if is_usable_thumb_url(url) => normalize_thumb_url(url), _ => constructed }
+    }
+    if best_score >= MIN_LISTED_THUMB_SCORE { normalize_thumb_url(best_url) } else { constructed }
+}
+
+priv fn thumb_score(thumbnail: std.json.Value, url: str) -> f64 {
+    let width = std.num.max(number_field(thumbnail, "width"), 0.0)
+    let height = std.num.max(number_field(thumbnail, "height"), 0.0)
+    let area = if width * height > 0.0 { width * height } else { width + height }
+    let id = text_field(thumbnail, "id")
+    let file = url_file_stem(url)
+    for tier in THUMB_TIERS {
+        if id == tier.name || file == tier.name || width >= tier.min_width { return tier.score + area }
+    }
+    std.num.max(number_field(thumbnail, "preference"), 0.0) * 10_000.0 + area
+}
+
+/// The lowercase name of the file a URL points to, without extension and query.
+priv fn url_file_stem(url: str) -> str {
+    let path = url[0..url.find("?") ?? url.len()]
+    let slash = path.rfind("/") catch { NotFound {} => return "" }
+    let name = std.text.ascii_lower_str(path[slash + 1..path.len()].clone())
+    name[0..name.rfind(".") ?? name.len()].clone()
+}
+
+priv fn is_usable_thumb_url(url: str) -> bool {
+    !url.contains("sqp=") && (url.starts_with("https://") || url.starts_with("http://") || url.starts_with("//"))
+}
+
+priv fn normalize_thumb_url(url: str) -> str { if url.starts_with("//") { "https:$url" } else { url.clone() } }
+
+/// The text under `key`, or "" if there is none.
+priv fn text_field(object: std.json.Value, key: str) -> str {
+    let .Some(value) = object.get_view(key) else { return "" }
+    value.as_str() ?? ""
+}
+
+/// The number under `key`, or 0 if there is none.
+priv fn number_field(object: std.json.Value, key: str) -> f64 {
+    let .Some(value) = object.get_view(key) else { return 0.0 }
+    let number = value.as_f64() ?? 0.0
+    if number.is_finite() { number } else { 0.0 }
+}

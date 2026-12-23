@@ -1,0 +1,157 @@
+namespace engine
+
+const PLAYLIST_NOT_FOUND: str = "Playlist không tồn tại"
+
+priv fn existing_playlist(id: str) -> api.Playlist needs { sql.Db } fails { engine_api.Error, sql.Error } {
+    let .Some(playlist) = store.get_playlist(id)? else { fail engine_api.Error.NotFound(PLAYLIST_NOT_FOUND) }
+    playlist
+}
+
+priv fn announce_items(playlist_id: str) needs { api.Events } {
+    api.Events.emit(.PlaylistItemsChanged { playlist_id: .Some(playlist_id.clone()) })
+}
+
+priv fn create_playlist(raw_name: str, raw_parent_id: Option<str>) -> api.Playlist
+    needs { sql.Db, api.Events, std.sys.Random }
+    fails { engine_api.Error, store.Error, sql.Error }
+{
+    let name = playlist_name(raw_name)?
+    let parent_id = without_blanks(raw_parent_id ?? "")
+    let playlist = store.create_playlist(name, .None, if parent_id.is_empty() { .None } else { .Some(parent_id) })?
+    api.Events.emit(.PlaylistCreated { playlist: playlist.clone() })
+    playlist
+}
+
+priv fn create_mix(raw_name: str, source_ids: [str]) -> api.Playlist
+    needs { sql.Db, api.Events, std.sys.Random }
+    fails { engine_api.Error, store.Error, sql.Error }
+{
+    let name = playlist_name(raw_name)?
+    let playlist = store.create_mix_playlist(name, source_ids)?
+    api.Events.emit(.PlaylistCreated { playlist: playlist.clone() })
+    playlist
+}
+
+priv fn set_mix_sources(id: str, source_ids: [str]) -> api.Playlist
+    needs { sql.Db, api.Events }
+    fails { engine_api.Error, store.Error, sql.Error }
+{
+    let updated = store.set_mix_sources(id, source_ids)?
+    let .Some(playlist) = updated else { fail engine_api.Error.NotFound(PLAYLIST_NOT_FOUND) }
+    announce_items(id)
+    playlist
+}
+
+priv fn rename_playlist(id: str, raw_name: str) -> api.Playlist
+    needs { sql.Db, api.Events }
+    fails { engine_api.Error, store.Error, sql.Error }
+{
+    let updated = store.update_playlist(id, playlist_name(raw_name)?)?
+    let .Some(playlist) = updated else { fail engine_api.Error.NotFound(PLAYLIST_NOT_FOUND) }
+    api.Events.emit(.PlaylistUpdated { playlist: playlist.clone() })
+    playlist
+}
+
+priv fn set_playlist_cover(id: str, track_id: Option<str>) -> api.Playlist
+    needs { sql.Db, api.Events }
+    fails { engine_api.Error, store.Error, sql.Error }
+{
+    let updated = store.set_playlist_cover(id, track_id)?
+    let .Some(playlist) = updated else { fail engine_api.Error.NotFound(PLAYLIST_NOT_FOUND) }
+    api.Events.emit(.PlaylistUpdated { playlist: playlist.clone() })
+    playlist
+}
+
+priv fn delete_playlist(id: str, keep_children: bool) needs { sql.Db, api.Events } fails { engine_api.Error, sql.Error } {
+    let child_ids = store.get_child_playlist_ids(id)?
+    if !store.delete_playlist(id, keep_children)? { fail engine_api.Error.NotFound(PLAYLIST_NOT_FOUND) }
+    api.Events.emit(.PlaylistDeleted { playlist_id: id.clone() })
+    for child_id in child_ids {
+        if !keep_children {
+            api.Events.emit(.PlaylistDeleted { playlist_id: child_id.clone() })
+        } else if store.get_playlist(child_id)? is .Some(playlist) {
+            api.Events.emit(.PlaylistUpdated { playlist })
+        }
+    }
+}
+
+priv fn add_playlist_item(playlist_id: str, item: api.BatchPlaylistItemInput) -> api.PlaylistItemWithDetails
+    needs { sql.Db, api.Events, std.sys.Random }
+    fails { engine_api.Error, store.Error, sql.Error }
+{
+    let track_id = without_blanks(item.track_id)
+    if track_id.is_empty() { fail .Invalid("track_id là bắt buộc") }
+    let playlist = existing_playlist(playlist_id)?
+    if store.get_track(track_id)? is .None { fail engine_api.Error.NotFound("Bài hát không tồn tại") }
+    let segment_id = without_blanks(item.segment_id ?? "")
+    if !segment_id.is_empty() {
+        let is_of_track = store.get_segment(segment_id)? is .Some(segment) && segment.track_id == track_id
+        if !is_of_track { fail .Invalid("Lát cắt không tồn tại hoặc không thuộc bài hát này") }
+    }
+    let added = store.add_playlist_item(playlist_id, track_id, if segment_id.is_empty() { .None } else { .Some(segment_id) })?
+    announce_items(playlist_id)
+    if playlist.parent_id is .Some(parent_id) { announce_items(parent_id) }
+    added
+}
+
+priv fn add_playlist_items(playlist_id: str, wanted: [api.BatchPlaylistItemInput]) -> api.ItemsAdded
+    needs { sql.Db, api.Events, std.sys.Random }
+    fails { engine_api.Error, store.Error, sql.Error }
+{
+    let playlist = existing_playlist(playlist_id)?
+    let items: Vec<api.BatchPlaylistItemInput> = []
+    for item in wanted {
+        let track_id = without_blanks(item.track_id)
+        let segment_id = without_blanks(item.segment_id ?? "")
+        if track_id.is_empty() { continue }
+        items.push(api.BatchPlaylistItemInput { track_id, segment_id: if segment_id.is_empty() { .None } else { .Some(segment_id) } })
+    }
+    check_batch(items.len())?
+    let added = store.add_playlist_items_batch(playlist_id, items)?
+    announce_items(playlist_id)
+    if playlist.parent_id is .Some(parent_id) { announce_items(parent_id) }
+    api.ItemsAdded { success: true, count: added.len(), items: added }
+}
+
+priv fn remove_playlist_item(playlist_id: str, item_id: str) needs { sql.Db, api.Events } fails { engine_api.Error, sql.Error } {
+    let child_ids = store.get_child_playlist_ids(playlist_id)?
+    if !store.remove_playlist_item(playlist_id, item_id)? { fail engine_api.Error.NotFound("Mục không tồn tại trong playlist") }
+    announce_items(playlist_id)
+    for child_id in child_ids { announce_items(child_id) }
+}
+
+priv fn remove_playlist_items(playlist_id: str, raw_item_ids: [str]) -> api.EntriesDeleted
+    needs { sql.Db, api.Events }
+    fails { engine_api.Error, sql.Error }
+{
+    let _ = existing_playlist(playlist_id)?
+    let item_ids = clean_ids(raw_item_ids)?
+    let child_ids = store.get_child_playlist_ids(playlist_id)?
+    let deleted_count = store.remove_playlist_items_batch(playlist_id, item_ids)?
+    announce_items(playlist_id)
+    for child_id in child_ids { announce_items(child_id) }
+    api.EntriesDeleted { deleted_count, success: true }
+}
+
+priv fn reorder_playlist(playlist_id: str, item_ids: [str]) needs { sql.Db, api.Events } fails { engine_api.Error, sql.Error } {
+    let _ = existing_playlist(playlist_id)?
+    check_batch(item_ids.len())?
+    let seen: Set<str> = Set.new()
+    for id in item_ids {
+        if !seen.insert(id.clone()) { fail .Invalid("itemIds không được chứa ID trùng lặp") }
+    }
+    if !store.reorder_playlist_items(playlist_id, item_ids)? { fail .Invalid("Không thể cập nhật thứ tự mục hoặc danh sách ID không hợp lệ") }
+    announce_items(playlist_id)
+}
+
+priv fn list_memberships(track_id: str, scope: engine_api.MembershipScope) -> Vec<api.PlaylistMembership>
+    needs { sql.Db }
+    fails { engine_api.Error, sql.Error }
+{
+    if track_id.is_empty() { fail .Invalid("track_id là bắt buộc") }
+    match scope {
+        .WholeTrack => store.get_playlist_memberships(track_id, .None, false)?,
+        .Segment(id) => store.get_playlist_memberships(track_id, .Some(id.clone()), false)?,
+        .Any => store.get_playlist_memberships(track_id, .None, true)?,
+    }
+}

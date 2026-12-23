@@ -1,0 +1,50 @@
+/// Keeps requests that change the library apart from a restore, which replaces it.
+namespace engine
+
+@derive(Copy)
+priv struct RunningChanges { count: u64, paused: bool }
+
+pub shareable service Changes {
+    /// Whether a request may change the library now. If so, `end` follows on every way out.
+    priv fn begin() -> bool
+    priv fn end()
+    priv fn pause()
+    priv fn resume()
+    priv fn is_any_running() -> bool
+}
+
+pub layer Changes.Memory: Changes {
+    let running: Shared<Mutex<RunningChanges>> = Shared.new_mutex(RunningChanges { count: 0, paused: false })
+
+    fn begin() -> bool {
+        running.with_mutex { running =>
+            if !running.paused { running.count += 1 }
+            !running.paused
+        }
+    }
+    fn end() { running.with_mutex { running => running.count -= 1 } }
+    fn pause() { running.with_mutex { running => running.paused = true } }
+    fn resume() { running.with_mutex { running => running.paused = false } }
+    fn is_any_running() -> bool { running.with_mutex { running => running.count > 0 } }
+}
+
+priv fn begin_change() needs { Changes, ingest.BackupLock } fails { engine_api.Error } {
+    if ingest.BackupLock.is_restoring() || !Changes.begin() { fail .Restoring }
+}
+
+/// What a restore has to stop besides the ingests.
+pub layer RequestsAndMeasuring: ingest.LibraryWriters needs { Changes, Loudness, std.sys.Clock } {
+    fn pause() {
+        Changes.pause()
+        Loudness.pause()
+    }
+    fn resume() {
+        Changes.resume()
+        Loudness.resume()
+    }
+    fn drain_requests() { while Changes.is_any_running() { std.sys.Clock.sleep(POLL) } }
+    fn drain_analysis() { while Loudness.is_measuring() { std.sys.Clock.sleep(POLL) } }
+}
+
+/// How often something that has to end soon is looked at.
+const POLL: std.time.Duration = std.time.Duration { ns: 10_000_000 }

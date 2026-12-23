@@ -1,0 +1,91 @@
+/// The role that decodes for one deck: it takes orders, fills the deck's ring and tells the engine.
+namespace audio_out
+
+/// This much is buffered before a song starts.
+priv const READY_MS: u64 = 30
+/// How long a feeder with a full ring rests; a fraction of what the ring holds.
+priv const FULL_WAIT_NS: u64 = 200_000_000
+
+@derive(Copy)
+priv enum Fed {
+    /// The engine wants no more of it.
+    Stopped
+    /// All of the song is in the ring.
+    Whole
+    Broken(playback.SongError)
+}
+
+priv fn feeder_run(m: Machine, slot: u64) needs { Win, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    while (try m.orders[slot].recv()).ok() is .Some(order) {
+        // A stop without a song can't come: the engine sends one per open.
+        if order is .Open { ticket, path, start, rate } {
+            feed(m, slot, ticket, path, start, rate)
+            drive(m, .Decoder(.Idle { slot, ticket }))
+        }
+    }
+}
+
+/// Decodes one song until the engine says stop.
+priv fn feed(m: Machine, slot: u64, ticket: u64, path: str, start: f64, rate: u32) needs { Win, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    ring_reset(m.gear.rings[slot])
+    let fed: Fed = match move (try song_open(path, start - LEAD_SECONDS, m.gear.ffmpeg)) {
+        .Ok(song) => pour(m, slot, ticket, move song, rate),
+        .Err(error) => .Broken(error),
+    }
+    match fed {
+        .Stopped => return,
+        .Whole => (),
+        // Told before the ring is finished, so the engine knows why when the deck runs dry.
+        .Broken(error) => drive(m, .Decoder(.Failed { slot, ticket, error })),
+    }
+    ring_finish(m.gear.rings[slot])
+    // All that can still come is the stop, or the end of everything.
+    let _ = m.orders[slot].recv() catch { std.sync.ChannelClosed => Order.Stop }
+}
+
+/// Whether a stop came within `wait_ns`. A closed channel stops everything.
+priv fn is_stopped(m: Machine, slot: u64, wait_ns: u64) -> bool {
+    match m.orders[slot].recv_timeout(wait_ns) {
+        .Err(.Timeout) => false,
+        _ => true,
+    }
+}
+
+priv fn pour(m: Machine, slot: u64, ticket: u64, move song: Song, rate: u32) -> Fed needs { Win, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let ready = rate.to_u64() * READY_MS / 1000
+    let converter: Option<Converter> = .None
+    let pcm: Vec<f32> = []
+    let stereo: Vec<f32> = []
+    let is_ready = false
+    let fed: Option<Fed> = .None
+    while fed is .None {
+        pcm.clear()
+        stereo.clear()
+        let (next, read) = song_read(move song, mut pcm)
+        song = move next
+        if song.place is .Some(place) {
+            let c = std.mem.take(mut converter) ?? converter_new(place.rate, rate)
+            converter_push(mut c, pcm, place.channels, mut stereo)
+            if read is .Ok(.End) { converter_finish(mut c, mut stereo) }
+            converter = .Some(move c)
+        }
+        let at = 0u64
+        while at < stereo.len() && fed is .None {
+            at += ring_write(m.gear.rings[slot], stereo[at..]) * 2
+            if !is_ready && ring_buffered(m.gear.rings[slot]) >= ready {
+                is_ready = true
+                drive(m, .Decoder(.Ready { slot, ticket }))
+            }
+            if at < stereo.len() && is_stopped(m, slot, FULL_WAIT_NS) { fed = .Some(.Stopped) }
+        }
+        if fed is .None {
+            if is_stopped(m, slot, 0) { fed = .Some(.Stopped) }
+            else if read is .Err(error) { fed = .Some(.Broken(error)) }
+            else if read is .Ok(.End) { fed = .Some(.Whole) }
+        }
+    }
+    // A song too short to fill that much starts with what there is.
+    if !is_ready && fed is .Some(.Whole) { drive(m, .Decoder(.Ready { slot, ticket })) }
+    song_close(move song)
+    fed ?? .Stopped
+}

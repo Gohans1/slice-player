@@ -1,0 +1,61 @@
+namespace ingest
+
+@timeout(ms: 600_000)
+test "failed downloads are queued again, all of them or the ones asked for" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}), media.WaveformJobs.Memory, Announcements, SilentLog } {
+        store.migrate()?
+        let temp = std.test.TempDir.with_prefix("ingest")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Ingest.Memory(config_in(temp.path(), "yt-dlp")) } {
+            for id in ["yt_1", "yt_2", "yt_3"] { add_track(id, .Youtube, "https://www.youtube.com/watch?v=$id", .Error, .None)? }
+            add_track("yt_evil", .Youtube, "https://evil.example/x", .Error, .None)?
+
+            assert requeue_error_tracks(.Some([]))? == 0
+            assert requeue_error_tracks(.Some(["yt_2", "unknown"]))? == 1
+            assert download_queue_order() == ["yt_2"]
+            assert status_of("yt_1") == .Some(.Error)
+            let track = store.get_track("yt_2")?.get()?
+            assert track.status == .Queued
+            assert track.error_message == .None
+
+            Ingest.pause()
+            assert requeue_error_tracks(.None)? == 0
+            Ingest.resume()
+            assert requeue_error_tracks(.None)? == 2
+            assert download_queue_order() == ["yt_2", "yt_1", "yt_3"]
+            assert store.get_track("yt_evil")?.get()?.error_message == .Some(INVALID_LINK_MESSAGE)
+
+            abort()
+            assert !is_busy()
+            assert download_queue_order().is_empty()
+        }
+    }
+}
+
+priv fn retry_and_wait(present: str, missing: str) -> u64
+    needs { Ingest, api.Events, sql.Db, std.sys.Clock, std.sys.Stdio }
+    fails { sql.Error, ExtractionError }
+{
+    defer Ingest.stop_workers()
+    let count = requeue_error_tracks(.None)?
+    wait_until({ => status_of(present) == .Some(.Ready) && status_of(missing) == .Some(.Error) })?
+    count
+}
+
+@timeout(ms: 600_000)
+test "failed local files are read again, and one that is gone fails again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, winsqlite.Lib, winsqlite.Open(":memory:", .{}), media.WaveformJobs.Memory, Announcements, SilentLog } {
+        store.migrate()?
+        let temp = std.test.TempDir.with_prefix("ingest")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Ingest.Memory(config_in(temp.path(), "yt-dlp")) } {
+            let path = path_in(temp.path(), "song.wav")
+            tone(path, 1)?
+            add_track(local_track_id(path), .Local, path, .Error, .None)?
+            add_track("loc_missing", .Local, path_in(temp.path(), "gone.wav"), .Error, .None)?
+            let (_, count) = all { run_retry_worker(), retry_and_wait(local_track_id(path), "loc_missing")? }
+            assert count == 2
+            assert (store.get_track("loc_missing")?.get()?.error_message ?? "").contains("không tồn tại")
+        }
+    }
+}

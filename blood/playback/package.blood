@@ -1,0 +1,4 @@
+/// What a music player is asked and what it answers, and the rules every player follows: levels, fades
+/// and the places in a slice. Plain data and maths, so the shared interface can drive a native player
+/// or a browser's through the same values.
+Package { name: "playback" }

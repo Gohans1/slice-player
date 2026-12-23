@@ -1,0 +1,78 @@
+namespace ingest
+
+priv fn upload(name: str, content: [u8], max_bytes: u64 = MAX_UPLOAD_BYTES) -> api.IngestResult
+    needs { Ingest, Log, api.Events, sql.Db, media.WaveformJobs, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { UploadError }
+{
+    let sink = begin_upload(name, max_bytes)?
+    let middle = content.len() / 2
+    for part in [content[0..middle], content[middle..content.len()]] {
+        if (try sink.write(part)) is .Err(e) {
+            sink.discard()
+            fail e
+        }
+    }
+    ingest_spooled_upload(sink.finish()?)
+}
+
+@timeout(ms: 600_000)
+test "the same song uploaded twice is one file and one track, named without the browser's folders" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}), media.WaveformJobs.Memory, Announcements, SilentLog } {
+        store.migrate()?
+        let temp = std.test.TempDir.with_prefix("ingest")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Ingest.Memory(config_in(temp.path(), "yt-dlp")) } {
+            let path = path_in(temp.path(), "song.wav")
+            tone(path, 1)?
+            let content = std.sys.Fs.read(path)?
+            let first = upload("..\\..\\Nhạc/Bài một.WAV", content)?
+            let second = upload("copy.wav", content)?
+            let track = (first.tracks ?? [])[0]
+            assert track.title == "Bài một"
+            assert (second.tracks ?? [])[0].id == track.id
+            assert store.list_tracks()?.len() == 1
+            assert names_in(Ingest.config().paths.audio_dir) == ["loc_${short_md5(content)}.wav"]
+            assert std.sys.Fs.read(track.file_path ?? "")? == content
+            assert !is_busy()
+        }
+    }
+}
+
+@timeout(ms: 600_000)
+test "of an uploaded video only its audio stays" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}), media.WaveformJobs.Memory, Announcements, SilentLog } {
+        store.migrate()?
+        let temp = std.test.TempDir.with_prefix("ingest")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Ingest.Memory(config_in(temp.path(), "yt-dlp")) } {
+            let path = path_in(temp.path(), "clip.mp4")
+            ffmpeg(["-f", "lavfi", "-i", "color=c=blue:s=64x64:d=1", "-f", "lavfi", "-i", "sine=f=330:d=1", "-shortest", "-c:a", "aac", path.clone()])?
+            let content = std.sys.Fs.read(path)?
+            let track = (upload("Clip.mp4", content)?.tracks ?? [])[0]
+            assert track.title == "Clip"
+            assert names_in(Ingest.config().paths.audio_dir) == ["loc_${short_md5(content)}.m4a"]
+        }
+    }
+}
+
+@timeout(ms: 600_000)
+test "refused uploads leave nothing behind" {
+    provide { std.sys.Host, winsqlite.Lib, winsqlite.Open(":memory:", .{}), media.WaveformJobs.Memory, Announcements, SilentLog } {
+        store.migrate()?
+        let temp = std.test.TempDir.with_prefix("ingest")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Ingest.Memory(config_in(temp.path(), "yt-dlp")) } {
+            assert (try upload("notes.txt", b"text")) is .Err(UploadError { message: "Định dạng .txt không được hỗ trợ. Chỉ chấp nhận: .m4a, .mp3, .opus, .webm, .ogg, .flac, .wav, .aac, .mp4" })
+            assert (try upload("noextension", b"text")) is .Err(_)
+            assert (try upload("empty.mp3", b"")) is .Err(UploadError { message: "File tải lên bị rỗng" })
+            assert !upload("noise.mp3", b"this is not audio")?.success
+
+            assert (try upload("big.mp3", b"12345", 4)) is .Err(UploadError { message: "File vượt quá dung lượng tối đa 0MB (0.0MB)" })
+            begin_upload("left.mp3", 4)?.discard()
+
+            assert names_in(Ingest.config().paths.audio_dir).is_empty()
+            assert store.list_tracks()?.is_empty()
+            assert !is_busy()
+        }
+    }
+}

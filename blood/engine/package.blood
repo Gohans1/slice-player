@@ -1,0 +1,45 @@
+/// Carries out every request of the interface (`run`), and does the work behind it: downloads,
+/// loudness measuring, the log and the settings. Both programs, the native one and the web server,
+/// run this same engine.
+///
+/// A program starts and ends it in this order:
+///
+/// ```blood
+/// let folder = engine.DataFolder.open("./data")?     // refuses a second program
+/// defer folder.close()
+/// provide {
+///     std.sys.Host, std.tasks.PoolTasks, winsqlite.Lib, media.FileAttributes,
+///     MyEvents,                                       // the program's own `api.Events`
+///     winsqlite.Open(folder.paths.db_path, .{}),
+///     ingest.Ingest.Memory(ingest.IngestConfig { paths: folder.paths }),
+///     engine.Settings.File(folder.settings_path),
+///     engine.Parts,
+/// } {
+///     engine.start()?
+///     scope {
+///         let workers = fork { engine.run_workers() }
+///         /* the window, or the server, until the user leaves */
+///         engine.stop()                               // ends the workers, and closes the database
+///         std.tasks.Task.join_ok(move workers)
+///     }
+/// }
+/// ```
+///
+/// `sql.Db` isn't shareable, so threads that call `run` are forked by name like this, or by an
+/// `all` of calls: `std.tasks.for_n_unordered` and other closures are refused.
+Package {
+    name: "engine"
+    caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "api" },
+        Dep { name: "engine_api" },
+        Dep { name: "ingest", allow_ffi: true, caps: [.Clock, .Fs, .Process, .Random, .Stdio] },
+        Dep { name: "media", allow_ffi: true, caps: [.Clock, .Fs, .Process, .Stdio] },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+        Dep { name: "store", allow_ffi: true, caps: [.Clock, .Fs, .Random] },
+        Dep { name: "winsqlite", allow_ffi: true, caps: [.Clock] },
+    ]
+    // No symbols of its own: this is what lets the tests provide `winsqlite.Lib`.
+    ffi: Ffi { symbols: [] }
+}

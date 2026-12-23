@@ -1,0 +1,81 @@
+namespace engine
+
+test "a new segment is rounded, ends with its track and gets the defaults for what can't be used" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Program, winsqlite.Open(":memory:", .{}), ingest.Ingest.Memory(ingest.IngestConfig { paths: ingest.LibraryPaths.of(temp.path(), "") }), Settings.File(path_in(temp.path(), "settings.json")) } {
+            fill_library(1)?
+
+            let segment = segment_of(.CreateSegment {
+                track_id: "t1", name: " Intro ", start_time: 10.004, end_time: 100.3, color: .Some("red"), sort_order: .Some(-1),
+            })?
+
+            assert segment.name == "Intro"
+            assert segment.start_time == 10.0
+            assert segment.end_time == 100.0
+            assert segment.color == api.DEFAULT_SEGMENT_COLOR
+            assert segment.sort_order == 0
+            assert Announced.announced() == ["track updated t1"]
+        }
+    }
+}
+
+test "a segment has to lie within a ready track and last half a second" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Program, winsqlite.Open(":memory:", .{}), ingest.Ingest.Memory(ingest.IngestConfig { paths: ingest.LibraryPaths.of(temp.path(), "") }), Settings.File(path_in(temp.path(), "settings.json")) } {
+            fill_library(1)?
+            let _ = store.create_track(api.NewTrack {
+                id: "loading", source_type: .Youtube, source_uri: "https://youtu.be/x", title: "x", duration: 100.0, status: .Downloading,
+            })?
+
+            let spans: Vec<(f64, f64)> = [(-1.0, 5.0), (10.0, 10.49), (20.0, 10.0), (10.0, 100.51), (100.0, 100.5)]
+            for (start, end) in spans {
+                assert refusal(.CreateSegment { track_id: "t1", name: "x", start_time: start, end_time: end })
+                    == .Some(.Invalid("Invalid segment time boundaries (min 0.5s, must be within track duration)"))
+            }
+            assert refusal(.CreateSegment { track_id: "t1", name: "x", start_time: 0.0, end_time: 0.0 / 0.0 })
+                == .Some(.Invalid("Missing or invalid start_time / end_time"))
+            assert refusal(.CreateSegment { track_id: "loading", name: "x", start_time: 1.0, end_time: 5.0 })
+                == .Some(.Invalid("Track is not ready for slicing"))
+            assert refusal(.CreateSegment { track_id: "t1", name: "\t", start_time: 1.0, end_time: 5.0 })
+                == .Some(.Invalid("Tên đoạn không được để trống"))
+            assert Announced.announced().is_empty()
+        }
+    }
+}
+
+test "changing and deleting segments reaches every playlist that shows them" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("engine")?
+        defer std.test.TempDir.close_quiet(move temp)
+        provide { Program, winsqlite.Open(":memory:", .{}), ingest.Ingest.Memory(ingest.IngestConfig { paths: ingest.LibraryPaths.of(temp.path(), "") }), Settings.File(path_in(temp.path(), "settings.json")) } {
+            fill_library(1)?
+            let first = segment_of(.CreateSegment { track_id: "t1", name: "Intro", start_time: 10.0, end_time: 30.0 })?.id
+            let second = segment_of(.CreateSegment { track_id: "t1", name: "Outro", start_time: 80.0, end_time: 90.0 })?.id
+            let source = playlist_of(.CreatePlaylist { name: "Source" })?.id
+            let other = playlist_of(.CreatePlaylist { name: "Other" })?.id
+            let mix = playlist_of(.CreateMix { name: "Mix", source_ids: [source.clone(), other] })?.id
+            let _ = add_item(source, "t1", .Some(first.clone()))?
+            let _ = Announced.announced()
+
+            let changed = segment_of(.UpdateSegment { id: first.clone(), updates: api.SegmentUpdates { name: .Some(" "), start_time: .Some(20.0) } })?
+            assert changed.name == "Intro"
+            assert changed.start_time == 20.0
+            assert changed.end_time == 30.0
+            assert Announced.announced() == ["segment updated t1/$first", "track updated t1"]
+
+            assert run(.DeleteSegment(first.clone()))? is .Done
+            let news = Announced.announced()
+            assert news[0..2] == ["segment deleted t1/$first", "track updated t1"]
+            assert news.contains("items changed $source")
+            assert news.contains("items changed $mix")
+
+            let .EntriesDeleted(result) = run(.DeleteSegments([second, first]))? else { fail Unexpected { what: "no count" } }
+            assert result.deleted_count == 1
+            assert Announced.announced() == ["selection deleted 2/1", "track updated t1", "items changed anywhere"]
+        }
+    }
+}

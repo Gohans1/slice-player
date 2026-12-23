@@ -1,0 +1,76 @@
+/// The log the user can read in the app: the latest entries, without private paths.
+namespace engine
+
+const DEFAULT_LOG_LIMIT: u64 = 100
+const MAX_MESSAGE_CHARS: u64 = 2000
+const MAX_DETAIL_CHARS: u64 = 5000
+const MAX_DETAIL_ITEMS: u64 = 20
+const MAX_DETAIL_KEYS: u64 = 30
+const MAX_DETAIL_DEPTH: u64 = 4
+
+pub shareable service Logs {
+    /// The latest `limit` entries, oldest first.
+    priv fn recent(limit: u64) -> Vec<api.LogEntry>
+    priv fn clear()
+}
+
+priv struct LogState { entries: Vec<api.LogEntry>, last_number: u64 }
+
+pub layer LogBuffer: ingest.Log, Logs needs { api.Events, std.sys.Clock, std.sys.Fs } {
+    let state: Shared<Mutex<LogState>> = Shared.new_mutex(LogState { entries: [], last_number: 0 })
+
+    fn add(level: api.LogLevel, category: api.LogCategory, message: str, details: Option<std.json.Value>) {
+        let timestamp = std.sys.Clock.wall().ns / 1_000_000
+        let clean_message = shorten(ingest.sanitize_internal_paths(message), MAX_MESSAGE_CHARS)
+        let clean_details: Option<std.json.Value> = match details { .Some(value) => .Some(presentable_details(value, 0)), .None => .None }
+        let entry = state.with_mutex { log =>
+            log.last_number += 1
+            let id = "srv_${timestamp}_"
+            std.text.push_u64_pad_start(mut id, log.last_number, 8, std.text.Char('0'))
+            let entry = api.LogEntry {
+                id,
+                timestamp,
+                level,
+                category,
+                message: clean_message,
+                details: clean_details,
+            }
+            if log.entries.len() == engine_api.MAX_LOGS { let _ = (try log.entries.remove(0)).ok() }
+            log.entries.push(entry.clone())
+            entry
+        }
+        api.Events.emit(.AppLog { entry })
+    }
+    fn recent(limit: u64) -> Vec<api.LogEntry> {
+        state.with_mutex { log =>
+            let from = log.entries.len().saturating_sub(limit)
+            [log.entries[i].clone() for i in from..log.entries.len()]
+        }
+    }
+    fn clear() { state.with_mutex { log => log.entries.clear() } }
+}
+
+priv fn shorten(text: str, max_chars: u64) -> str {
+    let head = first_chars(text, max_chars)
+    if head.len() == text.len() { head } else { "$head... [truncated]" }
+}
+
+/// `details` cut to a size worth showing, with sorted keys and without private paths.
+priv fn presentable_details(details: std.json.Value, depth: u64) -> std.json.Value needs { std.sys.Fs } {
+    if depth > MAX_DETAIL_DEPTH { return .Str("[Truncated]") }
+    match details {
+        .Str(text) => .Str(shorten(ingest.sanitize_internal_paths(text), MAX_DETAIL_CHARS)),
+        .List { items } => {
+            let kept: buf<std.json.Value> = std.buf.new()
+            for i in 0..std.num.min(items.len(), MAX_DETAIL_ITEMS) { kept.push(presentable_details(items.get(i), depth + 1)) }
+            .List { items: kept }
+        }
+        .Object { .. } => {
+            let .Object { keys, values } = api.sorted_keys(details) else { return .Null }
+            let kept = std.json.object()
+            for i in 0..std.num.min(keys.len(), MAX_DETAIL_KEYS) { kept.push(keys.get(i), presentable_details(values.get(i), depth + 1)) }
+            kept.finish()
+        }
+        _ => details.clone(),
+    }
+}

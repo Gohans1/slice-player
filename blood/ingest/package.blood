@@ -1,0 +1,20 @@
+/// Getting songs into the library: YouTube links through yt-dlp, local files and folders, uploads,
+/// and whole libraries from a backup.
+///
+/// The database is Windows' own SQLite, so whoever depends on `ingest` declares `allow_ffi: true` for
+/// `store` and `winsqlite` too, and provides `winsqlite.Lib` and `winsqlite.Open`.
+Package {
+    name: "ingest"
+    caps: [.Clock, .Fs, .Process, .Random, .Stdio]
+    test_caps: [.Env, .Scheduler]
+    deps: [
+        Dep { name: "api" },
+        Dep { name: "media", allow_ffi: true, caps: [.Clock, .Fs, .Process, .Stdio] },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+        Dep { name: "store", allow_ffi: true, caps: [.Clock, .Fs, .Random] },
+        Dep { name: "tar", source: .Blood },
+        Dep { name: "winsqlite", allow_ffi: true, caps: [.Clock] },
+    ]
+    // No symbols of its own: this is what lets the tests provide `winsqlite.Lib`.
+    ffi: Ffi { symbols: [] }
+}
