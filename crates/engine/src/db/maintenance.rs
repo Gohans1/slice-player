@@ -178,6 +178,11 @@ pub fn purge_tracks_cache_files_batch(
     }
 }
 
+fn text_column(conn: &Connection, sql: &str) -> rusqlite::Result<Vec<String>> {
+    conn.prepare(sql)?.query_map([], |row| row.get(0))?.collect()
+}
+
+/// A library that can't be read or has no tracks proves nothing about the cached files, so they all stay.
 pub fn sweep_startup_orphan_cache(
     conn: &mut Connection,
     audio_cache_dir: &Path,
@@ -185,17 +190,20 @@ pub fn sweep_startup_orphan_cache(
 ) {
     let _ = heal_track_file_paths_in_conn(conn, audio_cache_dir);
 
-    if audio_cache_dir.exists() {
-        let rows: Vec<String> = conn
-            .prepare("SELECT file_path FROM tracks WHERE file_path IS NOT NULL")
-            .ok()
-            .and_then(|mut s| {
-                s.query_map([], |r| r.get::<_, String>(0))
-                    .ok()
-                    .map(|it| it.flatten().collect())
-            })
-            .unwrap_or_default();
+    let library = text_column(conn, "SELECT id FROM tracks").and_then(|ids| {
+        let file_paths = text_column(conn, "SELECT file_path FROM tracks WHERE file_path IS NOT NULL")?;
+        Ok((ids, file_paths))
+    });
+    let (track_ids, file_paths) = match library {
+        Ok((ids, _)) if ids.is_empty() => return,
+        Ok(library) => library,
+        Err(err) => {
+            eprintln!("[Cache] Could not read the library, skipping the startup sweep: {err}");
+            return;
+        }
+    };
 
+    if audio_cache_dir.exists() {
         let norm = |p: &Path| -> String {
             let abs = resolve_abs_path(p).to_string_lossy().to_string();
             if cfg!(target_os = "windows") {
@@ -205,8 +213,8 @@ pub fn sweep_startup_orphan_cache(
             }
         };
 
-        let valid_paths: HashSet<String> = rows.iter().map(|p| norm(Path::new(p))).collect();
-        let valid_basenames: HashSet<String> = rows
+        let valid_paths: HashSet<String> = file_paths.iter().map(|p| norm(Path::new(p))).collect();
+        let valid_basenames: HashSet<String> = file_paths
             .iter()
             .map(|p| get_cross_platform_basename(p).to_lowercase())
             .collect();
@@ -228,15 +236,7 @@ pub fn sweep_startup_orphan_cache(
     }
 
     if thumb_cache_dir.exists() {
-        let valid_track_ids: HashSet<String> = conn
-            .prepare("SELECT id FROM tracks")
-            .ok()
-            .and_then(|mut s| {
-                s.query_map([], |r| r.get::<_, String>(0))
-                    .ok()
-                    .map(|it| it.flatten().collect())
-            })
-            .unwrap_or_default();
+        let valid_track_ids: HashSet<String> = track_ids.into_iter().collect();
 
         if let Ok(entries) = fs::read_dir(thumb_cache_dir) {
             for entry in entries.flatten() {

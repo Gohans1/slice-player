@@ -1,9 +1,11 @@
+use slice_engine::db::maintenance::sweep_startup_orphan_cache;
 use slice_engine::db::{get_cross_platform_basename, validate_volume, Db, LIBRARY_DB_PATH};
 use slice_engine::events::EventBus;
 use slice_engine::models::{
     BatchPlaylistItemInput, NewSegment, NewTrack, SegmentUpdates, TrackUpdates,
 };
 use std::fs;
+use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 fn open_test_db() -> (TempDir, Db) {
@@ -601,4 +603,58 @@ fn recover_incomplete_ingests_marks_queued_and_downloading_as_error_without_dele
     let emitted = updated_ids.lock().unwrap().clone();
     assert!(emitted.contains(&"yt_queued1".to_string()));
     assert!(emitted.contains(&"yt_dl1".to_string()));
+}
+
+fn write_cached_files(root: &Path) -> (PathBuf, PathBuf) {
+    let (audio, thumbs) = (root.join("audio"), root.join("thumbs"));
+    fs::create_dir_all(&audio).unwrap();
+    fs::create_dir_all(&thumbs).unwrap();
+    fs::write(audio.join("song.m4a"), "audio").unwrap();
+    fs::write(thumbs.join("song.jpg"), "art").unwrap();
+    (audio, thumbs)
+}
+
+#[test]
+fn startup_sweep_deletes_only_files_no_track_uses() {
+    let (tmp, db) = open_test_db();
+    let (audio, thumbs) = write_cached_files(tmp.path());
+    fs::write(audio.join("gone.m4a"), "audio").unwrap();
+    fs::write(thumbs.join("gone.jpg"), "art").unwrap();
+    db.create_track(&NewTrack {
+        id: "song".into(),
+        source_type: "youtube".into(),
+        source_uri: "https://youtube.com/watch?v=song".into(),
+        title: "Song".into(),
+        duration: 60.0,
+        file_path: Some(audio.join("song.m4a").to_string_lossy().into()),
+        status: Some("ready".into()),
+        ..Default::default()
+    })
+    .unwrap();
+
+    db.with_conn(|conn| sweep_startup_orphan_cache(conn, &audio, &thumbs));
+
+    assert!(audio.join("song.m4a").exists() && thumbs.join("song.jpg").exists());
+    assert!(!audio.join("gone.m4a").exists() && !thumbs.join("gone.jpg").exists());
+}
+
+#[test]
+fn startup_sweep_keeps_every_file_when_the_library_cannot_be_read() {
+    let tmp = TempDir::new().unwrap();
+    let (audio, thumbs) = write_cached_files(tmp.path());
+    let mut unreadable = rusqlite::Connection::open_in_memory().unwrap();
+
+    sweep_startup_orphan_cache(&mut unreadable, &audio, &thumbs);
+
+    assert!(audio.join("song.m4a").exists() && thumbs.join("song.jpg").exists());
+}
+
+#[test]
+fn startup_sweep_keeps_every_file_when_the_library_is_empty() {
+    let (tmp, db) = open_test_db();
+    let (audio, thumbs) = write_cached_files(tmp.path());
+
+    db.with_conn(|conn| sweep_startup_orphan_cache(conn, &audio, &thumbs));
+
+    assert!(audio.join("song.m4a").exists() && thumbs.join("song.jpg").exists());
 }
