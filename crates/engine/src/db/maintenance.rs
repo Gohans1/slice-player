@@ -182,13 +182,28 @@ fn text_column(conn: &Connection, sql: &str) -> rusqlite::Result<Vec<String>> {
     conn.prepare(sql)?.query_map([], |row| row.get(0))?.collect()
 }
 
-/// A library that can't be read or has no tracks proves nothing about the cached files, so they all stay.
+/// A restore cut off halfway leaves the originals it moved aside in `.slice-restore-*` folders
+fn has_unfinished_restore(dir: &Path) -> bool {
+    read_audio_dir_file_names(dir)
+        .iter()
+        .filter(|name| name.starts_with(".slice-restore-"))
+        .any(|name| read_audio_dir_file_names(&dir.join(name)).iter().any(|file| file.ends_with(".previous")))
+}
+
+/// A library that can't be read, has no tracks or was half restored proves nothing about the
+/// cached files, so they all stay.
 pub fn sweep_startup_orphan_cache(
     conn: &mut Connection,
     audio_cache_dir: &Path,
     thumb_cache_dir: &Path,
 ) {
     let _ = heal_track_file_paths_in_conn(conn, audio_cache_dir);
+
+    let db_dir = conn.path().and_then(|path| Path::new(path).parent()).map(Path::to_path_buf);
+    if [Some(audio_cache_dir), Some(thumb_cache_dir), db_dir.as_deref()].into_iter().flatten().any(has_unfinished_restore) {
+        eprintln!("[Cache] A restore was cut off, its .slice-restore-* folders hold the old files. Skipping the startup sweep.");
+        return;
+    }
 
     let library = text_column(conn, "SELECT id FROM tracks").and_then(|ids| {
         let file_paths = text_column(conn, "SELECT file_path FROM tracks WHERE file_path IS NOT NULL")?;

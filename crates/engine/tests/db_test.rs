@@ -658,3 +658,25 @@ fn startup_sweep_keeps_every_file_when_the_library_is_empty() {
 
     assert!(audio.join("song.m4a").exists() && thumbs.join("song.jpg").exists());
 }
+
+#[test]
+fn startup_sweep_keeps_every_file_after_a_restore_was_cut_off() {
+    let (tmp, db) = open_test_db();
+    let (audio, thumbs) = write_cached_files(tmp.path());
+    let staging = tmp.path().join(".slice-restore-abc");
+    fs::create_dir_all(&staging).unwrap();
+    fs::write(staging.join("0.previous"), "old library").unwrap();
+    db.create_track(&NewTrack {
+        id: "added_after_the_crash".into(),
+        source_type: "youtube".into(),
+        source_uri: "https://youtube.com/watch?v=new".into(),
+        title: "New".into(),
+        duration: 60.0,
+        ..Default::default()
+    })
+    .unwrap();
+
+    db.with_conn(|conn| sweep_startup_orphan_cache(conn, &audio, &thumbs));
+
+    assert!(audio.join("song.m4a").exists() && thumbs.join("song.jpg").exists());
+}
