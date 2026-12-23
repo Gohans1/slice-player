@@ -51,6 +51,7 @@ impl Sandbox {
             dist_dir: root.join("dist"),
             is_production: false,
             is_test: true,
+            remote_host: None,
         };
         let events = EventBus::new();
         let state = AppState::new(config, db, events);
@@ -105,6 +106,29 @@ fn write_tar_gz(path: &Path, entries: &[(&str, &[u8])]) {
 // ============================================================================
 // Security Controls & Boundary Enforcement (`src/server/security.test.ts`)
 // ============================================================================
+
+async fn status_for(state: &AppState, host: &str, origin: &str) -> StatusCode {
+    let request = Request::get("/api/tracks").header("host", host).header("origin", origin).body(Body::empty()).unwrap();
+    build_router(state.clone()).oneshot(request).await.unwrap().status()
+}
+
+#[tokio::test]
+async fn only_the_configured_remote_host_is_let_in_besides_this_computer() {
+    let mut sb = Sandbox::new();
+    assert_eq!(status_for(&sb.state, "pc.example.ts.net:8507", "https://pc.example.ts.net:8507").await, StatusCode::FORBIDDEN);
+
+    sb.state.config.remote_host = Some("pc.example.ts.net:8507".into());
+    assert_eq!(status_for(&sb.state, "pc.example.ts.net:8507", "https://pc.example.ts.net:8507").await, StatusCode::OK);
+    assert_eq!(status_for(&sb.state, "127.0.0.1:3000", "http://127.0.0.1:3000").await, StatusCode::OK);
+    for (host, origin) in [
+        ("evil.example", "https://pc.example.ts.net:8507"),
+        ("pc.example.ts.net:9999", "https://pc.example.ts.net:8507"),
+        ("pc.example.ts.net:8507", "https://evil.example"),
+        ("pc.example.ts.net:8507", "http://pc.example.ts.net:8507"),
+    ] {
+        assert_eq!(status_for(&sb.state, host, origin).await, StatusCode::FORBIDDEN, "{host} {origin}");
+    }
+}
 
 #[tokio::test]
 async fn excludes_cookies_txt_from_exported_archive_by_default_to_prevent_session_credential_leaks() {

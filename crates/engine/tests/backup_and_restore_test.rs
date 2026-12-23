@@ -53,6 +53,7 @@ impl Sandbox {
             dist_dir: root.join("dist"),
             is_production: false,
             is_test: true,
+            remote_host: None,
         };
         let events = EventBus::new();
         let state = AppState::new(config, db, events);

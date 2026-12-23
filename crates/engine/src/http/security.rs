@@ -167,9 +167,12 @@ pub fn parse_host_header(raw_host: &str) -> (String, String) {
     (host, port)
 }
 
-pub fn is_allowed_host(raw_host: &str, server_port: u16, is_production: bool) -> bool {
+pub fn is_allowed_host(raw_host: &str, server_port: u16, is_production: bool, remote_host: Option<&str>) -> bool {
     if raw_host.is_empty() {
         return false;
+    }
+    if remote_host.is_some_and(|remote| remote.eq_ignore_ascii_case(raw_host)) {
+        return true;
     }
     let (host, port) = parse_host_header(raw_host);
     let valid_host = matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1");
@@ -188,7 +191,10 @@ pub fn is_allowed_host(raw_host: &str, server_port: u16, is_production: bool) ->
     false
 }
 
-pub fn is_allowed_origin(origin: &str, server_port: u16, is_production: bool) -> bool {
+pub fn is_allowed_origin(origin: &str, server_port: u16, is_production: bool, remote_host: Option<&str>) -> bool {
+    if remote_host.is_some_and(|remote| origin.eq_ignore_ascii_case(&format!("https://{remote}"))) {
+        return true;
+    }
     let p = server_port;
     if origin == format!("http://localhost:{p}")
         || origin == format!("http://127.0.0.1:{p}")
@@ -288,13 +294,14 @@ pub async fn security_middleware(
     let pathname = req.uri().path().to_string();
     let port = state.config.port;
     let is_prod = state.config.is_production;
+    let remote_host = state.config.remote_host.as_deref();
 
     let raw_host = req
         .headers()
         .get("host")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if !is_allowed_host(raw_host, port, is_prod) {
+    if !is_allowed_host(raw_host, port, is_prod, remote_host) {
         return (StatusCode::FORBIDDEN, "Forbidden: Invalid Host header").into_response();
     }
 
@@ -330,7 +337,7 @@ pub async fn security_middleware(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
     if let Some(ref orig) = origin_hdr
-        && !is_allowed_origin(orig, port, is_prod)
+        && !is_allowed_origin(orig, port, is_prod, remote_host)
     {
         return (StatusCode::FORBIDDEN, "Forbidden: Invalid Origin").into_response();
     }

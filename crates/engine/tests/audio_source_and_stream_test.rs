@@ -24,6 +24,7 @@ async fn spawn_test_server() -> (u16, AppState, TempDir) {
         port,
         is_production: false,
         is_test: true,
+        remote_host: None,
     };
     let db = Db::open(&config.db_path, true).unwrap();
     let state = AppState::new(config, db, EventBus::new());

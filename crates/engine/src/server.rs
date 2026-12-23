@@ -109,11 +109,12 @@ pub async fn run_cli(config: EngineConfig) -> Result<(), String> {
         return Ok(());
     }
 
-    let is_production = config.is_production;
+    // Listeners on other computers can't start the server again, so it neither opens a window here nor stops when idle
+    let runs_as_desktop_app = config.is_production && config.remote_host.is_none();
     let running = start_server(config).await?;
     let app_url = running.app_url();
 
-    if is_production {
+    if runs_as_desktop_app {
         open_app_window(&app_url);
     }
 
@@ -123,7 +124,7 @@ pub async fn run_cli(config: EngineConfig) -> Result<(), String> {
     tokio::select! {
         _ = wait_for_os_signal() => {}
         _ = async {
-            if is_production
+            if runs_as_desktop_app
                 && let Some(tracker) = ws_lifecycle
             {
                 tracker.wait_for_shutdown(|| ingest.is_busy()).await;

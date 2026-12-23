@@ -87,6 +87,7 @@ async fn start_server_recovers_ingests_measures_loudness_serves_http_and_ws_and_
         port: 0, // Ephemeral port
         is_production: false,
         is_test: true,
+        remote_host: None,
     };
 
     let running = start_server(config.clone()).await.expect("start_server");

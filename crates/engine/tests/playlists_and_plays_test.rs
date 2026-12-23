@@ -369,6 +369,7 @@ async fn test_http_playlists_and_plays_endpoints() {
         port,
         is_production: false,
         is_test: true,
+        remote_host: None,
     };
     let db = Db::open(&db_path, true).unwrap();
     add_track(&db, "t1", "Song 1");

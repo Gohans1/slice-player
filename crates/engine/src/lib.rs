@@ -23,6 +23,8 @@ pub struct EngineConfig {
     pub port: u16,
     pub is_production: bool,
     pub is_test: bool,
+    /// `host[:port]` of the HTTPS proxy (such as `tailscale serve`) other computers come in through
+    pub remote_host: Option<String>,
 }
 
 impl Default for EngineConfig {
@@ -40,6 +42,7 @@ impl Default for EngineConfig {
             port,
             is_production: node_env == "production",
             is_test: node_env == "test",
+            remote_host: std::env::var("SLICE_REMOTE_HOST").ok().filter(|host| !host.trim().is_empty()),
         }
     }
 }

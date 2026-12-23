@@ -190,6 +190,7 @@ async fn spawn_test_server() -> (u16, TempDir) {
         port,
         is_production: false,
         is_test: true,
+        remote_host: None,
     };
     let db = Db::open(&config.db_path, true).unwrap();
     let router = build_router(AppState::new(config, db, EventBus::new()));
