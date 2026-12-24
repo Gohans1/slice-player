@@ -1,0 +1,63 @@
+namespace ui.fonts
+
+/// A bundled face: Inter in the four weights the app uses, each also with equal-width digits
+/// (CSS `tabular-nums`), and JetBrains Mono.
+@derive(Eq, Copy)
+pub enum Face {
+    Regular
+    Medium
+    Semibold
+    Bold
+    RegularDigits
+    MediumDigits
+    SemiboldDigits
+    BoldDigits
+    Mono
+    MonoMedium
+}
+
+/// How a host registers one face. `weight` is `Window.font`'s index: 0 regular to 3 bold.
+@derive(Eq)
+pub struct Registration { family: str, weight: u8, features: str }
+
+pub const ALL: [ui.fonts.Face; 10] = [
+    .Regular, .Medium, .Semibold, .Bold,
+    .RegularDigits, .MediumDigits, .SemiboldDigits, .BoldDigits,
+    .Mono, .MonoMedium,
+]
+
+/// The slot `ui.Font.face` names this face by, on every host.
+@budget(max_heap_allocs: 0)
+pub fn Face.slot(f: ui.fonts.Face) -> u8 {
+    ui.FACE_USER + match f {
+        .Regular => 0u8
+        .Medium => 1u8
+        .Semibold => 2u8
+        .Bold => 3u8
+        .RegularDigits => 4u8
+        .MediumDigits => 5u8
+        .SemiboldDigits => 6u8
+        .BoldDigits => 7u8
+        .Mono => 8u8
+        .MonoMedium => 9u8
+    }
+}
+
+pub fn Face.registration(f: ui.fonts.Face) -> ui.fonts.Registration {
+    match f {
+        .Regular => inter(0u8, "")
+        .Medium => inter(1u8, "")
+        .Semibold => inter(2u8, "")
+        .Bold => inter(3u8, "")
+        .RegularDigits => inter(0u8, "tnum")
+        .MediumDigits => inter(1u8, "tnum")
+        .SemiboldDigits => inter(2u8, "tnum")
+        .BoldDigits => inter(3u8, "tnum")
+        .Mono => ui.fonts.Registration { family: "JetBrains Mono", weight: 0u8, features: "" }
+        .MonoMedium => ui.fonts.Registration { family: "JetBrains Mono", weight: 1u8, features: "" }
+    }
+}
+
+priv fn inter(weight: u8, move features: str) -> ui.fonts.Registration {
+    ui.fonts.Registration { family: "Inter", weight, features }
+}

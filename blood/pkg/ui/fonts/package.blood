@@ -1,0 +1,11 @@
+/// `ui.fonts`: the names of the app's bundled faces. Pure Blood, so shared UI code can pick a face on
+/// any target; `ui.fonts.embed` hands the files to a native window, and a browser page loads them
+/// itself under the same slots.
+Package {
+    name: "ui.fonts"
+    caps: []
+    deps: [Dep { name: "ui", allow_ffi: true }]
+    batches: [
+        Batch { name: "ui.fonts", include: ["pkg/ui/fonts/*.blood"] }
+    ]
+}

@@ -1,0 +1,59 @@
+/// Which pointer cursor the scene shows: `View.cursor` declarations under the pointer.
+namespace ui.engine
+
+@budget(max_heap_allocs: 0)
+fn declares_cursor(d: ui.engine.Decl) -> bool {
+    for mk in d.marks { if mk.cursor is .Some(_) { break true } } else { false }
+}
+
+/// The cursor `node` declares, or the one it inherits from the nearest ancestor that does.
+@budget(max_heap_allocs: 0)
+fn cursor_of(d: ui.engine.Decl, node: u64) -> Option<ui.PointerCursor> {
+    let at = node
+    loop {
+        let i = mark_lower_bound(d, at.to_u32())
+        while i < d.marks.len() && d.marks[i].node.to_u64() == at {
+            if d.marks[i].cursor is .Some(shape) { return .Some(shape) }
+            i += 1u64
+        }
+        let p = d.parent[at]
+        if p == ui.NO_NODE { return .None }
+        at = p.to_u64()
+    }
+}
+
+/// Whether node `i` hides what lies under it from the pointer without declaring a cursor itself.
+@budget(max_heap_allocs: 0)
+fn covers_pointer(d: ui.engine.Decl, i: u64) -> bool {
+    let style = d.styles[d.style[i].to_u64()]
+    if style.overlay && style.blocks_input { return true }
+    style.bg is .Some(c) && c.a > 0.0
+}
+
+namespace ui
+
+/// The cursor to show, or `.None` while the scene declares none (the app may then set its own with
+/// `Window.set_cursor`). A held button keeps the cursor of the node it was pressed on.
+@budget(max_heap_allocs: 0)
+pub fn Scene.cursor<Msg>(w: ui.Scene<Msg>) -> Option<ui.PointerCursor> {
+    let d = w.slab.v.decl
+    if !ui.engine.declares_cursor(d) { return .None }
+    let held = if w.eph.input_grip is .Some(g) { ui.Id { bits: g.owner.key } } else { w.eph.press }
+    if !held.is_none() && d.find(held) is .Some(i) {
+        return .Some(ui.engine.cursor_of(d, i.to_u64()).unwrap_or(.Default))
+    }
+    let x = w.eph.pointer_x
+    let y = w.eph.pointer_y
+    let n = std.num.min<u64>(d.len(), w.slab.shown.presented.len())
+    for overlay in [true, false] {
+        for k in 0u64..n {
+            let i = n - 1u64 - k
+            if w.slab.shown.style[i].overlay != overlay || !(w.slab.shown.alpha[i] > 0.0) { continue }
+            if !ui.engine.clip_to(w.slab.shown.clip[i], w.slab.shown.presented[i]).contains(x, y) { continue }
+            let shape = ui.engine.cursor_of(d, i)
+            if shape is .Some(_) { return shape }
+            if ui.engine.covers_pointer(d, i) { return .Some(.Default) }
+        }
+    }
+    .Some(.Default)
+}
