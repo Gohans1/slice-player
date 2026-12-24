@@ -622,7 +622,10 @@ pub fn Scene.release_unmounted<Msg>(mut w: Scene<Msg>) -> bool {
         w.eph.input_focused_rect = ui.Rect.zero()
     }
     if !w.eph.hover.is_none() && w.control(w.eph.hover) is .None {
-        if w.eph.hover_to(ui.Id.none()) { changed = true }
+        if w.eph.hover_to(ui.Id.none()) {
+            w.hover_lost = true
+            changed = true
+        }
     }
     let id = w.eph.focus
     if id.is_none() { return changed }
