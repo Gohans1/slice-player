@@ -1,0 +1,30 @@
+/// What the user sets through the environment.
+namespace server
+
+const DEFAULT_PORT: u16 = 3001
+
+@derive(Eq, Show)
+pub struct Config {
+    pub port: u16,
+    /// The library: its database, songs, covers and settings.
+    pub data_dir: str,
+    /// The files of the interface.
+    pub web_dir: str,
+    /// The one other host this server answers to, `name:port`, for a proxy such as `tailscale serve`.
+    pub remote_host: Option<str>,
+}
+
+pub fn Config.from_env() -> Config needs { std.sys.Env } {
+    let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "") catch { std.Malformed { .. } => DEFAULT_PORT.to_u64(), std.Overflow { .. } => DEFAULT_PORT.to_u64() }
+    Config {
+        port: if port > 0 && port <= 65535 { port.to_u16() } else { DEFAULT_PORT },
+        data_dir: set_in_env("SLICE_DATA_DIR") ?? "./data",
+        web_dir: set_in_env("SLICE_WEB_DIR") ?? "./web",
+        remote_host: set_in_env("SLICE_REMOTE_HOST"),
+    }
+}
+
+priv fn set_in_env(name: str) -> Option<str> needs { std.sys.Env } {
+    let value = (std.sys.Env.var(name) ?? "").trim()
+    if value.is_empty() { .None } else { .Some(value) }
+}

@@ -1,0 +1,21 @@
+/// The web program (`namespace server`): the engine behind a small HTTP server on this machine. The
+/// interface runs in the browser and sends one `engine_api.Request` at a time to `/api/request`; the
+/// engine's events go out over `/ws`. A connection carries one request and closes, so a browser or a
+/// proxy that keeps idle connections open can't use up the threads.
+Package {
+    name: "server"
+    entry: "server.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "api" },
+        Dep { name: "engine", allow_ffi: true, caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio] },
+        Dep { name: "engine_api" },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "ingest", allow_ffi: true, caps: [.Clock, .Fs, .Process, .Random, .Stdio] },
+        Dep { name: "media", allow_ffi: true, caps: [.Clock, .Fs, .Process, .Stdio] },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+        Dep { name: "winsqlite", allow_ffi: true, caps: [.Clock] },
+    ]
+    // No symbols of its own: this is what lets it provide `winsqlite.Lib`.
+    ffi: Ffi { symbols: [] }
+}

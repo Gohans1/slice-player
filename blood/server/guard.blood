@@ -1,0 +1,24 @@
+/// Who may talk to the server. Any page open in the browser can send requests to this machine, so the
+/// address asked for and the page asking are both checked.
+namespace server
+
+priv fn is_allowed_host(host: str, config: Config) -> bool {
+    if config.remote_host is .Some(remote) && remote.eq_ignore_ascii_case(host) { return true }
+    let asked = std.text.lower(host)
+    asked == "localhost:${config.port}" || asked == "127.0.0.1:${config.port}" || asked == "[::1]:${config.port}"
+}
+
+priv fn is_allowed_origin(origin: str, config: Config) -> bool {
+    if config.remote_host is .Some(remote) && origin.eq_ignore_ascii_case("https://$remote") { return true }
+    origin == "http://localhost:${config.port}" || origin == "http://127.0.0.1:${config.port}" || origin == "http://[::1]:${config.port}"
+}
+
+/// Why the request is turned away, `None` when it may go on.
+priv fn refused_because(request: Incoming, config: Config) -> Option<str> {
+    if !is_allowed_host(header_of(request, "host") ?? "", config) { return .Some("Forbidden: Invalid Host header") }
+    if header_of(request, "origin") is .Some(origin) && !is_allowed_origin(origin, config) { return .Some("Forbidden: Invalid Origin") }
+    // A link from another site may open the interface, and nothing else.
+    let opens_page = request.method == .Get && request.path == "/" && (header_of(request, "sec-fetch-mode") ?? "") == "navigate"
+    if (header_of(request, "sec-fetch-site") ?? "") == "cross-site" && !opens_page { return .Some("Forbidden: Cross-site request blocked") }
+    .None
+}

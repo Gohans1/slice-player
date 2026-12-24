@@ -1,0 +1,75 @@
+/// Files from the browser, and the backup it downloads.
+namespace server
+
+/// Where files from the browser wait for the engine, below the library's folder.
+const INCOMING: str = "/.incoming"
+
+/// Gives the engine the file that is the request's body. `limit` is its largest size.
+priv fn take_file(fd: std.os.Fd, request: Incoming, config: Config, limit: u64, asks: |move engine_api.PickedFile| -> engine_api.Request)
+    needs { engine.Services, std.sys.Net }
+{
+    if request.method != .Post { return refuse(fd, 405, "POST only") }
+    // Pages of other sites can't send this type without asking first, which is never granted.
+    if (header_of(request, "content-type") ?? "") != "application/octet-stream" { return refuse(fd, 415, "A file is expected here") }
+    if request.body_len > limit { return refuse(fd, 413, "The file is too large") }
+    let folder = "${config.data_dir}$INCOMING"
+    let id = std.Uuid.v4() catch { _ => return refuse(fd, 500, "No room for the file") }
+    let path = "$folder/${id.text()}"
+    defer { let _ = try std.sys.Fs.remove(path) }
+    receive_file(fd, request, folder, path) catch { Unreadable { status } => return refuse(fd, status, "The file can't be read") }
+    let answered = try engine.run(asks(engine_api.PickedFile { name: name_asked(request.query), size: request.body_len, source: path.clone() }))
+    match move answered {
+        .Ok(reply) => answer_with(fd, Answer { content_type: "application/json" }, std.json.encode(reply)),
+        .Err(error) => refuse_request(fd, error),
+    }
+}
+
+priv fn receive_file(fd: std.os.Fd, request: Incoming, folder: str, path: str) needs { std.sys.Fs, std.sys.Net } fails { Unreadable } {
+    std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { .. } => fail Unreadable { status: 500 } }
+    let file = std.sys.Fs.open(path, .CreateNew) catch { std.sys.IoError { .. } => fail Unreadable { status: 500 } }
+    let copied = try copy_body(fd, request, file)
+    let closed = try std.sys.Fs.close(move file)
+    copied?
+    if closed is .Err(_) { fail Unreadable { status: 500 } }
+}
+
+priv fn copy_body(fd: std.os.Fd, request: Incoming, file: std.os.Fd) needs { std.sys.Fs, std.sys.Net } fails { Unreadable } {
+    let piece = std.bytes.Bytes.new()
+    piece.push_bytes(request.received.view_of()[request.body_at..request.received.len()])
+    let left = request.body_len
+    loop {
+        if piece.len() > left { fail Unreadable { status: 400 } }
+        std.sys.Fs.write_all(file, piece) catch { std.sys.IoError { .. } => fail Unreadable { status: 500 } }
+        left -= piece.len()
+        if left == 0 { return }
+        piece.clear()
+        let count = std.sys.Net.recv_upto(fd, mut piece, std.num.min(left, SEND_BYTES)) catch { std.sys.IoError { .. } => fail Unreadable { status: 400 } }
+        if count == 0 { fail Unreadable { status: 400 } }
+    }
+}
+
+priv fn name_asked(query: str) -> str {
+    for pair in query.split("&") {
+        if pair.starts_with("name=") { return entity_id(pair[5..pair.len()]) }
+    }
+    ""
+}
+
+/// What broken off uploads of the last run have left.
+priv fn clear_incoming(config: Config) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree("${config.data_dir}$INCOMING") }
+
+/// Its size isn't known before the end, so it goes out in chunks: one that breaks off lacks the last, and the browser can tell.
+priv fn send_backup(fd: std.os.Fd, request: Incoming) needs { engine.Services, std.sys.Net } {
+    if request.method != .Get { return refuse(fd, 405, "GET only") }
+    let export = engine.begin_export() catch { error => return refuse_request(fd, error) }
+    let name = engine.backup_file_name(std.sys.Clock.wall())
+    let head = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/gzip\r\nContent-Disposition: attachment; filename=\"$name\"\r\nTransfer-Encoding: chunked\r\n$SECURITY_HEADERS\r\n"
+    if send(fd, head) == .Gone { return export.discard() }
+    let sent = try export.write_to({ bytes => bytes.len() == 0 || send_chunk(fd, bytes) == .Delivered })
+    if sent is .Ok(_) { let _ = send(fd, "0\r\n\r\n") }
+}
+
+priv fn send_chunk(fd: std.os.Fd, bytes: [u8]) -> Sent needs { std.sys.Net } {
+    if send(fd, "${std.text.fmt_hex_u64(bytes.len(), 1)}\r\n") == .Gone || send(fd, bytes) == .Gone { return .Gone }
+    send(fd, "\r\n")
+}

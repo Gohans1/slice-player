@@ -1,0 +1,130 @@
+namespace server
+
+/// Accepted connections that wait for a worker. Each worker carries one at a time; the followers of
+/// events and long downloads hold theirs.
+const MAX_WAITING_CONNECTIONS: u64 = 48
+
+/// Runs until the program is ended. What a download or a change was in the middle of then is taken up or
+/// undone by the next start.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, winsqlite.Lib, media.FileAttributes } {
+        let config = Config.from_env()
+        let folder = engine.DataFolder.open(config.data_dir) catch {
+            e => {
+                std.sys.Stdio.eprintln(e.message())
+                return 1
+            }
+        }
+        defer folder.close()
+        let paths = folder.paths.clone()
+        run(config, paths, folder.settings_path) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("Port ${config.port} is taken")
+                return 1
+            }
+            winsqlite.Failure { message, .. } => {
+                std.sys.Stdio.eprintln("The library can't be opened: $message")
+                return 1
+            }
+            _ => {
+                std.sys.Stdio.eprintln("The library can't be brought up to date")
+                return 1
+            }
+        }
+        0
+    }
+}
+
+priv fn run(config: Config, paths: ingest.LibraryPaths, settings_path: str)
+    needs {
+        winsqlite.Lib, media.FileAttributes, std.tasks.Tasks,
+        std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio,
+    }
+    fails { sql.Error, winsqlite.Failure, std.sys.IoError }
+{
+    provide {
+        FollowerHub,
+        winsqlite.Open(paths.db_path, .{}),
+        ingest.Ingest.Memory(ingest.IngestConfig { paths: paths.clone() }),
+        engine.Settings.File(settings_path),
+        engine.Parts,
+    } {
+        clear_incoming(config)
+        engine.start()?
+        listen(config)?
+    }
+}
+
+priv fn listen(config: Config)
+    needs { engine.Services, engine.Loudness, Followers, std.sys.Net, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: config.port }, std.sys.ListenOptions { reuse_addr: false })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.eprintln("Slice Player: http://127.0.0.1:${config.port}")
+    serve(listener, config)
+}
+
+priv fn serve(listener: std.os.Fd, config: Config) needs { engine.Services, engine.Loudness, Followers, std.sys.Net, std.tasks.Tasks } {
+    let connections = std.sync.Channel.new<std.os.Fd>(MAX_WAITING_CONNECTIONS)
+    scope {
+        let engine_workers = fork { engine.run_workers() }
+        let workers = fork { work(connections, config) }
+        accept_all(listener, connections)
+        connections.close()
+        std.tasks.Task.join_ok(move workers)
+        engine.stop()
+        std.tasks.Task.join_ok(move engine_workers)
+    }
+    connections.close_drain { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+/// Hands every connection to a worker, until the listener fails.
+priv fn accept_all(listener: std.os.Fd, connections: std.sync.Channel<std.os.Fd>) needs { std.sys.Net, std.sys.Stdio } {
+    let is_open = true
+    while is_open {
+        let fd = std.sys.Net.accept(listener) catch {
+            e => {
+                std.sys.Stdio.eprintln("[Server] no more connections: $e")
+                return
+            }
+        }
+        match connections.send(move fd) {
+            .Ok(_) => (),
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                std.sys.Net.close_quiet(move item)
+                is_open = false
+            }
+        }
+    }
+}
+
+/// 48 workers side by side, written out: `sql.Db` can't cross into the closures of
+/// `std.tasks.for_n_unordered`, and `blood build` refuses an `all` that forks its own function.
+priv fn work(connections: std.sync.Channel<std.os.Fd>, config: Config) needs { engine.Services, Followers, std.sys.Net, std.tasks.Tasks } {
+    let _ = all {
+        work_by_eight(connections, config), work_by_eight(connections, config), work_by_eight(connections, config),
+        work_by_eight(connections, config), work_by_eight(connections, config), work_by_eight(connections, config),
+    }
+}
+
+priv fn work_by_eight(connections: std.sync.Channel<std.os.Fd>, config: Config) needs { engine.Services, Followers, std.sys.Net, std.tasks.Tasks } {
+    let _ = all {
+        serve_connections(connections, config), serve_connections(connections, config),
+        serve_connections(connections, config), serve_connections(connections, config),
+        serve_connections(connections, config), serve_connections(connections, config),
+        serve_connections(connections, config), serve_connections(connections, config),
+    }
+}
+
+priv fn serve_connections(connections: std.sync.Channel<std.os.Fd>, config: Config) needs { engine.Services, Followers, std.sys.Net, std.tasks.Tasks } {
+    while (try connections.recv()).ok() is .Some(fd) {
+        let read = try read_head(fd)
+        match move read {
+            .Ok(.Some(request)) => answer(fd, request, config),
+            .Ok(.None) => (),
+            .Err(Unreadable { status }) => refuse(fd, status, "The request can't be read"),
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+}

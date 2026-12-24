@@ -1,0 +1,22 @@
+namespace server
+
+priv fn config(move remote_host: Option<str>) -> Config { Config { port: 3001, data_dir: "data", web_dir: "web", remote_host } }
+
+test "only this machine's own names reach the server" {
+    let local = config(.None)
+    assert is_allowed_host("localhost:3001", local)
+    assert is_allowed_host("127.0.0.1:3001", local)
+    assert !is_allowed_host("127.0.0.1:3002", local)
+    assert !is_allowed_host("rebound.example:3001", local)
+    assert !is_allowed_host("", local)
+    assert !is_allowed_origin("https://localhost:3001", local)
+}
+
+test "a remote host is let in by its exact name over https" {
+    let shared = config(.Some("pc.tail.ts.net:8508"))
+    assert is_allowed_host("PC.tail.ts.net:8508", shared)
+    assert !is_allowed_host("pc.tail.ts.net:8509", shared)
+    assert is_allowed_origin("https://pc.tail.ts.net:8508", shared)
+    assert !is_allowed_origin("http://pc.tail.ts.net:8508", shared)
+    assert !is_allowed_origin("https://pc.tail.ts.net:8508.evil.example", shared)
+}

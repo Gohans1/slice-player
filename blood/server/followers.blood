@@ -1,0 +1,101 @@
+/// The browsers that follow the engine's events over `/ws`.
+namespace server
+
+/// Waiting messages of one browser. One that falls this far behind is let go: it connects again and asks
+/// for everything anew.
+const MAX_WAITING: u64 = 512
+const MAX_FOLLOWERS: u64 = 16
+/// Below the idle limits of common proxies.
+const PING_NS: u64 = 25 * 1_000_000_000
+
+const OPCODE_TEXT: u8 = 0x1
+const OPCODE_PING: u8 = 0x9
+
+priv shareable service Followers {
+    /// `None` when there are too many already.
+    fn add(move messages: std.sync.Sink<str>) -> Option<u64>
+    fn remove(id: u64)
+}
+
+priv linear struct Follower { id: u64, messages: std.sync.Sink<str> }
+
+priv linear struct FollowerList { last_id: u64, all: Vec<Follower> }
+
+priv fn let_go(move follower: Follower) {
+    let Follower { messages, .. } = move follower
+    messages.release()
+}
+
+priv fn FollowerList.tell(mut list: FollowerList, message: str) {
+    let i: u64 = 0
+    while i < list.all.len() {
+        if list.all[i].messages.try_send(message.clone()).is_ok() {
+            i += 1
+        } else {
+            let_go(list.all.swap_remove(i) catch { NotFound { .. } => return })
+        }
+    }
+}
+
+priv fn FollowerList.remove(mut list: FollowerList, id: u64) {
+    for i in 0..list.all.len() {
+        if list.all[i].id == id {
+            let_go(list.all.swap_remove(i) catch { NotFound { .. } => return })
+            return
+        }
+    }
+}
+
+priv fn drop_followers(move list: Shared<Mutex<FollowerList>>) {
+    list.release_mutex_with { move list =>
+        let FollowerList { all, .. } = move list
+        all.drain_with { move follower => let_go(move follower) }
+    }
+}
+
+priv layer FollowerHub: api.Events, Followers {
+    let list: Shared<Mutex<FollowerList>> = Shared.new_mutex(FollowerList { last_id: 0, all: Vec.new_linear<Follower>() })
+    defer drop_followers(move list)
+
+    fn emit(event: api.Event) {
+        let message = std.json.encode(event)
+        list.with_mutex { l => l.tell(message) }
+    }
+    fn add(move messages: std.sync.Sink<str>) -> Option<u64> {
+        list.with_mutex { l =>
+            if l.all.len() >= MAX_FOLLOWERS {
+                messages.release()
+                return .None
+            }
+            l.last_id += 1
+            l.all.push_linear(Follower { id: l.last_id, messages: move messages })
+            .Some(l.last_id)
+        }
+    }
+    fn remove(id: u64) { list.with_mutex { l => l.remove(id) } }
+}
+
+/// Upgrades the connection to a WebSocket and sends every event until the browser leaves. The browser has
+/// nothing to say on it.
+priv fn follow_events(fd: std.os.Fd, request: Incoming) needs { std.sys.Net, Followers } {
+    let accept = http.websocket_accept_key(header_of(request, "sec-websocket-key") ?? "")
+    if accept.is_empty() || !request.head.upgrade { return refuse(fd, 400, "A WebSocket is expected here") }
+    let messages = std.sync.Channel.new<str>(MAX_WAITING)
+    defer messages.release()
+    let .Some(id) = Followers.add(messages.sink()) else { return refuse(fd, 503, "Too many windows are open") }
+    defer Followers.remove(id)
+    let head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
+    let sent = send(fd, head)
+    if sent == .Delivered { sent = send_frame(fd, OPCODE_TEXT, api.CONNECTED_MESSAGE) }
+    while sent == .Delivered {
+        match messages.recv_timeout(PING_NS) {
+            .Ok(message) => sent = send_frame(fd, OPCODE_TEXT, message),
+            .Err(.Timeout) => sent = send_frame(fd, OPCODE_PING, ""),
+            .Err(.Closed) => return,
+        }
+    }
+}
+
+priv fn send_frame(fd: std.os.Fd, opcode: u8, payload: [u8]) -> Sent needs { std.sys.Net } {
+    send(fd, http.ws_encode_frame(true, opcode, payload, .None))
+}

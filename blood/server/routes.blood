@@ -1,0 +1,83 @@
+/// What each address does.
+namespace server
+
+/// Lists of up to `engine_api.MAX_BATCH` ids fit.
+const MAX_REQUEST_BYTES: u64 = 2 * 1024 * 1024
+
+const STREAM: str = "/api/tracks/"
+const STREAM_END: str = "/stream"
+const THUMBNAIL: str = "/api/thumbs/"
+
+priv fn answer(fd: std.os.Fd, request: Incoming, config: Config) needs { engine.Services, Followers, std.sys.Net } {
+    if refused_because(request, config) is .Some(reason) { return refuse(fd, 403, reason) }
+    if request.path == "/api/request" {
+        if request.method != .Post { return refuse(fd, 405, "POST only") }
+        return carry_out(fd, request)
+    }
+    if request.path == "/api/upload" { return take_file(fd, request, config, ingest.MAX_UPLOAD_BYTES, { move file => .UploadTracks { files: [file] } }) }
+    if request.path == "/api/library/import" { return take_file(fd, request, config, ingest.MAX_BACKUP_REQUEST_BYTES, { move file => .RestoreLibrary { file } }) }
+    if request.path == "/api/library/export" { return send_backup(fd, request) }
+    if request.method != .Get && request.method != .Head { return refuse(fd, 405, "GET only") }
+    if request.path == "/ws" { return follow_events(fd, request) }
+    if streamed_track(request.path) is .Some(id) { return send_library_file(fd, request, .LocateAudio(id), .Check) }
+    if request.path.starts_with(THUMBNAIL) {
+        let name = request.path[THUMBNAIL.len()..request.path.len()]
+        let dot = (try name.find(".")).ok() ?? name.len()
+        return send_library_file(fd, request, .LocateThumbnail { track_id: entity_id(name[0..dot]), size: size_asked(request.query) }, .Day)
+    }
+    send_web_file(fd, request, config.web_dir)
+}
+
+/// The track whose audio `path` asks for.
+priv fn streamed_track(path: str) -> Option<str> {
+    if path.len() <= STREAM.len() + STREAM_END.len() || !path.starts_with(STREAM) || !path.ends_with(STREAM_END) { return .None }
+    .Some(entity_id(path[STREAM.len()..path.len() - STREAM_END.len()]))
+}
+
+/// An id from an address. One that isn't valid text names nothing, and the engine says so.
+priv fn entity_id(encoded: str) -> str {
+    let id = ""
+    std.enc.push_percent_decode(mut id, encoded) catch { std.Malformed { .. } => return "" }
+    id
+}
+
+priv fn size_asked(query: str) -> Option<engine_api.ThumbnailSize> {
+    for pair in query.split("&") {
+        match pair {
+            "size=small" => return .Some(.Small),
+            "size=large" => return .Some(.Large),
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn send_library_file(fd: std.os.Fd, request: Incoming, move asked: engine_api.Request, keep: Keep)
+    needs { engine.Services, std.sys.Net }
+{
+    let answered = try engine.run(asked)
+    match move answered {
+        .Ok(.File(file)) => send_file(fd, request, file, keep),
+        .Ok(_) => refuse(fd, 404, "Not found"),
+        .Err(error) => refuse(fd, error.status(), error.message()),
+    }
+}
+
+/// Requests that name files on this machine for the engine to write or read belong to the native program.
+/// From a browser they could reach any file.
+priv fn is_for_browser(request: engine_api.Request) -> bool {
+    !(request is .ExportLibrary(_) | .RestoreLibrary(_) | .UploadTracks(_) | .LocateAudio(_) | .LocateThumbnail { .. })
+}
+
+priv fn carry_out(fd: std.os.Fd, request: Incoming) needs { engine.Services, std.sys.Net } {
+    // Pages of other sites can't send this type without asking first, which is never granted.
+    if !(header_of(request, "content-type") ?? "").starts_with("application/json") { return refuse(fd, 415, "JSON is expected here") }
+    let body = read_body(fd, request, MAX_REQUEST_BYTES) catch { Unreadable { status } => return refuse(fd, status, "The request can't be read") }
+    let asked = std.json.decode<engine_api.Request>(body) catch { std.json.Bad { .. } => return refuse(fd, 400, "The request can't be read") }
+    if !is_for_browser(asked) { return refuse(fd, 403, "Not for the browser") }
+    let answered = try engine.run(asked)
+    match move answered {
+        .Ok(reply) => answer_with(fd, Answer { content_type: "application/json" }, std.json.encode(reply)),
+        .Err(error) => refuse_request(fd, error),
+    }
+}

@@ -1,0 +1,11 @@
+namespace server
+
+test "the audio address names a track" {
+    assert streamed_track("/api/tracks/loc_1%20a/stream") == .Some("loc_1 a")
+    assert streamed_track("/api/tracks/loc_1") == .None
+}
+
+test "an audio address without a track names none" {
+    assert streamed_track("/api/tracks/stream") == .None
+    assert streamed_track("/api/tracks//stream") == .None
+}

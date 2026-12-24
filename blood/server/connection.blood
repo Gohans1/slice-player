@@ -1,0 +1,126 @@
+/// One HTTP/1.1 request read from a connection, and the answer written to it.
+namespace server
+
+const HEAD_PATIENCE: std.time.Duration = std.time.seconds(15)
+const RECEIVE_BYTES: u64 = 64 * 1024
+
+priv struct Incoming {
+    method: http.Method,
+    /// Without the query, still percent-encoded.
+    path: str,
+    query: str,
+    body_len: u64,
+    head: http.RequestHead,
+    /// Everything received so far: the head, then the start of the body.
+    received: std.bytes.Bytes,
+    body_at: u64,
+}
+
+@derive(Copy, Eq, Show)
+priv struct Unreadable { status: u16 }
+
+priv fn header_of(r: Incoming, name: str) -> Option<str> {
+    let span = http.header(r.received, r.head, name) catch { _ => return .None }
+    let at = span.off.to_u64()
+    (try http.text(r.received, at, at + span.len.to_u64())).ok()
+}
+
+/// Waits for a request's head. `None` when the connection ends or stays silent, as those a browser
+/// opens in advance do.
+priv fn read_head(fd: std.os.Fd) -> Option<Incoming> needs { std.sys.Net, std.tasks.Tasks } fails { Unreadable } {
+    try { with_timeout(HEAD_PATIENCE) { receive_head(fd)? } } catch {
+        std.tasks.Timeout { .. } => .None,
+        Unreadable { status } => fail Unreadable { status },
+    }
+}
+
+priv fn receive_head(fd: std.os.Fd) -> Option<Incoming> needs { std.sys.Net } fails { Unreadable } {
+    let received = std.bytes.Bytes.new()
+    let scanned: u64 = 0
+    loop {
+        if (try http.scan_head(received, mut scanned)).ok() is .Some(end) {
+            let head = http.parse_head(received, end) catch { http.Rejected { status, .. } => fail Unreadable { status } }
+            if head.chunked { fail Unreadable { status: 411 } }
+            return .Some(Incoming {
+                method: head.method,
+                path: http.path(received, head),
+                query: http.query_text(received, head),
+                body_len: head.content_length,
+                head,
+                received,
+                body_at: end,
+            })
+        }
+        let count = std.sys.Net.recv_upto(fd, mut received, RECEIVE_BYTES) catch { std.sys.IoError { .. } => return .None }
+        if count == 0 { return .None }
+    }
+}
+
+/// The whole body, for one that fits in memory.
+priv fn read_body(fd: std.os.Fd, request: Incoming, limit: u64) -> str needs { std.sys.Net } fails { Unreadable } {
+    if request.body_len > limit { fail Unreadable { status: 413 } }
+    let body = std.bytes.Bytes.with_capacity(request.body_len)
+    body.push_bytes(request.received.view_of()[request.body_at..request.received.len()])
+    while body.len() < request.body_len {
+        let count = std.sys.Net.recv_upto(fd, mut body, request.body_len - body.len()) catch { std.sys.IoError { .. } => fail Unreadable { status: 400 } }
+        if count == 0 { fail Unreadable { status: 400 } }
+    }
+    body.to_str() catch { std.Malformed { .. } => fail Unreadable { status: 400 } }
+}
+
+/// Whether anyone is still there to read an answer.
+@derive(Copy, Eq, Show)
+priv enum Sent { Delivered, Gone }
+
+priv fn send(fd: std.os.Fd, bytes: [u8]) -> Sent needs { std.sys.Net } {
+    if (try std.sys.Net.send(fd, bytes)).is_ok() { .Delivered } else { .Gone }
+}
+
+priv struct Answer {
+    status: u16 = 200,
+    content_type: str = "text/plain; charset=utf-8",
+    /// More header lines, each ending in CRLF.
+    headers: str = "",
+}
+
+/// The wasm module needs `wasm-unsafe-eval`; the interface sets styles on the few elements it has.
+const SECURITY_HEADERS: str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'\r\n"
+
+priv fn head_of(answer: Answer, length: u64) -> str {
+    "HTTP/1.1 ${answer.status} ${reason_of(answer.status)}\r\nConnection: close\r\nContent-Type: ${answer.content_type}\r\nContent-Length: $length\r\n$SECURITY_HEADERS${answer.headers}\r\n"
+}
+
+priv fn reason_of(status: u16) -> str {
+    match status {
+        200 => "OK",
+        206 => "Partial Content",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        411 => "Length Required",
+        413 => "Content Too Large",
+        415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Status",
+    }
+}
+
+priv fn answer_with(fd: std.os.Fd, answer: Answer, body: [u8]) needs { std.sys.Net } {
+    if send(fd, head_of(answer, body.len())) == .Delivered { let _ = send(fd, body) }
+}
+
+priv fn refuse(fd: std.os.Fd, status: u16, message: str) needs { std.sys.Net } {
+    answer_with(fd, Answer { status }, message)
+}
+
+@derive(std.Json)
+priv struct Refusal { error: str }
+
+priv fn refuse_request(fd: std.os.Fd, error: engine_api.Error) needs { std.sys.Net } {
+    let answer = Answer { status: error.status(), content_type: "application/json" }
+    answer_with(fd, answer, std.json.encode(Refusal { error: error.message() }))
+}

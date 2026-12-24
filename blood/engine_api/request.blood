@@ -3,7 +3,8 @@
 namespace engine_api
 
 /// Which items of playlists count as holding a track.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
 pub enum MembershipScope {
     /// Only those of the whole song.
     WholeTrack,
@@ -14,13 +15,14 @@ pub enum MembershipScope {
 }
 
 /// The slot a cover is shown in. The engine hands out a copy scaled to it.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
 pub enum ThumbnailSize { Small, Large }
 
 /// A file the user picked. `source` is what the program that picked it opens it by: a path for the
 /// native program and the web server, a handle of the browser's for the web interface. The interface
 /// only passes it on.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct PickedFile {
     pub name: str,
     /// In bytes.
@@ -28,7 +30,8 @@ pub struct PickedFile {
     pub source: str,
 }
 
-@derive(Eq)
+@derive(Eq, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
 pub enum Request {
     /// Newest first, without their peaks. Answered with `Tracks`.
     ListTracks,

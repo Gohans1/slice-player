@@ -1,0 +1,105 @@
+/// Files sent to the browser, whole or a range of them.
+namespace server
+
+const SEND_BYTES: u64 = 256 * 1024
+
+@derive(Copy, Eq, Show)
+priv enum Part {
+    Whole,
+    /// Both ends count.
+    Range { first: u64, last: u64 },
+    Unsatisfiable,
+}
+
+/// The first range of a `Range` header, cut to the file.
+priv fn part_of(range: Option<str>, size: u64) -> Part {
+    let .Some(text) = range else { return .Whole }
+    let at = text.find("bytes=") catch { NotFound { .. } => return .Unsatisfiable }
+    let spec = text[at + 6..text.len()]
+    let dash = spec.find("-") catch { NotFound { .. } => return .Unsatisfiable }
+    let first = (try std.num.parse_u64(spec[0..dash].trim())).ok()
+    let after = spec[dash + 1..spec.len()]
+    let end = (try after.find(",")).ok() ?? after.len()
+    let last = (try std.num.parse_u64(after[0..end].trim())).ok()
+    if size == 0 { return .Unsatisfiable }
+    match (first, last) {
+        (.None, .None) => .Unsatisfiable,
+        (.None, .Some(count)) => if count == 0 { .Unsatisfiable } else { .Range { first: size.saturating_sub(count), last: size - 1 } },
+        (.Some(from), .None) => if from < size { .Range { first: from, last: size - 1 } } else { .Unsatisfiable },
+        (.Some(from), .Some(to)) => if from < size && from <= to { .Range { first: from, last: std.num.min(to, size - 1) } } else { .Unsatisfiable },
+    }
+}
+
+/// How long the browser keeps a file without asking again.
+@derive(Copy, Eq, Show)
+priv enum Keep {
+    /// Asks every time, and gets a short answer when nothing changed.
+    Check,
+    /// Until it is a day old.
+    Day,
+}
+
+priv fn send_file(fd: std.os.Fd, request: Incoming, file: engine_api.LibraryFile, keep: Keep) needs { std.sys.Net, std.sys.Fs } {
+    let source = std.sys.Fs.open(file.path, .Read) catch { std.sys.IoError { .. } => return refuse(fd, 404, "File not found") }
+    defer std.sys.Fs.close_quiet(move source)
+    let stat = std.sys.Fs.stat_fd(source) catch { std.sys.IoError { .. } => return refuse(fd, 404, "File not found") }
+    let tag = "\"${stat.len}-${stat.modified.ns}\""
+    let caching = match keep { .Check => "no-cache", .Day => "private, max-age=86400" }
+    let headers = "Accept-Ranges: bytes\r\nCache-Control: $caching\r\nETag: $tag\r\n"
+    let answer = Answer { content_type: file.mime_type.clone(), headers }
+    if header_of(request, "if-none-match") is .Some(known) && known == tag {
+        answer.status = 304
+        return answer_with(fd, answer, "")
+    }
+    let from: u64 = 0
+    let count = stat.len
+    match part_of(header_of(request, "range"), stat.len) {
+        .Whole => (),
+        .Unsatisfiable => {
+            return answer_with(fd, Answer { status: 416, headers: "Content-Range: bytes */${stat.len}\r\n" }, "Range Not Satisfiable")
+        }
+        .Range { first, last } => {
+            answer.status = 206
+            answer.headers.push("Content-Range: bytes $first-$last/${stat.len}\r\n")
+            from = first
+            count = last - first + 1
+        }
+    }
+    if send(fd, head_of(answer, count)) == .Gone || request.method == .Head { return }
+    let end = from + count
+    let piece = std.bytes.Bytes.new()
+    while from < end {
+        piece.clear()
+        let got = std.sys.Fs.read_at(source, from, std.num.min(end - from, SEND_BYTES), mut piece) catch { std.sys.IoError { .. } => return }
+        if got == 0 || send(fd, piece) == .Gone { return }
+        from += got
+    }
+}
+
+/// The interface's own files. A path that names no plain file below the folder is none of them.
+priv fn send_web_file(fd: std.os.Fd, request: Incoming, web_dir: str) needs { std.sys.Net, std.sys.Fs } {
+    let name = if request.path == "/" { "index.html" } else { request.path[1..request.path.len()].clone() }
+    let is_plain = name.split("/").all { part => !part.is_empty() && !part.starts_with(".") && is_plain_name(part) }
+    if !is_plain { return refuse(fd, 404, "Not found") }
+    send_file(fd, request, engine_api.LibraryFile { path: "$web_dir/$name", mime_type: web_type(name) }, .Check)
+}
+
+priv fn is_plain_name(s: str) -> bool {
+    for c in s.chars() {
+        let is_letter = (c >= std.text.Char('a') && c <= std.text.Char('z')) || (c >= std.text.Char('A') && c <= std.text.Char('Z'))
+        let is_digit = c >= std.text.Char('0') && c <= std.text.Char('9')
+        if !is_letter && !is_digit && c != std.text.Char('.') && c != std.text.Char('-') && c != std.text.Char('_') { return false }
+    }
+    true
+}
+
+priv fn web_type(name: str) -> str {
+    if name.ends_with(".html") { return "text/html; charset=utf-8" }
+    if name.ends_with(".js") { return "text/javascript; charset=utf-8" }
+    if name.ends_with(".wasm") { return "application/wasm" }
+    if name.ends_with(".ttf") { return "font/ttf" }
+    if name.ends_with(".woff2") { return "font/woff2" }
+    if name.ends_with(".svg") { return "image/svg+xml" }
+    if name.ends_with(".png") { return "image/png" }
+    "application/octet-stream"
+}

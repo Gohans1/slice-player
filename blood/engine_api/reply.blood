@@ -2,13 +2,14 @@
 namespace engine_api
 
 /// A file of the library, to be read and never written.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct LibraryFile {
     pub path: str,
     pub mime_type: str,
 }
 
-@derive(Eq)
+@derive(Eq, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
 pub enum Reply {
     Done,
     Tracks { tracks: Vec<api.Track> },
