@@ -1,0 +1,169 @@
+/// How large text is, from the advances of the fonts the interface is set in.
+namespace kit
+
+/// Measures the faces of `ui.fonts`. Characters Inter lacks are taken from another font by the host, so
+/// their widths are what such fonts commonly have.
+@derive(Copy)
+pub struct Metrics {}
+
+/// Of the line, in ems.
+priv const ASCENT: f32 = 0.96875
+priv const DESCENT: f32 = 0.2412109375
+priv const CAP_HEIGHT: f32 = 0.7275390625
+priv const MONO_ADVANCE: f32 = 0.6
+priv const UNKNOWN_ADVANCE: f32 = 0.6
+priv const WIDE_ADVANCE: f32 = 1.0
+priv const EMOJI_ADVANCE: f32 = 1.3
+priv const FIRST_DIGIT_FACE: u8 = 4
+priv const FIRST_MONO_FACE: u8 = 8
+
+/// How wide `text` is on one line.
+pub fn width_of(text: str, font: ui.Font) -> f32 {
+    let bytes = std.bytes.of_str(text)
+    advance_of(bytes, 0, bytes.len(), face_of(font)) * font.effective_pt()
+}
+
+priv fn face_of(font: ui.Font) -> u8 { if font.face >= ui.FACE_USER { font.face - ui.FACE_USER } else { 0 } }
+
+/// The width of the characters from `from` up to `to`, in ems.
+priv fn advance_of(bytes: Vec<u8>, from: u64, to: u64, face: u8) -> f32 {
+    let sum: f32 = 0.0
+    let at = from
+    while at < to {
+        let (c, next) = char_at(bytes, at, to)
+        sum += char_advance(c, face)
+        at = next
+    }
+    sum
+}
+
+priv fn char_advance(c: u32, face: u8) -> f32 {
+    if face >= FIRST_MONO_FACE { return if is_wide(c) { WIDE_ADVANCE } else { MONO_ADVANCE } }
+    let weight = (face % FIRST_DIGIT_FACE).to_u64()
+    if face >= FIRST_DIGIT_FACE && c >= 0x30 && c <= 0x39 { return DIGIT_ADVANCES[weight].to_f32() / EM }
+    let at: u64 = 0
+    for (first, end) in RANGES {
+        if c >= first && c < end {
+            let i = at + (c - first).to_u64()
+            let units = match weight {
+                0 => ADVANCES_400[i],
+                1 => ADVANCES_500[i],
+                2 => ADVANCES_600[i],
+                _ => ADVANCES_700[i],
+            }
+            return if units == 0 { UNKNOWN_ADVANCE } else { units.to_f32() / EM }
+        }
+        at += (end - first).to_u64()
+    }
+    // Combining marks and the variation selectors sit on the character before them
+    if (c >= 0x300 && c < 0x370) || (c >= 0xFE00 && c < 0xFE10) { return 0.0 }
+    if c >= 0x1F000 { EMOJI_ADVANCE } else if is_wide(c) { WIDE_ADVANCE } else { UNKNOWN_ADVANCE }
+}
+
+/// Chinese, Japanese and Korean characters fill a square.
+priv fn is_wide(c: u32) -> bool {
+    (c >= 0x1100 && c < 0x1160) || (c >= 0x2E80 && c < 0xA4D0) || (c >= 0xAC00 && c < 0xD7A4) || (c >= 0xF900 && c < 0xFB00) || (c >= 0xFF00 && c < 0xFF61) || c >= 0x1F000
+}
+
+/// The character at `at` and where the next one starts.
+priv fn char_at(bytes: Vec<u8>, at: u64, to: u64) -> (u32, u64) {
+    let lead = bytes[at].to_u32()
+    let (len, bits): (u64, u32) = if lead < 0x80 {
+        (1, lead)
+    } else if lead < 0xE0 {
+        (2, lead & 0x1F)
+    } else if lead < 0xF0 {
+        (3, lead & 0x0F)
+    } else {
+        (4, lead & 0x07)
+    }
+    let end = std.num.min(at + len, to)
+    let c = bits
+    for i in (at + 1)..end { c = (c << 6) | (bytes[i].to_u32() & 0x3F) }
+    (c, end)
+}
+
+/// Lines filled word by word, all in ems.
+@derive(Copy)
+priv struct Lines {
+    room: f32,
+    count: u64 = 1,
+    width: f32 = 0.0,
+    widest: f32 = 0.0,
+}
+
+priv fn break_line(mut lines: Lines) {
+    lines.widest = std.num.max(lines.widest, lines.width)
+    lines.count += 1
+    lines.width = 0.0
+}
+
+/// Sets a word after `gap` of space. One wider than a line is broken inside.
+priv fn set_word(mut lines: Lines, bytes: Vec<u8>, from: u64, to: u64, gap: f32, face: u8) {
+    let word = advance_of(bytes, from, to, face)
+    if lines.width > 0.0 && lines.width + gap + word > lines.room { break_line(mut lines) } else { lines.width += gap }
+    if word <= lines.room {
+        lines.width += word
+        return
+    }
+    let at = from
+    while at < to {
+        let (c, next) = char_at(bytes, at, to)
+        let advance = char_advance(c, face)
+        if lines.width > 0.0 && lines.width + advance > lines.room { break_line(mut lines) }
+        lines.width += advance
+        at = next
+    }
+}
+
+/// Breaks the text from `from` up to `to` into lines with `room` ems each.
+priv fn fill_lines(bytes: Vec<u8>, from: u64, to: u64, face: u8, room: f32) -> Lines {
+    let space = char_advance(0x20, face)
+    // A hair more room, so a box made for one line's width still holds that line
+    let lines = Lines { room: room + 0.001 }
+    let gap: f32 = 0.0
+    let word = from
+    let i = from
+    while i <= to {
+        let c = if i < to { bytes[i] } else { ' ' }
+        if c == ' ' || c == '\n' {
+            if i > word {
+                set_word(mut lines, bytes, word, i, gap, face)
+                gap = 0.0
+            }
+            if i < to && c == '\n' {
+                break_line(mut lines)
+                gap = 0.0
+            } else {
+                gap += space
+            }
+            word = i + 1
+        }
+        i += 1
+    }
+    lines
+}
+
+pub fn lines_in(text: str, font: ui.Font, width: f32) -> u64 {
+    let bytes = std.bytes.of_str(text)
+    fill_lines(bytes, 0, bytes.len(), face_of(font), width / font.effective_pt()).count
+}
+
+impl ui.engine.TextSystem for Metrics {
+    fn line(t: Metrics, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.engine.GlyphMetrics {
+        let from = at.to_u64()
+        let size = t.empty(font)
+        ui.engine.GlyphMetrics { w: advance_of(bytes, from, from + len.to_u64(), face_of(font)) * font.effective_pt(), ..size }
+    }
+    fn wrap(t: Metrics, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics {
+        let pt = font.effective_pt()
+        let size = t.empty(font)
+        if !(pt > 0.0) { return size }
+        let lines = fill_lines(bytes, at.to_u64(), at.to_u64() + len.to_u64(), face_of(font), width / pt)
+        ui.engine.GlyphMetrics { w: std.num.max(lines.widest, lines.width) * pt, h: size.h * lines.count.to_f32(), ..size }
+    }
+    fn empty(t: Metrics, font: ui.Font) -> ui.engine.GlyphMetrics {
+        let pt = font.effective_pt()
+        ui.engine.GlyphMetrics { w: 0.0, h: (ASCENT + DESCENT) * pt, base: ASCENT * pt, cap: CAP_HEIGHT * pt }
+    }
+}

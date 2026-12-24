@@ -61,6 +61,7 @@ priv fn update_live(mut s: State, mut c: Step, move msg: LiveMsg) {
 }
 
 priv fn on_event(mut s: State, mut c: Step, move event: api.Event) {
+    if event is .TrackUpdated(_) | .SegmentUpdated(_) | .SegmentDeleted(_) | .SegmentsDeleted(_) | .SelectionDeleted { .. } { reload_slices(s, mut c) }
     match move event {
         .AppLog(entry) => add_log(mut s.logs, entry),
         .LogsCleared => clear_logs(mut s.logs),

@@ -1,0 +1,13 @@
+/// The looks of the interface (`namespace kit`): colours, type, icons and the small controls every page
+/// is built of. It measures text itself, so a page is laid out alike in a browser and in a test.
+Package {
+    name: "kit"
+    caps: []
+    deps: [
+        Dep { name: "ui", allow_ffi: true },
+        Dep { name: "ui.fonts" },
+        Dep { name: "icons" },
+        Dep { name: "api" },
+        Dep { name: "text" },
+    ]
+}

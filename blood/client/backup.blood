@@ -1,0 +1,86 @@
+/// The dialog that saves the whole library to a file, and brings it back from one.
+namespace client
+
+@derive(Copy, Eq, Show)
+pub enum BackupTab { Export, Restore }
+
+pub struct Backup {
+    pub tab: BackupTab = .Export,
+    pub is_exporting: bool = false,
+    pub exported: Option<Report> = .None,
+    /// The file to restore from.
+    pub picked: Option<engine_api.PickedFile> = .None,
+    pub is_restoring: bool = false,
+    pub restored: Option<Report> = .None,
+}
+
+/// How it went.
+@derive(Eq, Show)
+pub struct Report { pub is_failure: bool, pub text: str }
+
+@derive(Copy)
+pub enum BackupMsg {
+    ShowTab { tab: BackupTab },
+    /// The program asks where to, or downloads it.
+    Export,
+    PickFile,
+    /// Replaces the library with the file picked.
+    Restore,
+}
+
+priv fn update_backup(mut s: State, mut c: Step, msg: BackupMsg) {
+    match msg {
+        .ShowTab(tab) => {
+            s.backup.tab = tab
+            if tab == .Export { s.backup.exported = .None } else { s.backup.restored = .None }
+        }
+        .Export => if !s.backup.is_exporting {
+            s.backup.is_exporting = true
+            s.backup.exported = .None
+            ask(mut c, .Exported, .ExportLibrary { destination: "" })
+        },
+        .PickFile => c.effects.push(.PickFiles { purpose: .Backup }),
+        .Restore => if !s.backup.is_restoring && s.backup.picked is .Some(file) {
+            s.backup.is_restoring = true
+            s.backup.restored = .None
+            ask(mut c, .Restored, .RestoreLibrary { file: file.clone() })
+        },
+    }
+}
+
+priv fn pick_backup(mut s: State, move files: Vec<engine_api.PickedFile>) {
+    let first = files.get_cloned(0) ?? return
+    s.backup.picked = .Some(first)
+    s.backup.restored = .None
+}
+
+priv fn on_exported(mut s: State, move outcome: Outcome) {
+    s.backup.is_exporting = false
+    s.backup.exported = .Some(if failure_of(outcome) is .Some(reason) {
+        Report { is_failure: true, text: i18n.backup_modal.export_error(s.locale, reason) }
+    } else {
+        Report { is_failure: false, text: i18n.backup_modal.export_success(s.locale) }
+    })
+}
+
+priv fn on_restored(mut s: State, mut c: Step, move outcome: Outcome) {
+    s.backup.is_restoring = false
+    if failure_of(outcome) is .Some(reason) {
+        s.backup.restored = .Some(Report { is_failure: true, text: i18n.backup_modal.import_error(s.locale, reason) })
+        return
+    }
+    let said: str = if outcome is .Reply(.Restored { result }) { result.message.clone() } else { "" }
+    s.backup.restored = .Some(Report { is_failure: false, text: if said == "" { i18n.backup_modal.import_success(s.locale) } else { said } })
+    s.backup.picked = .None
+    refresh_library(mut s, mut c, .Everything)
+    load_playlists(mut s, mut c)
+    load_home(mut s, mut c)
+}
+
+priv fn failure_of(outcome: Outcome) -> Option<str> {
+    match outcome {
+        .Reply(_) => .None,
+        .Refused { status, message } => .Some(if message == "" { "HTTP $status" } else { message.clone() }),
+        .Unreachable(reason) => .Some(reason.clone()),
+    }
+}

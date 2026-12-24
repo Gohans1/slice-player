@@ -1,0 +1,195 @@
+/// The song playing, over the bottom of the page.
+namespace app
+
+const BAR_W: f32 = 672.0
+const BAR_H: f32 = 56.0
+
+/// A button of the bar that may be on.
+fn bar_button(is_on: bool) -> kit.Button { kit.Button { height: 32.0, is_on, icon_color: if is_on { .Some(kit.ink(kit.RED)) } else { .None } } }
+
+fn player_bar(m: Model, mut v: ui.View<Msg>) {
+    let w = std.num.min(BAR_W, m.main_width() - 24.0)
+    let style = v.style(ui.Style {
+        bg: .Some(kit.ink(kit.PANEL, 0.7)), radius: BAR_H * 0.5, border_w: 1.0, border: .Some(kit.ink(kit.RAISED))
+        frost: 1.0, frost_blur: 16.0, shadow_blur: 12.5, shadow_dy: 16.0, shadow_alpha: 0.18
+    })
+    place(mut v, "player place", m.sidebar_width() + (m.main_width() - w) * 0.5, m.height - 12.0 - BAR_H) { mut v =>
+        v.row("player", ui.Box { style, w: .Fixed(w), h: .Fixed(BAR_H), align: .Center, gap: 12.0, pad: ui.Insets.xy(17.0, 0.0) }) { mut v =>
+            v.on_input() { move ev => if ev.kind is .Down { .. } { .Take } else { .Pass } }
+            if m.client.player.song is .Some(song) { playing(m, song, w, mut v) } else { idle(m, w, mut v) }
+        }
+    }
+}
+
+fn idle(m: Model, w: f32, mut v: ui.View<Msg>) {
+    let box = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED, 0.5)), radius: 10.0 })
+    v.row("info", ui.Box { style: box, h: .Fixed(48.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        kit.icon(mut v, "icon", .Disc, 20.0, kit.ink(kit.SOFT, 0.6))
+        kit.line(mut v, "hint", i18n.player.no_track(m.client.locale), .{ color: kit.ink(kit.SOFT) })
+    }
+    queue_button(m, mut v)
+}
+
+fn queue_button(m: Model, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let is_open = m.is_queue_open()
+    let label = if is_open { i18n.player.close_queue(l) } else { i18n.player.open_queue(l, m.client.player.queue().len()) }
+    kit.icon_button(mut v, "queue", label, .ListMusic, bar_button(is_open), .ToggleQueue)
+}
+
+fn playing(m: Model, song: client.Song, w: f32, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let player = m.client.player
+    let has_queue = player.queue().len() > 0
+    v.row("buttons", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+        let shuffle = bar_button(player.is_shuffle)
+        shuffle.is_disabled = !has_queue
+        let quick = m.client.quick_shuffle()
+        let press: client.Msg = if quick is .Some(id) { .Play(.ShuffleBehindSong { playlist_id: id.clone() }) } else { .Player(.ToggleShuffle) }
+        kit.icon_button(mut v, "shuffle", i18n.player.shuffle(l), .Shuffle, shuffle, .Client(press))
+        v.on_right_click() { at => .Open { popup: .Shuffle, at: pointer(at) } }
+        kit.icon_button(mut v, "previous", i18n.player.previous(l), .SkipBack, .{ height: 32.0, is_icon_solid: true, is_disabled: !has_queue }, .Client(.Player(.Previous)))
+        if player.is_buffering && player.is_playing() {
+            v.row("play", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center }) { mut v =>
+                v.on_click(.Client(.Player(.Toggle)))
+                v.describe(0u8, i18n.player.pause(l))
+                kit.moving_picture(mut v, "icon", kit.SPINNER, 20.0, kit.ink(kit.TEXT))
+            }
+        } else {
+            let is_playing = player.is_playing()
+            let label = if is_playing { i18n.player.pause(l) } else { i18n.player.play(l) }
+            kit.icon_button(mut v, "play", label, if is_playing { .Pause } else { .Play }, .{ height: 32.0, is_icon_solid: true, icon_size: .Some(20.0) }, .Client(.Player(.Toggle)))
+        }
+        kit.icon_button(mut v, "next", i18n.player.next(l), .SkipForward, .{ height: 32.0, is_icon_solid: true, is_disabled: !has_next(player) }, .Client(.Player(.Next)))
+        kit.icon_button(mut v, "repeat", i18n.player.loop_track(l), .Repeat1, bar_button(player.is_loop_track), .Client(.Player(.ToggleLoopTrack)))
+    }
+    song_box(m, song, w - 34.0 - 168.0 - 100.0 - 24.0, mut v)
+    v.row("more", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+        let options = i18n.table.more_actions(l, song.track.title)
+        menu_button(m, mut v, "playlists", options, .Ellipsis, .{ height: 32.0 }, .SongPlaylists, .Above)
+        let is_muted = player.volume() <= 0.0
+        let volume = kit.Button { height: 32.0, icon_color: if is_muted { .Some(kit.ink(kit.RED)) } else { .None } }
+        let label = i18n.player.track_volume_tooltip(l, (player.volume() * 100.0).round().to_u64())
+        menu_button(m, mut v, "volume", label, if is_muted { .VolumeX } else { .Volume2 }, volume, .Volume, .Above)
+        queue_button(m, mut v)
+    }
+}
+
+fn has_next(p: client.Player) -> bool {
+    let count = p.queue().len()
+    if count == 0 { return false }
+    let .Some(index) = p.index else { return true }
+    count > 1 && (p.is_loop_queue || index + 1 < count)
+}
+
+fn song_box(m: Model, song: client.Song, w: f32, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let segment_id: str = song.segment.id.clone()
+    let is_slice = !text.is_full_track_segment(.Some(segment_id))
+    let line = line_of(song.track, if is_slice { .Some(song.segment.clone()) } else { .None }, l)
+    let color = color_of(song.segment.color)
+    let box = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED, 0.5)), radius: 10.0 })
+    v.row("info", ui.Box { style: box, w: .Fixed(w), h: .Fixed(48.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        small_cover(mut v, "cover", line.cover_url, 34.0, 6.0, .Some(color))
+        let room = w - 12.0 - 34.0 - 10.0
+        v.col("words", ui.Box { w: .Fixed(room) }) { mut v =>
+            v.row("top", ui.Box { h: .Fixed(20.0), align: .Center, gap: 8.0 }) { mut v =>
+                v.row("title", ui.Box {}) { mut v =>
+                    v.on_click(.Client(.ShowSong))
+                    v.describe(0u8, i18n.player.jump_to_track(l))
+                    kit.line(mut v, "text", line.track_title, .{ weight: .Semibold })
+                }
+                source_chip(m, mut v)
+            }
+            let detail = kit.Type { size: .Xs2, weight: .Medium, color: kit.ink(if is_slice { kit.BLUE } else { kit.SOFT }) }
+            kit.line(mut v, "detail", if is_slice { line.title } else { line.artist }, detail)
+            seek_bar(m, song, color, room, mut v)
+        }
+    }
+}
+
+/// How many matches of a search the queue plays, if it plays one's.
+fn searched_count(p: client.Player) -> Option<u64> {
+    let origin = p.origin ?? return .None
+    let queued = p.queue().len()
+    if origin is .Search { count, .. } { .Some(std.num.min(count ?? queued, if queued > 0 { queued } else { std.u64.MAX })) } else { .None }
+}
+
+fn source_label(m: Model, name: str) -> str {
+    let l = m.client.locale
+    let player = m.client.player
+    let is_shuffle = player.is_shuffle
+    if searched_count(player) is .Some(count) {
+        let query = if player.origin is .Some(origin) && origin is .Search { query, .. } { query.clone() } else { "" }
+        return match (query == "", is_shuffle) {
+            (true, true) => i18n.player.view_playing_search_generic_shuffled(l, name, count),
+            (true, false) => i18n.player.view_playing_search_generic(l, name, count),
+            (false, true) => i18n.player.view_playing_search_shuffled(l, name, query, count),
+            (false, false) => i18n.player.view_playing_search(l, name, query, count),
+        }
+    }
+    match (player.playlist_id() is .Some(_), is_shuffle) {
+        (true, true) => i18n.player.view_playing_playlist_shuffled(l, name),
+        (true, false) => i18n.player.view_playing_playlist(l, name),
+        (false, true) => i18n.player.playing_playlist_shuffled(l, name),
+        (false, false) => i18n.player.playing_playlist(l, name),
+    }
+}
+
+/// Names what the queue plays from, and goes there.
+fn source_chip(m: Model, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let player = m.client.player
+    let name = m.client.playback_source_name()
+    let style = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED)), hover_bg: .Some(kit.ink(0x2F2E2D)), radius: 6.0 })
+    let dot = v.style(ui.Style { bg: .Some(if player.is_playing() { kit.ink(kit.GREEN) } else { kit.ink(kit.SOFT, 0.6) }), radius: 3.0 })
+    v.row("source", ui.Box { style, w: .Hug, h: .Fixed(20.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+        v.on_click(.Client(.GoToSource))
+        v.describe(0u8, source_label(m, name))
+        v.rect("dot", ui.Box { style: dot, w: .Fixed(6.0), h: .Fixed(6.0) })
+        let type = kit.Type { size: .Xs3, weight: .Medium, color: kit.ink(0xE6E4D9), has_even_digits: true }
+        // As wide as 160 with everything in it
+        let room: f32 = 132.0
+        if player.is_shuffle {
+            kit.icon(mut v, "shuffled", .Shuffle, 10.0, type.color)
+            room -= 14.0
+        }
+        let found = searched_count(player)
+        let count = if found is .Some(n) { "(${i18n.format_number(l, n)})" } else { "" }
+        if count != "" {
+            kit.icon(mut v, "searched", .Search, 10.0, type.color)
+            room -= 18.0 + type.width(count)
+        }
+        kit.line_within(mut v, "name", name, type, room)
+        if count != "" { kit.words(mut v, "count", count, type) }
+    }
+}
+
+fn seek_bar(m: Model, song: client.Song, color: ui.Color, w: f32, mut v: ui.View<Msg>) {
+    let slice = song.segment
+    let length = std.num.max(slice.end_time - slice.start_time, 0.0)
+    let at = std.num.clamp((m.seeking ?? m.client.player.seconds) - slice.start_time, 0.0, length)
+    let clock = "${text.format_time(at)} / ${text.format_time(length)}"
+    let type = kit.Type { size: .Xs2, color: kit.ink(kit.SOFT), has_even_digits: true, align: .Right }
+    let clock_w = type.width(clock).ceil()
+    v.row("seek", ui.Box { h: .Fixed(12.0), align: .Center, gap: 8.0 }) { mut v =>
+        let label = i18n.player.seek_aria(m.client.locale)
+        let slider = kit.Slider { value: if length > 0.0 { at / length } else { 0.0 }, width: w - clock_w - 8.0, color, label }
+        kit.slider(mut v, "slider", slider, 12.0) { slide => .Seek(slide) }
+        kit.words(mut v, "clock", clock, type)
+    }
+}
+
+/// A cover with the song's colour along its lower edge.
+fn small_cover(mut v: ui.View<Msg>, key: str, url: str, side: f32, radius: f32, color: Option<ui.Color>) {
+    let style = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED)), radius, clip_children: true })
+    v.stack(key, ui.Box { style, w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+        kit.picture(mut v, "picture", url, side, side, .Small)
+        if color is .Some(ink) { color_bar(mut v, ink, side, side, 2.0) }
+    }
+}
+
+fn color_bar(mut v: ui.View<Msg>, color: ui.Color, w: f32, h: f32, thickness: f32) {
+    let bar = v.style(ui.Style { bg: .Some(color) })
+    v.col("colour", ui.Box { pad: ui.Insets { top: h - thickness } }) { mut v => v.rect("bar", ui.Box { style: bar, w: .Fixed(w), h: .Fixed(thickness) }) }
+}

@@ -1,0 +1,178 @@
+/// The page open: its parts, drawn as far as they are in view.
+namespace app
+
+fn page(m: Model, mut v: ui.View<Msg>) {
+    let at = m.page.shown()
+    v.col("page", ui.Box { h: .Fixed(m.page_height()) }) { mut v =>
+        v.list("parts", ui.Box { h: .Fixed(m.page_height()) }, at) { mut v =>
+            for i in at.first..at.end { part(m, i, m.blocks[i], mut v) }
+        }
+    }
+    v.on_input() { move ev =>
+        match ev.kind {
+            .Wheel { dy, .. } => .Send(.Scroll { dy }),
+            _ => .Pass,
+        }
+    }
+}
+
+fn part(m: Model, i: u64, block: Block, mut v: ui.View<Msg>) {
+    // A row being dragged keeps its place in the tree, so that it glides to where it goes
+    let key = if block is .Row(row) { row + 1000 } else { i }
+    let glide = v.style(ui.Style { animate: m.drag is .Some(_) })
+    v.col_ix(key, ui.Box { style: glide, h: .Fixed(height_of(m, block)), pad: ui.Insets.xy(PAGE_PAD, 0.0) }) { mut v =>
+        match block {
+            .Gap(_) => {}
+            .Title => title(m, mut v),
+            .PageButtons => page_buttons(m, mut v),
+            .RetryAll => retry_all(m, mut v),
+            .PlaylistHead => playlist_head(m, mut v),
+            .SubPlaylistsHead => sub_playlists_head(m, mut v),
+            .TableHead => table_head(m, mut v),
+            .Row(row) => table_row(m, row, mut v),
+            .Cards(first) => cards(m, first, mut v),
+            .Playlists(first) => playlist_tiles(m, first, mut v),
+            .ShelfHead(shelf) => shelf_head(m, shelf, mut v),
+            .ShelfTiles(shelf) => shelf_tiles(m, shelf, mut v),
+            .ShelfSongs(shelf) => shelf_songs(m, shelf, mut v),
+            .Loading => v.row("loading", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => kit.moving_picture(mut v, "icon", kit.SPINNER, 20.0, kit.ink(kit.SOFT)) },
+            .Nothing => nothing(m, mut v),
+        }
+    }
+}
+
+/// A page's name, how much it lists, and what it is.
+struct PageText { name: str, description: str, count: str = "" }
+
+fn page_text(m: Model) -> PageText {
+    let l = m.client.locale
+    let view = m.client.view
+    let total = view.rows.len()
+    let shown = view.shown.len()
+    let is_filtered = text.trim(view.query) != ""
+    match view.category {
+        .Home => PageText { name: i18n.categories.home(l), description: i18n.categories.home_desc(l) },
+        .Playlists => PageText {
+            name: i18n.categories.playlists(l), description: i18n.categories.playlists_desc(l)
+            count: "(${i18n.playlist.custom_count(l, listed_playlists(m).len())})"
+        },
+        .Library(mode) => PageText {
+            name: mode_name(l, mode)
+            description: match mode {
+                .Mixed => i18n.categories.mixed_desc(l),
+                .SlicesOnly => i18n.categories.slices_desc(l),
+                .OriginalOnly => i18n.categories.tracks_desc(l),
+            }
+            count: match (mode, is_filtered) {
+                (.Mixed, false) => i18n.categories.items_count(l, total),
+                (.Mixed, true) => i18n.categories.items_count_filtered(l, shown, total),
+                (.SlicesOnly, false) => i18n.categories.slices_count(l, total),
+                (.SlicesOnly, true) => i18n.categories.slices_count_filtered(l, shown, total),
+                (.OriginalOnly, false) => i18n.categories.tracks_count(l, total),
+                (.OriginalOnly, true) => i18n.categories.tracks_count_filtered(l, shown, total),
+            }
+        },
+        .Downloading => PageText { name: i18n.categories.downloading(l), description: i18n.categories.downloading_desc(l), count: tracks_text(l, shown, total, is_filtered) },
+        .Errors => PageText { name: i18n.categories.errors(l), description: i18n.categories.errors_desc(l), count: tracks_text(l, shown, total, is_filtered) },
+    }
+}
+
+fn tracks_text(l: i18n.Locale, shown: u64, total: u64, is_filtered: bool) -> str {
+    if is_filtered { i18n.categories.tracks_count_filtered(l, shown, total) } else { i18n.categories.tracks_count(l, total) }
+}
+
+fn title(m: Model, mut v: ui.View<Msg>) {
+    let words = page_text(m)
+    v.row("name", ui.Box { h: .Fixed(34.0), gap: 8.0 }) { mut v =>
+        kit.words(mut v, "text", words.name, .{ size: .Xl2, weight: .Bold })
+        if words.count != "" {
+            // On the name's baseline
+            v.col("count", ui.Box { w: .Hug, pad: ui.Insets { top: 12.0 } }) { mut v =>
+                kit.words(mut v, "text", words.count, .{ color: kit.ink(kit.SOFT), has_even_digits: true })
+            }
+        }
+    }
+    v.spacer("gap", .Fill, .Fixed(4.0))
+    kit.line(mut v, "description", words.description, .{ size: .Xs2, weight: .Semibold, color: kit.ink(kit.SOFT) })
+}
+
+fn page_buttons(m: Model, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let is_empty = m.client.view.shown.len() == 0
+    v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+        kit.button(mut v, "play", i18n.playlist.play(l), .{ look: .Accent, height: 32.0, icon: .Some(.Play), is_icon_solid: true, is_disabled: is_empty }, .Client(.Play(.Page { choice: .Play })))
+        kit.button(mut v, "shuffle", i18n.playlist.shuffle(l), .{ look: .Accent, height: 32.0, icon: .Some(.Shuffle), is_disabled: is_empty }, .Client(.Play(.Page { choice: .Shuffle })))
+        menu_button(m, mut v, "more", i18n.playlist.more_actions(l, page_text(m).name), .Ellipsis, .{ height: 32.0 }, .Page, .BelowStart)
+    }
+}
+
+/// What the page of failed downloads offers.
+fn retry_all(m: Model, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let is_busy = m.client.retry.is_all
+    let style = v.style(ui.Style { bg: .Some(kit.ink(kit.PANEL)), radius: 10.0, border_w: 1.0, border: .Some(kit.ink(kit.RAISED)) })
+    v.row("alert", ui.Box { style, h: .Fixed(67.0), gap: 6.0, pad: ui.Insets { left: 9.0, top: 7.0, right: 9.0 } }) { mut v =>
+        v.col("mark", ui.Box { w: .Hug, pad: ui.Insets { top: 4.0 } }) { mut v => kit.icon(mut v, "icon", .CircleAlert, 14.0, kit.ink(kit.RED)) }
+        v.col("words", ui.Box { gap: 8.0 }) { mut v =>
+            kit.line(mut v, "text", i18n.categories.errors_desc(l), .{ weight: .Medium, color: kit.ink(kit.RED), is_relaxed: true })
+            let label = if is_busy { i18n.categories.retrying_all(l) } else { i18n.categories.retry_all(l, m.client.view.rows.len()) }
+            kit.button(mut v, "retry", label, .{ look: .Danger, height: 24.0, icon: .Some(.RefreshCw), is_disabled: is_busy, is_loading: is_busy }, .Client(.Retry(.All)))
+        }
+    }
+}
+
+/// Why a page lists nothing.
+fn nothing(m: Model, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let view = m.client.view
+    let is_searching = text.trim(view.query) != ""
+    let words: EmptyWords = if view.category == .Home && view.playlist is .None && m.client.home.has_failed {
+        EmptyWords { icon: .TriangleAlert, name: i18n.home.load_failed(l) }
+    } else if view.playlist is .Some(open) && open.items.len() == 0 {
+        let name = if open_playlist(m) is .Some(playlist) { playlist.name.clone() } else { "" }
+        EmptyWords { icon: .Music, name: i18n.library.empty_playlist_title(l), hint: i18n.library.empty_playlist_desc(l, name) }
+    } else if is_searching && view.rows.len() > 0 {
+        if view.playlist is .None && view.category == .Library(.SlicesOnly) {
+            EmptyWords { icon: .SearchX, name: i18n.library.no_slices_search_title(l), hint: i18n.library.no_slices_search_desc(l) }
+        } else {
+            EmptyWords { icon: .SearchX, name: i18n.library.no_results_title(l), hint: i18n.library.no_results_desc(l) }
+        }
+    } else {
+        match view.category {
+            .Downloading => EmptyWords { icon: .Check, is_good_news: true, name: i18n.categories.no_downloading_title(l), hint: i18n.categories.no_downloading_desc(l) },
+            .Errors => EmptyWords { icon: .Check, is_good_news: true, name: i18n.categories.no_errors_title(l), hint: i18n.categories.no_errors_desc(l) },
+            .Library(.SlicesOnly) => EmptyWords { icon: .Scissors, name: i18n.library.no_slices_title(l), hint: i18n.library.no_slices_desc(l) },
+            _ => EmptyWords { icon: .Music, name: i18n.library.empty_library_title(l), hint: i18n.library.empty_library_desc(l) },
+        }
+    }
+    let can_clear = words.icon == .SearchX
+    empty_note(words, mut v) { mut v =>
+        if can_clear { kit.button(mut v, "clear", i18n.library.clear_search(l), .{ look: .Outline }, .Client(.View(.Search { query: "" }))) }
+    }
+}
+
+/// What stands where there is nothing to list.
+struct EmptyWords {
+    icon: icons.Icon,
+    is_good_news: bool = false,
+    name: str,
+    hint: str = "",
+    /// How wide the hint may get.
+    room: f32 = 384.0,
+}
+
+@inline
+fn empty_note(words: EmptyWords, mut v: ui.View<Msg>, action: (mut ui.View<Msg>) -> ()) {
+    let plate = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED)), radius: 8.0 })
+    v.col("empty", ui.Box { align: .Center, gap: 16.0, pad: ui.Insets.all(24.0) }) { mut v =>
+        v.col("words", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+            v.row("icon", ui.Box { style: plate, w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center }) { mut v =>
+                kit.icon(mut v, "icon", words.icon, 16.0, kit.ink(if words.is_good_news { kit.GREEN } else { kit.TEXT }))
+            }
+            v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
+            kit.words(mut v, "name", words.name, .{ size: .Sm, weight: .Medium })
+            if words.hint != "" { kit.balanced(mut v, "hint", words.hint, .{ color: kit.ink(kit.SOFT), is_relaxed: true }, words.room) }
+        }
+        action(mut v)
+    }
+}

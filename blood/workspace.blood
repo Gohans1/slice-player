@@ -1,1 +1,35 @@
-Workspace { members: ["api", "winsqlite", "store", "media", "i18n", "icons", "text", "ingest", "engine_api", "engine", "playback", "audio_out", "client"] }
+Workspace {
+    members: [
+        "api",
+        "winsqlite",
+        "store",
+        "media",
+        "i18n",
+        "icons",
+        "text",
+        "ingest",
+        "engine_api",
+        "engine",
+        "playback",
+        "audio_out",
+        "client",
+        "server",
+        "kit",
+        "app",
+        "web",
+        "pkg/abi",
+        "pkg/ui",
+        "pkg/ui/authority",
+        "pkg/ui/doc",
+        "pkg/ui/fonts",
+        "pkg/ui/handoff",
+        "pkg/ui/render_plan",
+        "pkg/ui/tokens",
+        "pkg/ui/web",
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] },
+        Grant { via: ["http", "tls"], caps: [.Fs] },
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] },
+    ]
+}

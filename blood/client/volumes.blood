@@ -30,6 +30,7 @@ priv fn set_track_volume(mut s: State, mut c: Step, track_id: str, volume: f64) 
         }
         s.player.song = .Some(song)
     }
+    if s.studio is .Some(studio) && studio.track.id == track_id { tell_studio(mut c, .SetVolume(safe)) }
     s.volume_changes += 1
     let change = s.volume_changes
     s.volumes.insert(track_id.clone(), PendingVolume { volume: safe, change, save: .Waiting })

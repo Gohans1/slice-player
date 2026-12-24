@@ -1,0 +1,32 @@
+/// Getting tracks again whose download failed.
+namespace client
+
+pub struct Retry {
+    /// The tracks asked for again one by one, until the engine has answered.
+    pub tracks: Set<str> = Set.new(),
+    /// All of them were asked for.
+    pub is_all: bool = false,
+}
+
+pub enum RetryMsg {
+    Track { id: str },
+    All,
+}
+
+priv fn update_retry(mut s: State, mut c: Step, msg: RetryMsg) {
+    match msg {
+        .Track(id) => if s.retry.tracks.insert(id.clone()) { ask(mut c, .Retried { track_id: .Some(id.clone()) }, .RetryTrack { id: id.clone() }) },
+        .All => if !s.retry.is_all {
+            s.retry.is_all = true
+            ask(mut c, .Retried { track_id: .None }, .RetryTracks { ids: .None })
+        },
+    }
+}
+
+priv fn on_retried(mut s: State, mut c: Step, track_id: Option<str>, outcome: Outcome) {
+    if track_id is .Some(id) { let _ = s.retry.tracks.remove(id) } else { s.retry.is_all = false }
+    // A download that failed again says why on its track
+    let has_failed_again = track_id is .Some(_) && outcome is .Refused { status: 400, .. }
+    if !has_failed_again { let _ = is_saved(mut s, c.at, outcome, .RetryDownload) }
+    refresh_soon(mut s, mut c, .Tracks, 0)
+}

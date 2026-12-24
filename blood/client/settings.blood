@@ -83,6 +83,11 @@ priv fn on_settings(mut s: State, mut c: Step, outcome: Outcome) {
     if s.is_library_whole { restore_queue(mut s, mut c) }
 }
 
+priv fn set_language(mut s: State, code: str) {
+    s.locale = i18n.Language.of(code).locale
+    save_setting(mut s, i18n.STORAGE_KEY, code)
+}
+
 /// A setting that was changed since the program started counts as missing: the change is newer.
 priv fn stored_text(settings: Settings, values: std.json.Value, key: str) -> Option<str> {
     if settings.waiting.contains(key) { return .None }

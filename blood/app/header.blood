@@ -1,0 +1,120 @@
+/// The bar above the page: how it is sorted and shown, adding music, and the volume.
+namespace app
+
+fn header(m: Model, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let view = m.client.view
+    let is_named = m.main_width() >= 1152.0
+    let are_adds_named = m.main_width() >= 896.0
+    let edge = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED, 0.8)) })
+    v.col("header", ui.Box { h: .Fixed(HEADER_H) }) { mut v =>
+        v.row("tools", ui.Box { h: .Fixed(HEADER_H - 1.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(PAGE_PAD, 0.0) }) { mut v =>
+            kit.icon_button(mut v, "sidebar", i18n.nav.playlists_tooltip(l), .PanelLeft, .{ height: 24.0 }, .ToggleSidebar)
+            v.space()
+            if view.sort() is .Some(mode) { sort_buttons(l, mode, view.playlist is .Some(_), is_named, mut v) }
+            if view.category != .Home || view.playlist is .Some(_) {
+                v.row("shown as", ui.Box { w: .Hug }) { mut v =>
+                    segment(mut v, "grid", i18n.library.grid_tooltip(l), if is_named { i18n.library.grid(l) } else { "" }, .LayoutGrid, view.is_grid, .First, .Client(.View(.SetGrid { is_grid: true })))
+                    segment(mut v, "list", i18n.library.table_tooltip(l), if is_named { i18n.library.table(l) } else { "" }, .List, !view.is_grid, .Last, .Client(.View(.SetGrid { is_grid: false })))
+                }
+            }
+            add_button(mut v, "add files", i18n.nav.add_flac_tooltip(l), if are_adds_named { i18n.nav.add_flac(l) } else { "" }, false, .Client(.Import(.PickSongs))) { mut v => kit.icon(mut v, "icon", .FolderPlus, 12.0, kit.ink(kit.CYAN)) }
+            add_button(mut v, "add youtube", i18n.nav.add_youtube(l), if are_adds_named { i18n.nav.add_youtube(l) } else { "" }, m.client.youtube.is_running(), .Client(.Dialog(.ShowYoutube))) { mut v => youtube_logo(mut v, 12.0) }
+            if m.width >= WIDE { master_volume(m, mut v) }
+        }
+        v.rect("edge", ui.Box { style: edge, h: .Fixed(1.0) })
+    }
+}
+
+/// Where a button stands in a group of joined ones.
+@derive(Copy, Eq)
+enum Joint { First, Middle, Last }
+
+/// One of a group of joined buttons, of which one is on. `name` is written on it, if there is room for one.
+fn segment(mut v: ui.View<Msg>, key: str, label: str, name: str, icon: icons.Icon, is_on: bool, joint: Joint, move msg: Msg) {
+    let left: f32 = if joint == .First { 8.0 } else { 0.0 }
+    let right: f32 = if joint == .Last { 8.0 } else { 0.0 }
+    let line = v.style(ui.Style { bg: .Some(kit.ink(kit.ACTIVE)), radii: .Some(ui.CornerRadii { tl: left, tr: right, br: right, bl: left }) })
+    // One point less than the line around it, on the sides that have one
+    let inner_left = std.num.max(left - 1.0, 0.0)
+    let inner_right = std.num.max(right - 1.0, 0.0)
+    let face = v.style(ui.Style {
+        bg: .Some(kit.ink(if is_on { kit.RAISED } else { kit.BG }))
+        hover_bg: .Some(kit.ink(kit.RAISED))
+        radii: .Some(ui.CornerRadii { tl: inner_left, tr: inner_right, br: inner_right, bl: inner_left })
+    })
+    let start: f32 = if joint == .First { 1.0 } else { 0.0 }
+    let type = kit.Type { weight: .Medium }
+    let name_w = if name == "" { 0.0 } else { type.width(name) + 4.0 }
+    v.row(key, ui.Box { style: line, w: .Fixed(33.0 + start + name_w), h: .Fixed(28.0), pad: ui.Insets { left: start, top: 1.0, right: 1.0, bottom: 1.0 } }) { mut v =>
+        v.row("face", ui.Box { style: face, h: .Fill, align: .Center, justify: .Center, gap: 4.0 }) { mut v =>
+            v.on_click(msg)
+            v.describe(if is_on { ui.SELECTED } else { 0u8 }, label)
+            kit.icon(mut v, "icon", icon, 16.0, kit.ink(kit.TEXT))
+            if name != "" { kit.words(mut v, "name", name, type) }
+        }
+    }
+}
+
+priv fn sort_buttons(l: i18n.Locale, mode: text.PlaylistSortMode, has_manual: bool, is_named: bool, mut v: ui.View<Msg>) {
+    v.row("sorted", ui.Box { w: .Hug }) { mut v =>
+        if has_manual { segment(mut v, "manual", i18n.playlist.sort_manual_tooltip(l), if is_named { i18n.playlist.sort_manual(l) } else { "" }, .ArrowUpDown, mode == .Manual, .First, .Client(.View(.Sort(.Manual)))) }
+        segment(mut v, "newest", i18n.playlist.sort_newest_tooltip(l), if is_named { i18n.playlist.sort_newest(l) } else { "" }, .ArrowDownNarrowWide, mode == .Newest, if has_manual { .Middle } else { .First }, .Client(.View(.Sort(.Newest))))
+        segment(mut v, "oldest", i18n.playlist.sort_oldest_tooltip(l), if is_named { i18n.playlist.sort_oldest(l) } else { "" }, .ArrowUpNarrowWide, mode == .Oldest, .Middle, .Client(.View(.Sort(.Oldest))))
+        segment(mut v, "random", i18n.playlist.sort_random_tooltip(l), if is_named { i18n.playlist.sort_random(l) } else { "" }, .Shuffle, mode == .Random, .Last, .Client(.View(.Sort(.Random))))
+    }
+}
+
+fn add_button(mut v: ui.View<Msg>, key: str, label: str, name: str, is_busy: bool, move msg: Msg, picture: |mut ui.View<Msg>| -> ()) {
+    let style = v.style(ui.Style {
+        radius: 8.0, border_w: 1.0, border: .Some(kit.ink(kit.RAISED)), bg: .Some(kit.ink(kit.ACTIVE, 0.3)), hover_bg: .Some(kit.ink(kit.ACTIVE, 0.5))
+    })
+    let type = kit.Type { weight: .Medium }
+    let name_w = if name == "" { 0.0 } else { type.width(name) + 4.0 }
+    v.row(key, ui.Box { style, w: .Fixed(28.0 + name_w + if is_busy { 16.0 } else { 0.0 }), h: .Fixed(24.0), gap: 4.0, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(msg)
+        v.describe(0u8, label)
+        picture(mut v)
+        if name != "" { kit.words(mut v, "name", name, type) }
+        if is_busy { kit.moving_picture(mut v, "busy", kit.SPINNER, 12.0, kit.ink(kit.TEXT)) }
+    }
+}
+
+/// A red screen with a play sign.
+fn youtube_logo(mut v: ui.View<Msg>, size: f32) {
+    // Drawn for 12 by 12
+    let k = size / 12.0
+    v.canvas_static("logo", ui.Size { w: size, h: size }) { mut c =>
+        let middle = ui.canvas.Pt.new(size * 0.5, size * 0.5)
+        c.path(middle, ui.canvas.PathStyle { ink: kit.ink(kit.RED), fill: true }) { mut p =>
+            p.move_to(ui.canvas.Pt.new(1.8 * k, 1.9 * k))
+            p.line_to(ui.canvas.Pt.new(10.2 * k, 1.9 * k))
+            p.cubic_to(ui.canvas.Pt.new(11.4 * k, 1.9 * k), ui.canvas.Pt.new(12.0 * k, 2.6 * k), ui.canvas.Pt.new(12.0 * k, 3.8 * k))
+            p.line_to(ui.canvas.Pt.new(12.0 * k, 8.2 * k))
+            p.cubic_to(ui.canvas.Pt.new(12.0 * k, 9.4 * k), ui.canvas.Pt.new(11.4 * k, 10.1 * k), ui.canvas.Pt.new(10.2 * k, 10.1 * k))
+            p.line_to(ui.canvas.Pt.new(1.8 * k, 10.1 * k))
+            p.cubic_to(ui.canvas.Pt.new(0.6 * k, 10.1 * k), ui.canvas.Pt.new(0.0 * k, 9.4 * k), ui.canvas.Pt.new(0.0 * k, 8.2 * k))
+            p.line_to(ui.canvas.Pt.new(0.0 * k, 3.8 * k))
+            p.cubic_to(ui.canvas.Pt.new(0.0 * k, 2.6 * k), ui.canvas.Pt.new(0.6 * k, 1.9 * k), ui.canvas.Pt.new(1.8 * k, 1.9 * k))
+            p.close()
+        }
+        c.path(middle, ui.canvas.PathStyle { ink: kit.ink(kit.PANEL), fill: true }) { mut p =>
+            p.move_to(ui.canvas.Pt.new(4.8 * k, 4.2 * k))
+            p.line_to(ui.canvas.Pt.new(7.9 * k, 6.0 * k))
+            p.line_to(ui.canvas.Pt.new(4.8 * k, 7.8 * k))
+            p.close()
+        }
+    }
+}
+
+fn master_volume(m: Model, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let volume = m.client.player.master_volume
+    let is_muted = volume <= 0.0
+    v.row("volume", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+        let button = kit.Button { icon_color: if is_muted { .Some(kit.ink(kit.RED)) } else { .None } }
+        kit.icon_button(mut v, "mute", if is_muted { i18n.nav.unmute_all(l) } else { i18n.nav.mute_all(l) }, if is_muted { .VolumeX } else { .Volume2 }, button, .ToggleMasterMute)
+        let label = i18n.nav.master_volume_tooltip(l, (volume * 100.0).round().to_u64())
+        kit.slider(mut v, "slider", kit.Slider { value: volume, width: 80.0, label }, 28.0) { slide => .Client(.Player(.SetMasterVolume { volume: slide.value })) }
+    }
+}

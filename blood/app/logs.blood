@@ -1,0 +1,296 @@
+/// System Logs: a drawer at the window's right edge.
+namespace app
+
+const LOGS_W: f32 = 672.0
+const LOGS_HEAD_H: f32 = 97.0
+const LOGS_TOOLS_H: f32 = 91.0
+const LOGS_FOOT_H: f32 = 33.0
+/// Above and below the entries, scrolling with them.
+const LOGS_PAD: f32 = 12.0
+const LOG_CARD_W: f32 = 637.0
+/// From one card to the next.
+const LOG_GAP: f32 = 6.0
+/// Left of a card's text: its border, its padding and its icon.
+const LOG_INDENT: f32 = 31.0
+const LOG_DETAILS_PAD: f32 = 8.0
+/// This close to its end, the list follows new entries.
+const NEAR_END: f32 = 40.0
+
+/// The entries in the drawer, laid out for what is asked of them.
+struct LogList {
+    /// Places in `Logs.items`.
+    rows: Vec<u64> = [],
+    list: ui.VList,
+    /// How high all of it is.
+    whole: f32 = 0.0,
+    /// What it was laid out for.
+    asked: LogsAsked = LogsAsked {},
+}
+
+@derive(Eq)
+struct LogsAsked {
+    is_open: bool = false,
+    filter: client.LogFilter = .All,
+    query: str = "",
+    items: u64 = 0,
+    last: str = "",
+    expanded: u64 = 0,
+}
+
+fn logs_asked(m: Model) -> LogsAsked {
+    let logs = m.client.logs
+    if !logs.is_open { return LogsAsked {} }
+    let items = logs.items.len()
+    LogsAsked {
+        is_open: true, filter: logs.filter, query: logs.query.clone(), items
+        last: if items > 0 { logs.items[items - 1].entry.id.clone() } else { "" }, expanded: logs.expanded.len()
+    }
+}
+
+fn Model.logs_height(m: Model) -> f32 { std.num.max(m.height - LOGS_HEAD_H - LOGS_TOOLS_H - LOGS_FOOT_H, 60.0) }
+
+/// Lays the entries out again where something about them changed. The list stays at its end while it follows.
+fn arrange_logs(mut m: Model) {
+    let asked = logs_asked(m)
+    if asked == m.logs.asked { return }
+    let view = m.logs_height()
+    let before = m.logs.asked
+    let offset = m.logs.list.offset()
+    let was_at_end = m.logs.whole - view - ui.engine.points(offset) <= NEAR_END
+    let is_searched = before.is_open && before.query != asked.query
+    let is_filtered = before.filter != asked.filter
+    let has_new = !before.is_open || before.items != asked.items || before.last != asked.last
+
+    let rows: Vec<u64> = if asked.is_open { m.client.logs.shown() } else { [] }
+    let heights: Vec<f32> = [LOGS_PAD]
+    for row in rows { heights.push(log_height(m.client.logs, row)) }
+    heights.push(LOGS_PAD)
+    let whole: f32 = 0.0
+    for height in heights { whole += height }
+    let count = heights.len()
+    let list = ui.VList.from(count, 0, heights.map { height => ui.engine.units(height) }, [false for _ in 0..count], view, 200.0)
+    let is_following = m.client.logs.is_following && (is_filtered || has_new && was_at_end)
+    let to = if is_searched { 0 } else if is_following { ui.engine.units(whole) } else if is_filtered { 0 } else { offset }
+    let _ = list.scroll_to(to)
+    m.logs = LogList { rows, list, whole, asked }
+}
+
+fn log_message(entry: api.LogEntry) -> (kit.Type, f32) {
+    let room = LOG_CARD_W - LOG_INDENT - 9.0
+    (.{ weight: .Mono, is_relaxed: true }, if entry.details is .Some(_) { room - 28.0 } else { room })
+}
+
+fn log_details() -> kit.Type { .{ size: .Xs2, weight: .Mono, color: kit.ink(kit.SOFT) } }
+
+fn details_text(details: std.json.Value) -> str {
+    match details {
+        .Str(plain) => plain.clone(),
+        _ => {
+            let whole = details.encode()
+            std.json.format_pretty(whole) catch { std.json.Bad { .. } => whole }
+        }
+    }
+}
+
+fn details_height(details: std.json.Value) -> f32 {
+    1.0 + LOG_DETAILS_PAD * 2.0 + log_details().height(details_text(details), LOG_CARD_W - 18.0 - LOG_DETAILS_PAD * 2.0)
+}
+
+fn log_height(logs: client.Logs, row: u64) -> f32 {
+    let entry = logs.items[row].entry
+    let (type, room) = log_message(entry)
+    let h = 18.0 + 22.0 + type.height(entry.message, room) + LOG_GAP
+    if entry.details is .Some(details) && logs.expanded.contains(entry.id) { h += 8.0 + details_height(details) }
+    h
+}
+
+fn logs_drawer(m: Model, mut v: ui.View<Msg>) {
+    if !m.client.logs.is_open { return }
+    let w = std.num.min(LOGS_W, m.width - SCROLLBAR_W)
+    let scrim = v.style(ui.Style { overlay: true, bg: .Some(kit.ink(0x000000, 0.8)), frost: 1.0, frost_blur: 4.0 })
+    let panel = v.style(ui.Style { bg: .Some(kit.ink(kit.PANEL)) })
+    let edge = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED)) })
+    v.stack("logs", ui.Box { style: scrim, w: .Fixed(m.width), h: .Fixed(m.height) }) { mut v =>
+        v.on_click(.Client(.Logs(.Close)))
+        v.key(.Escape, .{}, .Escape)
+        v.key(.F { n: 2 }, .{}, .Client(.Logs(.Toggle)))
+        place(mut v, "place", m.width - SCROLLBAR_W - w, 0.0) { mut v =>
+            v.stack("panel", ui.Box { style: panel, w: .Fixed(w), h: .Fixed(m.height) }) { mut v =>
+                v.col("parts", ui.Box { h: .Fill, pad: ui.Insets { left: 1.0 } }) { mut v =>
+                    logs_head(m, mut v)
+                    v.rect("line", ui.Box { style: edge, h: .Fixed(1.0) })
+                    logs_tools(m, w, mut v)
+                    v.rect("line below", ui.Box { style: edge, h: .Fixed(1.0) })
+                    if m.logs.rows.len() == 0 { no_logs(m, mut v) } else { log_rows(m, mut v) }
+                    v.rect("foot line", ui.Box { style: edge, h: .Fixed(1.0) })
+                    logs_foot(m, mut v)
+                }
+                v.rect("edge", ui.Box { style: edge, w: .Fixed(1.0), h: .Fill })
+            }
+            v.on_input() { move ev => if ev.kind is .Down { .. } { .Take } else { .Pass } }
+        }
+    }
+}
+
+fn logs_head(m: Model, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let logs = m.client.logs
+    let plate = v.style(ui.Style { radius: 8.0, border_w: 1.0, border: .Some(kit.ink(kit.RED, 0.2)), bg: .Some(kit.ink(kit.RED, 0.1)) })
+    v.row("head", ui.Box { h: .Fixed(LOGS_HEAD_H - 1.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        v.row("mark", ui.Box { style: plate, w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center }) { mut v => kit.icon(mut v, "icon", .Terminal, 16.0, kit.ink(kit.RED)) }
+        v.col("words", ui.Box {}) { mut v =>
+            v.row("title", ui.Box { h: .Fixed(22.0), align: .Center, gap: 8.0 }) { mut v =>
+                kit.words(mut v, "text", i18n.logs.title(l), .{ size: .Sm, weight: .Medium })
+                kit.badge(mut v, "count", i18n.format_number(l, logs.count(.All)), .{ color: kit.ink(0xE6E4D9) })
+                let errors = logs.count(.Error)
+                if errors > 0 { kit.badge(mut v, "errors", i18n.logs.errors_count(l, errors), .{ color: kit.ink(kit.RED), bg: kit.ink(kit.RED, 0.2) }) }
+            }
+            kit.paragraph(mut v, "description", i18n.logs.description(l), .{ color: kit.ink(kit.SOFT), is_relaxed: true })
+        }
+        let has_none = m.logs.rows.len() == 0
+        v.row("buttons", ui.Box { w: .Hug, gap: 6.0, pad: ui.Insets { left: 6.0 } }) { mut v =>
+            kit.button(mut v, "follow", i18n.logs.auto_scroll(l), .{ look: .Outline, height: 32.0, icon: .Some(.ArrowDownToLine), is_on: logs.is_following }, .Client(.Logs(.ToggleFollowing)))
+            if logs.is_copied {
+                kit.button(mut v, "copy", i18n.logs.copied(l), .{ look: .Outline, height: 32.0, icon: .Some(.Check), icon_color: .Some(kit.ink(kit.GREEN)) }, .Client(.Logs(.CopyShown)))
+            } else {
+                kit.button(mut v, "copy", i18n.logs.copy(l), .{ look: .Outline, height: 32.0, icon: .Some(.Copy), is_disabled: has_none }, .Client(.Logs(.CopyShown)))
+            }
+            kit.button(mut v, "clear", i18n.logs.clear(l), .{ height: 32.0, icon: .Some(.Trash), is_disabled: logs.items.len() == 0 }, .Client(.Logs(.Clear)))
+            kit.icon_button(mut v, "close", i18n.logs.close(l), .X, .{ height: 32.0 }, .Client(.Logs(.Close)))
+        }
+    }
+}
+
+fn logs_tools(m: Model, w: f32, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let logs = m.client.logs
+    v.col("tools", ui.Box { h: .Fixed(LOGS_TOOLS_H - 1.0), gap: 14.0, pad: ui.Insets.all(LOGS_PAD) }) { mut v =>
+        v.row("filters", ui.Box { gap: 8.0 }) { mut v =>
+            for filter in [client.LogFilter.All, .Download, .Error, .Playback, .System] {
+                let name = match filter {
+                    .All => i18n.logs.filter_all(l),
+                    .Download => i18n.logs.filter_download(l),
+                    .Error => i18n.logs.filter_error(l),
+                    .Playback => i18n.logs.filter_playback(l),
+                    .System => i18n.logs.filter_system(l),
+                }
+                log_filter(l, name, logs.count(filter), logs.filter == filter, filter, mut v)
+            }
+        }
+        let field = Field { w: w - 1.0 - LOGS_PAD * 2.0, label: i18n.logs.search_placeholder(l), value: logs.query.clone(), icon: .Some(.Search) }
+        field_box(m, mut v, "search", field, |move typed| .Client(.Logs(.SetQuery { query: typed }))) { mut v =>
+            if logs.query != "" { kit.icon_button(mut v, "clear", i18n.nav.clear_search(l), .X, .{ height: 20.0, icon_size: .Some(12.0) }, .Client(.Logs(.SetQuery { query: "" }))) }
+        }
+    }
+}
+
+fn log_filter(l: i18n.Locale, name: str, count: u64, is_on: bool, filter: client.LogFilter, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style {
+        radius: 8.0, border_w: 1.0, border: .Some(kit.ink(kit.ACTIVE)), bg: if is_on { .Some(kit.ink(kit.RAISED)) } else { .None }, hover_bg: .Some(kit.ink(kit.RAISED))
+    })
+    v.row(name, ui.Box { style, w: .Hug, h: .Fixed(24.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+        v.on_click(.Client(.Logs(.SetFilter(filter))))
+        v.describe(if is_on { ui.SELECTED } else { 0u8 }, name)
+        kit.words(mut v, "name", name, .{ size: .Xs3, weight: .Medium })
+        let badge = if filter == .Error && count > 0 { kit.Badge { color: kit.ink(kit.RED), bg: kit.ink(kit.RED, 0.2) } } else { kit.Badge { color: kit.ink(0xE6E4D9) } }
+        kit.badge(mut v, "count", i18n.format_number(l, count), badge)
+    }
+}
+
+fn no_logs(m: Model, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let plate = v.style(ui.Style { radius: 8.0, bg: .Some(kit.ink(kit.RAISED)) })
+    v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+        v.row("mark", ui.Box { style: plate, w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center }) { mut v => kit.icon(mut v, "icon", .Terminal, 16.0, kit.ink(0xE6E4D9)) }
+        kit.words(mut v, "text", if m.client.logs.items.len() == 0 { i18n.logs.empty_desc(l) } else { i18n.logs.empty_filter(l) }, .{ color: kit.ink(kit.SOFT), is_relaxed: true })
+        if m.client.logs.query != "" { kit.button(mut v, "clear", i18n.library.clear_search(l), .{}, .Client(.Logs(.SetQuery { query: "" }))) }
+    }
+}
+
+fn log_rows(m: Model, mut v: ui.View<Msg>) {
+    let at = m.logs.list.shown()
+    let h = m.logs_height()
+    v.row("rows", ui.Box { h: .Fixed(h) }) { mut v =>
+        v.list("list", ui.Box { h: .Fixed(h) }, at) { mut v =>
+            for place in at.first..at.end {
+                if place == 0 || place > m.logs.rows.len() {
+                    v.col_ix(place, ui.Box { h: .Fixed(LOGS_PAD) }) { mut _v => }
+                } else {
+                    log_row(m, m.logs.rows[place - 1], mut v)
+                }
+            }
+        }
+        list_scrollbar(mut v, m.logs.list, h, m.logs.whole) { dy => .ScrollLogs { dy } }
+    }
+    v.on_input() { move ev =>
+        match ev.kind {
+            .Wheel { dy, .. } => .Send(.ScrollLogs { dy }),
+            _ => .Pass,
+        }
+    }
+}
+
+struct LogLook { name: str, icon: icons.Icon, color: u32 }
+
+fn log_look(level: api.LogLevel) -> LogLook {
+    match level {
+        .Info => LogLook { name: "INFO", icon: .Info, color: kit.BLUE },
+        .Success => LogLook { name: "OK", icon: .CircleCheck, color: kit.GREEN },
+        .Warn => LogLook { name: "WARN", icon: .TriangleAlert, color: kit.YELLOW },
+        .Error => LogLook { name: "ERROR", icon: .CircleAlert, color: kit.RED },
+    }
+}
+
+fn log_row(m: Model, row: u64, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let entry = m.client.logs.items[row].entry
+    let look = log_look(entry.level)
+    let is_plain = entry.level == .Info
+    let card = v.style(ui.Style {
+        radius: 8.0, border_w: 1.0, border: .Some(if is_plain { kit.ink(kit.RAISED, 0.6) } else { kit.ink(look.color, 0.3) })
+        hover_border: .Some(if is_plain { kit.ink(kit.RAISED) } else { kit.ink(look.color, 0.5) }), bg: if is_plain { .None } else { .Some(kit.ink(look.color, 0.05)) }
+    })
+    let category = match entry.category {
+        .Download => i18n.logs.filter_download(l),
+        .Playback => i18n.logs.filter_playback(l),
+        .System => i18n.logs.filter_system(l),
+    }
+    let is_open = m.client.logs.expanded.contains(entry.id)
+    let (type, room) = log_message(entry)
+    let h = log_height(m.client.logs, row)
+    v.col_ix(row + 1000, ui.Box { h: .Fixed(h), pad: ui.Insets { left: LOGS_PAD, bottom: LOG_GAP } }) { mut v =>
+        v.col("card", ui.Box { style: card, w: .Fixed(LOG_CARD_W), h: .Fill, gap: 8.0, pad: ui.Insets.all(9.0) }) { mut v =>
+            v.row("entry", ui.Box { gap: 8.0 }) { mut v =>
+                v.col("mark", ui.Box { w: .Hug, pad: ui.Insets { top: 2.0 } }) { mut v => kit.icon(mut v, "icon", look.icon, 14.0, kit.ink(look.color)) }
+                v.col("words", ui.Box { w: .Fixed(room), gap: 2.0 }) { mut v =>
+                    v.row("facts", ui.Box { h: .Fixed(20.0), align: .Center, gap: 6.0 }) { mut v =>
+                        kit.words(mut v, "time", m.client.log_time(entry.timestamp), .{ size: .Xs2, weight: .Mono, color: kit.ink(kit.TEXT, 0.8) })
+                        let badge = kit.Badge { color: kit.ink(look.color), bg: kit.ink(look.color, 0.15), border: .Some(kit.ink(look.color, 0.3)), weight: .Mono }
+                        if entry.level == .Error { badge = kit.Badge { color: kit.ink(look.color), bg: kit.ink(look.color, 0.2), weight: .Mono } }
+                        kit.badge(mut v, "level", look.name, badge)
+                        kit.badge(mut v, "category", kit.capitals(category), .{ color: kit.ink(0xE6E4D9), weight: .Mono })
+                    }
+                    kit.paragraph(mut v, "message", entry.message, type)
+                }
+                if entry.details is .Some(_) {
+                    let label = if is_open { i18n.logs.collapse_details(l) } else { i18n.logs.view_details(l) }
+                    kit.icon_button(mut v, "details", label, if is_open { .ChevronDown } else { .ChevronRight }, .{ height: 20.0, is_on: is_open }, .Client(.Logs(.ToggleDetails { id: entry.id.clone() })))
+                }
+            }
+            if is_open && entry.details is .Some(details) {
+                let box = v.style(ui.Style { radius: 4.0, bg: .Some(kit.ink(0x000000, 0.3)) })
+                v.col("details box", ui.Box { style: box, pad: ui.Insets { left: LOG_DETAILS_PAD, top: LOG_DETAILS_PAD + 1.0, right: LOG_DETAILS_PAD, bottom: LOG_DETAILS_PAD } }) { mut v =>
+                    kit.paragraph(mut v, "text", details_text(details), log_details())
+                }
+            }
+        }
+    }
+}
+
+fn logs_foot(m: Model, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    v.row("foot", ui.Box { h: .Fixed(LOGS_FOOT_H - 1.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        kit.line(mut v, "hint", i18n.logs.shortcut_hint(l), .{ size: .Xs2, color: kit.ink(kit.SOFT) })
+        kit.words(mut v, "count", i18n.logs.lines_count(l, m.logs.rows.len(), m.client.logs.items.len()), .{ size: .Xs2, weight: .Mono, color: kit.ink(kit.SOFT) })
+    }
+}

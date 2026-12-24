@@ -1,0 +1,358 @@
+/// Slice Studio: cuts one track into slices, on its waveform. It lies over the page, and dialogs open over
+/// it. It listens with a player of its own, so that the queue's song stays where it was.
+namespace client
+
+pub struct Studio {
+    pub track: api.Track,
+    /// How loud the track is along its length, 0 to 1. Empty if that isn't known.
+    pub peaks: Vec<f64> = [],
+    /// The peaks are here, or known to be missing.
+    pub is_loaded: bool = false,
+    /// In their order within the track.
+    pub slices: Vec<api.Segment> = [],
+    /// The slice the user picked last.
+    priv picked: Option<str> = .None,
+    /// Where the playhead is in the track.
+    pub seconds: f64 = 0.0,
+    pub is_playing: bool = false,
+    /// The slice listened to: playing stops where it ends.
+    pub preview: Option<str> = .None,
+    pub status: Option<StudioStatus> = .None,
+    priv status_number: u64 = 0,
+    /// The player's song.
+    priv request: u64 = 0,
+    /// Changes that wait for the hand to rest, by slice.
+    priv unsaved: Map<str, SliceEdit> = Map.new(),
+}
+
+/// How the last change went, for a moment.
+@derive(Copy, Eq, Show)
+pub enum StudioStatus { Created, Renamed, Saved, NotSaved, TooShort }
+
+priv struct SliceEdit {
+    updates: api.SegmentUpdates,
+    /// Numbers the changes, so that the timer of an earlier one is told apart.
+    change: u64,
+    status: StudioStatus,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SliceEdge { Start, End }
+
+pub enum StudioMsg {
+    Open { track_id: str },
+    Close,
+    /// Plays the track from the playhead, or pauses.
+    Toggle,
+    Seek { seconds: f64 },
+    SeekBy { seconds: f64 },
+    Pick { id: str },
+    /// Plays one slice.
+    Preview { id: str },
+    /// Makes a slice that starts at the playhead.
+    Add,
+    Rename { id: str, name: str },
+    /// Moves or trims a slice.
+    SetSpan { id: str, start: f64, end: f64 },
+    Nudge { id: str, edge: SliceEdge, by: f64 },
+    Delete { id: str },
+}
+
+pub const MIN_SLICE_SECONDS: f64 = 0.5
+priv const NEW_SLICE_SECONDS: f64 = 20.0
+priv const SAVE_SLICE_MS: u64 = 400
+priv const SLICE_COLORS: [str; 8] = ["#4385BE", "#3AA99F", "#879A39", "#D0A215", "#DA702C", "#8B7EC8", "#D14D41", "#CE5D97"]
+
+priv fn StudioStatus.shown_ms(status: StudioStatus) -> u64 {
+    match status {
+        .Created | .Renamed | .Saved => 1500,
+        .TooShort => 2000,
+        .NotSaved => 2500,
+    }
+}
+
+/// Which slice is being edited: the one picked, or the first until one is.
+pub fn Studio.selected(studio: Studio) -> Option<u64> {
+    if studio.slices.len() == 0 { return .None }
+    let .Some(id) = studio.picked else { return .Some(0) }
+    .Some(studio.slices.find_index({ slice => slice.id == id }) ?? 0)
+}
+
+priv fn to_hundredths(seconds: f64) -> f64 { (seconds * 100.0).round() / 100.0 }
+
+/// Lifts the studio out, to be changed and put back.
+priv fn update_studio(mut s: State, mut c: Step, move msg: StudioMsg) {
+    if msg is .Open(track_id) { return open_studio(mut s, mut c, track_id) }
+    let .Some(studio) = std.mem.take(mut s.studio) else { return }
+    let length = studio.track.duration
+    match move msg {
+        .Open(_) => {}
+        .Close => return close_studio(mut s, mut c, studio),
+        .Toggle => if studio.is_playing {
+            studio.is_playing = false
+            studio.preview = .None
+            tell_studio(mut c, .Pause)
+        } else {
+            let from = if studio.seconds >= length - 0.05 { 0.0 } else { studio.seconds }
+            play_studio(mut s, mut c, mut studio, from, length)
+        },
+        .Seek(seconds) => seek_studio(mut c, mut studio, seconds),
+        .SeekBy(seconds) => {
+            let to = studio.seconds + seconds
+            seek_studio(mut c, mut studio, to)
+        }
+        .Pick(id) => studio.picked = .Some(id),
+        .Preview(id) => if studio.slices.find_index({ slice => slice.id == id }) is .Some(at) {
+            let (start, end) = (studio.slices[at].start_time, studio.slices[at].end_time)
+            studio.picked = .Some(id.clone())
+            play_studio(mut s, mut c, mut studio, start, end)
+            studio.preview = .Some(id)
+        },
+        .Add => add_slice(mut s, mut c, mut studio),
+        .Rename { id, name } => if studio.slices.find_index({ slice => slice.id == id }) is .Some(at) {
+            studio.slices[at].name = name.clone()
+            edit_slice(mut s, mut c, mut studio, id, api.SegmentUpdates { name: .Some(name) }, .Renamed)
+        },
+        .SetSpan { id, start, end } => set_span(mut s, mut c, mut studio, id, start, end),
+        .Nudge { id, edge, by } => if studio.slices.find_index({ slice => slice.id == id }) is .Some(at) {
+            let (start, end) = (studio.slices[at].start_time, studio.slices[at].end_time)
+            if edge == .Start {
+                set_span(mut s, mut c, mut studio, id, std.num.clamp(start + by, 0.0, std.num.max(end - MIN_SLICE_SECONDS, 0.0)), end)
+            } else {
+                set_span(mut s, mut c, mut studio, id, start, std.num.max(std.num.min(end + by, length), start + MIN_SLICE_SECONDS))
+            }
+        },
+        .Delete(id) => {
+            let _ = studio.unsaved.remove(id)
+            if studio.preview == .Some(id.clone()) { stop_studio(mut c, mut studio) }
+            ask(mut c, .DeletedSlice { id: id.clone() }, .DeleteSegment { id })
+        }
+    }
+    s.studio = .Some(studio)
+}
+
+priv fn tell_studio(mut c: Step, move command: playback.Command) { c.effects.push(.StudioPlayer(command)) }
+
+priv fn next_number(mut s: State) -> u64 {
+    s.studio_numbers += 1
+    s.studio_numbers
+}
+
+priv fn open_studio(mut s: State, mut c: Step, track_id: str) {
+    let .Some(track) = playable(s.library, track_id) else { return }
+    s.studio = .Some(Studio { track: track.to_owned() })
+    update_player(mut s, mut c, .Pause)
+    tell_studio(mut c, .SetMasterVolume(s.player.master_volume))
+    ask(mut c, .StudioTrack { track_id: track_id.clone() }, .GetTrack { id: track_id.clone() })
+    ask(mut c, .StudioSlices { track_id: track_id.clone() }, .ListTrackSegments { track_id: track_id.clone() })
+}
+
+priv fn close_studio(mut s: State, mut c: Step, move studio: Studio) {
+    save_slices(mut c, mut studio)
+    tell_studio(mut c, .Unload)
+    flush_volume(mut s, mut c, studio.track.id)
+}
+
+/// The slices changed somewhere, maybe here.
+priv fn reload_slices(s: State, mut c: Step) {
+    let .Some(studio) = s.studio else { return }
+    let track_id = studio.track.id.clone()
+    ask(mut c, .StudioSlices { track_id: track_id.clone() }, .ListTrackSegments { track_id })
+}
+
+priv fn play_studio(mut s: State, mut c: Step, mut studio: Studio, from: f64, end: f64) {
+    update_player(mut s, mut c, .Pause)
+    studio.request = next_number(mut s)
+    studio.seconds = from
+    studio.is_playing = true
+    studio.preview = .None
+    let volume = if s.library.track(studio.track.id) is .Some(track) { track.volume } else { studio.track.volume }
+    let slice = playback.Slice { start: 0.0, end }
+    tell_studio(mut c, .Play {
+        request: studio.request,
+        segment: playback.Segment { source: studio.track.id.clone(), from, slice, volume: playback.safe_volume(volume) },
+    })
+}
+
+priv fn stop_studio(mut c: Step, mut studio: Studio) {
+    if studio.is_playing { tell_studio(mut c, .Pause) }
+    studio.is_playing = false
+    studio.preview = .None
+}
+
+priv fn seek_studio(mut c: Step, mut studio: Studio, seconds: f64) {
+    studio.seconds = to_hundredths(std.num.clamp(seconds, 0.0, std.num.max(studio.track.duration, 0.0)))
+    if !studio.is_playing { return }
+    if studio.preview is .Some(_) { tell_studio(mut c, .SetSlice(playback.Slice { start: 0.0, end: studio.track.duration })) }
+    studio.preview = .None
+    tell_studio(mut c, .Seek { seconds: studio.seconds })
+}
+
+priv fn on_studio_playback(mut s: State, event: playback.Event) {
+    let .Some(studio) = std.mem.take(mut s.studio) else { return }
+    match event {
+        .Time { request, seconds } => if request == studio.request { studio.seconds = seconds },
+        .Ended(request) => if request == studio.request {
+            let end = studio.track.duration
+            if studio.preview is .Some(id) && studio.slices.find_index({ slice => slice.id == id }) is .Some(at) { end = studio.slices[at].end_time }
+            studio.seconds = end
+            studio.is_playing = false
+            studio.preview = .None
+        },
+        .Failed { request, .. } => if request == studio.request {
+            studio.is_playing = false
+            studio.preview = .None
+        },
+        _ => {}
+    }
+    s.studio = .Some(studio)
+}
+
+priv fn tell_status(mut s: State, mut c: Step, mut studio: Studio, status: StudioStatus) {
+    studio.status = .Some(status)
+    studio.status_number = next_number(mut s)
+    start_timer(mut c, .ForgetStudioStatus { number: studio.status_number }, status.shown_ms())
+}
+
+/// The number in a name like "Slice 3", in either language.
+priv fn slice_number(name: str) -> u64 {
+    let lower = std.text.ascii_lower_str(name)
+    let digits = if lower.starts_with("slice ") { lower.replace("slice ", "") } else { lower.replace("đoạn ", "").replace("Đoạn ", "") }
+    std.num.parse_u64(text.trim(digits)) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+}
+
+priv fn add_slice(mut s: State, mut c: Step, mut studio: Studio) {
+    let length = studio.track.duration
+    let start = to_hundredths(studio.seconds)
+    if start > length - MIN_SLICE_SECONDS { start = std.num.max(length - NEW_SLICE_SECONDS, 0.0) }
+    let end = std.num.min(to_hundredths(start + NEW_SLICE_SECONDS), length)
+    if end - start < MIN_SLICE_SECONDS { return tell_status(mut s, mut c, mut studio, .TooShort) }
+    let number: u64 = 1
+    for slice in studio.slices { number = std.num.max(number, slice_number(slice.name) + 1) }
+    ask(mut c, .CreatedSlice { track_id: studio.track.id.clone() }, .CreateSegment {
+        track_id: studio.track.id.clone(),
+        name: i18n.studio.default_name(s.locale, number),
+        start_time: start,
+        end_time: end,
+        color: .Some(SLICE_COLORS[(number - 1) % SLICE_COLORS.len()].clone()),
+    })
+}
+
+priv fn set_span(mut s: State, mut c: Step, mut studio: Studio, id: str, start: f64, end: f64) {
+    let at = studio.slices.find_index({ slice => slice.id == id }) ?? return
+    let (from, to) = (to_hundredths(start), to_hundredths(end))
+    if studio.slices[at].start_time == from && studio.slices[at].end_time == to { return }
+    studio.slices[at].start_time = from
+    studio.slices[at].end_time = to
+    if studio.preview == .Some(id.clone()) { tell_studio(mut c, .SetSlice(playback.Slice { start: 0.0, end: to })) }
+    edit_slice(mut s, mut c, mut studio, id, api.SegmentUpdates { start_time: .Some(from), end_time: .Some(to) }, .Saved)
+}
+
+/// Saves `updates` once the slice has been left alone for a moment.
+priv fn edit_slice(mut s: State, mut c: Step, mut studio: Studio, id: str, updates: api.SegmentUpdates, status: StudioStatus) {
+    let change = next_number(mut s)
+    let edit = studio.unsaved.remove(id) ?? SliceEdit { updates: api.SegmentUpdates {}, change, status }
+    if updates.name is .Some(name) { edit.updates.name = .Some(name.clone()) }
+    if updates.start_time is .Some(start) { edit.updates.start_time = .Some(start) }
+    if updates.end_time is .Some(end) { edit.updates.end_time = .Some(end) }
+    edit.change = change
+    edit.status = status
+    studio.unsaved.insert(id.clone(), edit)
+    start_timer(mut c, .SaveSlice { change }, SAVE_SLICE_MS)
+}
+
+priv fn save_slice(mut s: State, mut c: Step, change: u64) {
+    let .Some(studio) = std.mem.take(mut s.studio) else { return }
+    let due: Option<str> = .None
+    studio.unsaved.for_each { id, edit => if edit.change == change { due = .Some(id.clone()) } }
+    if due is .Some(id) && studio.unsaved.remove(id) is .Some(edit) {
+        ask(mut c, .SavedSlice { status: edit.status }, .UpdateSegment { id: id.clone(), updates: edit.updates })
+    }
+    s.studio = .Some(studio)
+}
+
+/// Saves every change that still waits.
+priv fn save_slices(mut c: Step, mut studio: Studio) {
+    let unsaved = std.mem.replace(mut studio.unsaved, Map.new())
+    unsaved.for_each { id, edit => ask(mut c, .SavedSlice { status: edit.status }, .UpdateSegment { id: id.clone(), updates: edit.updates.clone() }) }
+}
+
+priv fn on_studio_track(mut s: State, track_id: str, move outcome: Outcome) {
+    let .Some(studio) = std.mem.take(mut s.studio) else { return }
+    if studio.track.id == track_id {
+        if move outcome is .Reply(.Track { track }) { studio.peaks = peaks_of(track.peaks_json ?? "[]") }
+        studio.is_loaded = true
+    }
+    s.studio = .Some(studio)
+}
+
+/// The peaks from 0 to 1, with the loudest at 1.
+priv fn peaks_of(json: str) -> Vec<f64> {
+    let peaks: Vec<f64> = std.json.decode(json) catch { std.json.Bad { .. } => return [] }
+    let loudest: f64 = 0.0
+    for peak in peaks { loudest = std.num.max(loudest, peak.abs()) }
+    if !(loudest > 0.0) { return [] }
+    peaks.map { peak => peak.abs() / loudest }
+}
+
+/// What the engine has, with the changes it doesn't have yet.
+priv fn on_studio_slices(mut s: State, mut c: Step, track_id: str, move outcome: Outcome) {
+    let .Some(studio) = std.mem.take(mut s.studio) else { return }
+    if studio.track.id == track_id && move outcome is .Reply(.Segments { segments }) {
+        for i in 0..segments.len() {
+            let .Some(edit) = studio.unsaved.get_view(segments[i].id) else { continue }
+            if edit.updates.name is .Some(name) { segments[i].name = name.clone() }
+            if edit.updates.start_time is .Some(start) { segments[i].start_time = start }
+            if edit.updates.end_time is .Some(end) { segments[i].end_time = end }
+        }
+        studio.slices = segments
+        if studio.preview is .Some(id) && !studio.slices.any({ slice => slice.id == id }) { stop_studio(mut c, mut studio) }
+    }
+    s.studio = .Some(studio)
+}
+
+priv fn on_slice_created(mut s: State, mut c: Step, track_id: str, move outcome: Outcome) {
+    let .Some(studio) = std.mem.take(mut s.studio) else { return }
+    if studio.track.id == track_id {
+        if move outcome is .Reply(.Segment { segment }) {
+            studio.picked = .Some(segment.id.clone())
+            // The news of it can come before the answer
+            if !studio.slices.any({ slice => slice.id == segment.id }) { studio.slices.push(segment) }
+            tell_status(mut s, mut c, mut studio, .Created)
+        } else {
+            tell_status(mut s, mut c, mut studio, .NotSaved)
+        }
+    }
+    s.studio = .Some(studio)
+}
+
+priv fn on_slice_saved(mut s: State, mut c: Step, status: StudioStatus, outcome: Outcome) {
+    let is_done = outcome is .Reply(_)
+    if !is_done { log_client(mut s, c.at, .Error, .System, i18n.studio.toast_save_error(i18n.Locale.of("en")), .None) }
+    let .Some(studio) = std.mem.take(mut s.studio) else { return }
+    tell_status(mut s, mut c, mut studio, if is_done { status } else { .NotSaved })
+    s.studio = .Some(studio)
+}
+
+priv fn on_slice_deleted(mut s: State, mut c: Step, id: str, outcome: Outcome) {
+    if outcome is .Reply(_) { remove_segments(mut s, mut c, [id.clone()]) }
+    let .Some(studio) = std.mem.take(mut s.studio) else { return }
+    if outcome is .Reply(_) { studio.slices.retain { slice => slice.id != id } } else { tell_status(mut s, mut c, mut studio, .NotSaved) }
+    s.studio = .Some(studio)
+}
+
+priv fn forget_studio_status(mut s: State, number: u64) {
+    let .Some(studio) = std.mem.take(mut s.studio) else { return }
+    if studio.status_number == number { studio.status = .None }
+    s.studio = .Some(studio)
+}
+
+pub fn StudioStatus.text(status: StudioStatus, l: i18n.Locale) -> str {
+    match status {
+        .Created => i18n.studio.toast_created(l),
+        .Renamed => i18n.studio.toast_renamed(l),
+        .Saved => i18n.studio.toast_saved(l),
+        .NotSaved => i18n.studio.toast_save_error(l),
+        .TooShort => i18n.studio.toast_too_short(l),
+    }
+}

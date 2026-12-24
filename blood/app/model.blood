@@ -1,0 +1,615 @@
+/// What only lives on screen: sizes, scrolling, the menu open and what a hand is doing.
+namespace app
+
+pub struct Model {
+    pub client: client.State,
+    pub at: client.Moment = client.Moment { unix_ms: 0, steady_ms: 0.0 },
+    /// For the program that runs the app, which takes them out.
+    pub effects: Vec<client.Effect> = [],
+    width: f32,
+    height: f32,
+    is_sidebar_open: bool,
+    /// The page's parts from top to bottom, and how far it is scrolled.
+    blocks: Vec<Block> = [],
+    page: ui.VList,
+    /// Tells pages apart, so each goes back to where it was scrolled.
+    page_name: str = "",
+    page_offsets: Map<str, i64> = Map.new(),
+    /// A row of `View.shown` to scroll to once it's in `blocks`.
+    reveal: Option<u64> = .None,
+    queue: ui.VList,
+    logs: LogList,
+    /// The queue's entry last scrolled to.
+    queue_index: Option<u64> = .None,
+    /// The first tile shown of each shelf, by `Shelf.place`.
+    shelf_starts: Vec<u64> = [0, 0, 0, 0],
+    popup: Popup = .Closed,
+    pub tip: Option<Tip> = .None,
+    popup_at: Anchor = Anchor { rect: ui.Rect.zero(), side: .Below },
+    is_submenu_open: bool = false,
+    /// The line of the innermost menu that the arrow keys are at.
+    popup_line: Option<u64> = .None,
+    /// Where the hand on the seek bar is, in seconds of the file.
+    seeking: Option<f64> = .None,
+    /// The volume before it was muted.
+    unmuted: f64 = client.DEFAULT_VOLUME,
+    drag: Option<RowDrag> = .None,
+    /// Whether Escape gave up the drag that the pointer still holds.
+    is_drag_given_up: bool = false,
+    rename: Option<Rename> = .None,
+    studio: StudioView = StudioView {},
+    /// The field being typed in.
+    focused: Option<ui.Id> = .None,
+}
+
+/// A playlist being renamed in its title.
+struct Rename { id: str, name: str }
+
+/// Which list a row is dragged in.
+@derive(Copy, Eq)
+pub enum RowList { Page, Queue }
+
+@derive(Copy, Eq)
+struct RowDrag {
+    list: RowList,
+    from: u64,
+    to: u64,
+    /// Where the pointer is in the window.
+    x: f32,
+    y: f32,
+    /// Whether a `ScrollDrag` is on its way.
+    is_scrolling: bool = false,
+}
+
+/// The name of a button that shows only an icon, beside it.
+pub struct Tip { text: str, rect: ui.Rect }
+
+/// What a menu opens beside.
+@derive(Copy)
+pub struct Anchor {
+    pub rect: ui.Rect,
+    pub side: Side,
+}
+
+@derive(Copy, Eq)
+pub enum Side {
+    /// Under the button, its right edge in line with the button's.
+    Below,
+    /// Under the button, its left edge in line with the button's.
+    BelowStart,
+    Above,
+    /// The checked item right over the button.
+    Over,
+    Pointer,
+}
+
+/// The menus and small panels. What they wait for lives in `client.Menu`.
+@derive(Eq)
+pub enum Popup {
+    Closed,
+    /// Of a row or card of the page.
+    Row { row: client.Row },
+    /// Of the page's own songs.
+    Page,
+    Playlist { id: str },
+    /// Of a library page in the sidebar or on Home.
+    LibraryPage { mode: text.PlaybackMode },
+    /// The playlists the selection can go to.
+    Selection,
+    NewPlaylist,
+    Language,
+    /// The playlists of the song playing.
+    SongPlaylists,
+    /// The playlists to shuffle behind the song playing.
+    Shuffle,
+    Volume,
+    /// The playlist a new one goes below, in its dialog.
+    ParentPlaylist,
+    /// The playlist a row of a mix plays, in its dialog.
+    MixSource { key: u64 },
+    /// The playlists the studio's slice can go to.
+    StudioSlice { id: str },
+}
+
+pub enum Msg {
+    /// Of a control that opens something as it is pressed, for when it's let go.
+    Nothing,
+    Client(client.Msg),
+    /// Like `Client`, from a menu, which closes.
+    Pick(client.Msg),
+    Scroll { dy: f32 },
+    /// The pointer is on something that names itself beside it, or left it.
+    ShowTip(Tip),
+    HideTip,
+    /// To a place between the top, 0, and the bottom, 1.
+    ScrollTo { ratio: f32 },
+    ScrollQueue { dy: f32 },
+    ScrollLogs { dy: f32 },
+    ToggleSidebar,
+    ToggleQueue,
+    CloseQueue,
+    Open { popup: Popup, at: Anchor },
+    ClosePopup,
+    OpenSubmenu,
+    StepPopup(Step),
+    Seek(kit.Slide),
+    SetSongVolume(kit.Slide),
+    ToggleSongMute,
+    ToggleMasterMute,
+    OpenStudio { track_id: str },
+    DragWaveform(ui.DragEvent),
+    ZoomStudio { is_in: bool },
+    /// Between the whole track and a closer look.
+    FitStudio,
+    ScrollStudio { by: f32 },
+    ScrollStudioTo { x: f32 },
+    SetStudioVolume(kit.Slide),
+    ToggleStudioMute,
+    TurnShelf { shelf: Shelf, is_back: bool },
+    Drag { list: RowList, from: u64, x: f32, y: f32 },
+    /// Goes on scrolling a list while a row is held at its end.
+    ScrollDrag,
+    Drop { list: RowList, from: u64, is_moved: bool },
+    CancelDrag,
+    StartRename { id: str, name: str },
+    SetRename { name: str },
+    SaveRename,
+    CancelRename,
+    /// From the dialog that picks a cover, which closes.
+    SetCover { playlist_id: str, track_id: Option<str> },
+    Focused { id: Option<ui.Id> },
+    FocusOn { id: ui.Id },
+    FocusSearch,
+    FocusNotices,
+    Escape,
+}
+
+pub const SCROLLBAR_W: f32 = 10.0
+const HEADER_H: f32 = 45.0
+const SIDEBAR_W: f32 = 256.0
+const SMALL_SIDEBAR_W: f32 = 48.0
+const QUEUE_W: f32 = 320.0
+const QUEUE_SHEET_W: f32 = 384.0
+/// Left and right of a page's content.
+const PAGE_PAD: f32 = 32.0
+const QUEUE_ROW_H: f32 = 54.0
+/// Where the queue's rows begin.
+const QUEUE_TOP: f32 = 91.0
+/// From this width on, sidebar, page and queue stand side by side.
+const WIDE: f32 = 1280.0
+
+fn empty_list(view: f32) -> ui.VList { ui.VList.from(0, 0, [], [], view, 200.0) }
+
+pub fn Model.new(width: f32, height: f32) -> Model {
+    let m = Model {
+        client: client.State.new(client.Start { languages: ["en"], seed: 1, utc_offset_minutes: 0 }),
+        width, height,
+        is_sidebar_open: width >= WIDE,
+        page: empty_list(height),
+        queue: empty_list(height),
+        logs: LogList { list: empty_list(height) },
+    }
+    m.client.queue_view.is_docked = width >= WIDE
+    m
+}
+
+/// The program knows the user's languages, and its first request can go out.
+pub fn Model.start(mut m: Model, start: client.Start) {
+    let shown = m.client.queue_view
+    m.client = client.State.new(start)
+    m.client.queue_view = shown
+}
+
+pub fn Model.resize(mut m: Model, width: f32, height: f32) {
+    let was_wide = m.width >= WIDE
+    m.width = width
+    m.height = height
+    let is_wide = width >= WIDE
+    if was_wide != is_wide { m.is_sidebar_open = is_wide }
+    m.client.queue_view.is_docked = is_wide
+    if is_wide { m.client.queue_view.is_sheet_open = false }
+    m.popup = .Closed
+    m.tip = .None
+    lay_queue(mut m)
+    arrange(mut m)
+}
+
+fn Model.sidebar_width(m: Model) -> f32 { if m.is_sidebar_open { SIDEBAR_W } else { SMALL_SIDEBAR_W } }
+
+fn Model.is_queue_docked(m: Model) -> bool { m.client.queue_view.is_docked && m.client.queue_view.is_panel_open }
+
+fn Model.is_queue_open(m: Model) -> bool {
+    let shown = m.client.queue_view
+    if shown.is_docked { shown.is_panel_open } else { shown.is_sheet_open }
+}
+
+fn Model.queue_width(m: Model) -> f32 { if m.client.queue_view.is_docked { QUEUE_W } else { QUEUE_SHEET_W } }
+
+fn Model.main_width(m: Model) -> f32 {
+    m.width - SCROLLBAR_W - m.sidebar_width() - if m.is_queue_docked() { QUEUE_W } else { 0.0 }
+}
+
+/// How wide a page's content is.
+fn Model.content_width(m: Model) -> f32 { m.main_width() - PAGE_PAD * 2.0 }
+
+fn Model.page_height(m: Model) -> f32 { m.height - HEADER_H }
+
+fn tell(mut m: Model, move msg: client.Msg) {
+    let had_menu = !(m.client.menu is .Closed)
+    let of_row: Option<str> = if m.popup is .Row(row) { client.row_id(m.client, row) } else { .None }
+    let effects = client.update(mut m.client, msg, m.at)
+    if had_menu && m.client.menu is .Closed {
+        m.popup = .Closed
+        m.is_submenu_open = false
+    }
+    for effect in move effects {
+        if effect is .ShowRow(row) { m.reveal = .Some(row) } else { m.effects.push(effect) }
+    }
+    if of_row is .Some(id) { keep_row_menu(mut m, id) }
+}
+
+/// Rows are places in lists that change while a menu is open: the menu stays with the song it was opened for.
+fn keep_row_menu(mut m: Model, id: str) {
+    let .Row(row) = m.popup else { return }
+    if client.row_id(m.client, row) is .Some(now) && now == id { return }
+    if m.client.view.shown.find_index({ shown => client.row_id(m.client, shown) is .Some(other) && other == id }) is .Some(at) {
+        m.popup = .Row { row: m.client.view.shown[at] }
+    } else {
+        close_popup(mut m)
+    }
+}
+
+fn id_at(path: Vec<str>) -> ui.Id {
+    let id = ui.Id.root()
+    for name in path { id = id.child(name) }
+    id
+}
+
+/// What the keyboard goes to first in what is open over the page.
+fn first_focus(m: Model) -> Option<ui.Id> {
+    match m.client.dialog {
+        .Closed => if m.rename is .Some(_) {
+            let head = m.blocks.find_index({ block => block is .PlaylistHead }) ?? return .None
+            let id = id_at(["window", "columns", "main", "page", "parts"]).index(head)
+            for name in ["playlist", "words", "rename", "field", "parts", "field"] { id = id.child(name) }
+            .Some(id)
+        } else if m.client.logs.is_open { .Some(id_at(["window", "logs", "place", "panel", "parts", "tools", "search", "parts", "field"])) } else { .None },
+        .CreatePlaylist(_) => .Some(id_at(["window", "dialogs", "dialog", "content", "name", "field", "parts", "field"])),
+        .Youtube => .Some(id_at(["window", "dialogs", "dialog", "content", "form", "links", "parts", "field"])),
+        .Delete { .. } | .DeleteSelection(_) => .Some(id_at(["window", "dialogs", "dialog", "answers", "cancel"])),
+        .DeletePlaylist { .. } => .Some(id_at(["window", "dialogs", "dialog", "content", "answers", "cancel"])),
+        _ => .None,
+    }
+}
+
+pub fn on(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    let before = first_focus(m)
+    match move msg {
+        .Nothing => return,
+        .Client(inner) => {
+            if inner is .View(_) { m.tip = .None }
+            tell(mut m, inner)
+        }
+        .Pick(inner) => {
+            tell(mut m, inner)
+            close_popup(mut m)
+        }
+        .ShowTip(tip) => m.tip = .Some(tip),
+        .HideTip => m.tip = .None,
+        .Scroll(dy) => { let _ = m.page.scroll_by(dy) }
+        .ScrollTo(ratio) => { let _ = m.page.scroll_to((scroll_room(m).to_f64() * ratio.to_f64()).to_i64()) }
+        .ScrollQueue(dy) => { let _ = m.queue.scroll_by(dy) }
+        .ScrollLogs(dy) => { let _ = m.logs.list.scroll_by(dy) }
+        .ToggleSidebar => {
+            m.is_sidebar_open = !m.is_sidebar_open
+            m.tip = .None
+        }
+        .ToggleQueue => {
+            if m.client.queue_view.is_docked {
+                m.client.queue_view.is_panel_open = !m.client.queue_view.is_panel_open
+            } else {
+                m.client.queue_view.is_sheet_open = !m.client.queue_view.is_sheet_open
+            }
+        }
+        .CloseQueue => if m.client.queue_view.is_docked { m.client.queue_view.is_panel_open = false } else { m.client.queue_view.is_sheet_open = false },
+        .Open { popup, at } => open_popup(mut m, popup, at),
+        .ClosePopup => close_popup(mut m),
+        .StepPopup(step) => step_popup(mut m, step, mut cmds),
+        .OpenSubmenu => {
+            m.is_submenu_open = true
+            m.popup_line = .None
+            tell(mut m, .Menu(.ListPlaylists))
+        }
+        .Seek(slide) => seek(mut m, slide),
+        .SetSongVolume(slide) => set_song_volume(mut m, slide.value),
+        .ToggleSongMute => {
+            let volume = m.client.player.volume()
+            if volume > 0.0 { m.unmuted = volume }
+            set_song_volume(mut m, if volume > 0.0 { 0.0 } else { m.unmuted })
+        }
+        .ToggleMasterMute => {
+            let volume = m.client.player.master_volume
+            if volume > 0.0 { m.unmuted = volume }
+            tell(mut m, .Player(.SetMasterVolume { volume: if volume > 0.0 { 0.0 } else { m.unmuted } }))
+        }
+        .OpenStudio(track_id) => {
+            close_popup(mut m)
+            m.studio = StudioView {}
+            tell(mut m, .Studio(.Open { track_id }))
+        }
+        .DragWaveform(ev) => drag_waveform(mut m, ev),
+        .ZoomStudio(is_in) => {
+            let zoom = m.studio.zoom
+            zoom_studio(mut m, if is_in { zoom + ZOOM_STEP } else { zoom.saturating_sub(ZOOM_STEP) })
+        }
+        .FitStudio => {
+            let zoom = if m.studio.zoom == 0 { CLOSE_ZOOM } else { 0 }
+            zoom_studio(mut m, zoom)
+        }
+        .ScrollStudio(by) => {
+            let to = m.studio.scroll + by
+            scroll_studio(mut m, to)
+        }
+        .ScrollStudioTo(x) => scroll_studio(mut m, x),
+        .SetStudioVolume(slide) => set_studio_volume(mut m, slide.value),
+        .ToggleStudioMute => toggle_studio_mute(mut m),
+        .TurnShelf { shelf, is_back } => turn_shelf(mut m, shelf, is_back),
+        .Drag { list, from, x, y } => if !m.is_drag_given_up {
+            let was_scrolling = m.drag is .Some(before) && before.is_scrolling
+            let drag = RowDrag { list, from, to: place_at(m, list, x, y), x, y }
+            drag.is_scrolling = drag_speed(m, drag) != 0.0
+            if drag.is_scrolling && !was_scrolling { cmds.after(ONE_FRAME, .ScrollDrag) }
+            m.drag = .Some(drag)
+        }
+        .ScrollDrag => if m.drag is .Some(held) {
+            let drag = held
+            let speed = drag_speed(m, drag)
+            let _ = if drag.list == .Queue { m.queue.scroll_by(speed) } else { m.page.scroll_by(speed) }
+            drag.to = place_at(m, drag.list, drag.x, drag.y)
+            drag.is_scrolling = speed != 0.0
+            if drag.is_scrolling { cmds.after(ONE_FRAME, .ScrollDrag) }
+            m.drag = .Some(drag)
+        },
+        .Drop { list, from, is_moved } => if !std.mem.replace(mut m.is_drag_given_up, false) { drop_row(mut m, list, from, is_moved) },
+        .CancelDrag => {
+            m.is_drag_given_up = false
+            m.drag = .None
+        }
+        .StartRename { id, name } => {
+            close_popup(mut m)
+            m.rename = .Some(Rename { id, name })
+        }
+        .SetRename(name) => if m.rename is .Some(rename) { m.rename = .Some(Rename { id: rename.id.clone(), name }) },
+        .SaveRename => if std.mem.take(mut m.rename) is .Some(rename) { tell(mut m, .Playlist(.Rename { id: rename.id, name: rename.name })) },
+        .CancelRename => m.rename = .None,
+        .SetCover { playlist_id, track_id } => {
+            tell(mut m, .Playlist(.SetCover { id: playlist_id, track_id }))
+            tell(mut m, .Dialog(.Close))
+        }
+        .Focused(id) => m.focused = id,
+        .FocusOn(id) => cmds.focus(id),
+        .FocusSearch => {
+            m.is_sidebar_open = true
+            cmds.focus(id_at(["window", "columns", "sidebar", "inside", "search", "box", "parts", "field"]))
+        }
+        .FocusNotices => if m.client.notices.len() > 0 { cmds.focus(newest_notice_id(m)) },
+        .Escape => escape(mut m),
+    }
+    arrange(mut m)
+    let after = first_focus(m)
+    if after != before {
+        // A field that disappears doesn't say it lost the focus
+        m.focused = after
+        // What is just opening can take it only once it has been drawn
+        if after is .Some(id) { cmds.after(ONE_FRAME, .FocusOn { id }) }
+    }
+}
+
+fn open_popup(mut m: Model, move popup: Popup, at: Anchor) {
+    m.is_submenu_open = false
+    m.popup_line = .None
+    m.popup_at = at
+    match popup {
+        .Row(row) => if song_of(m.client, row) is .Some(song) {
+            tell(mut m, .Menu(.OpenSong { track_id: song.track_id, segment_id: song.segment_id }))
+        },
+        .Selection => tell(mut m, .Menu(.OpenSelection)),
+        .StudioSlice(id) => if m.client.studio is .Some(studio) {
+            let track_id = studio.track.id.clone()
+            tell(mut m, .Menu(.OpenSong { track_id, segment_id: .Some(id.clone()) }))
+            tell(mut m, .Menu(.ListPlaylists))
+        },
+        _ => {}
+    }
+    m.popup = popup
+}
+
+/// Where an arrow key goes in a menu.
+@derive(Copy, Eq)
+pub enum Step { Up, Down, In, Out }
+
+/// Goes to the next line that can be chosen, round and round, or in and out of the menu beside.
+fn step_popup(mut m: Model, step: Step, mut cmds: ui.Cmds<Msg>) {
+    if step == .Out {
+        m.is_submenu_open = false
+        m.popup_line = .None
+        return
+    }
+    let lines = if m.is_submenu_open { playlist_choice_lines(m) } else { popup_lines(m) }
+    if step == .In {
+        let at = m.popup_line ?? return
+        if at < lines.len() && lines[at] is .Item(item) && item.has_more { cmds.send(.OpenSubmenu) }
+        return
+    }
+    let count = lines.len()
+    if count == 0 { return }
+    let at = m.popup_line ?? if step == .Down { count - 1 } else { 0 }
+    for _ in 0..count {
+        at = if step == .Down { (at + 1) % count } else { (at + count - 1) % count }
+        if lines[at] is .Item(item) && item.msg is .Some(_) {
+            m.popup_line = .Some(at)
+            let menu = if m.is_submenu_open { id_at(["window", "menus", "submenu place", "submenu", "lines"]) } else { id_at(["window", "menus", "menu place", "menu", "lines"]) }
+            cmds.focus(menu.index(at))
+            return
+        }
+    }
+}
+
+fn close_popup(mut m: Model) {
+    m.popup = .Closed
+    m.is_submenu_open = false
+    tell(mut m, .Menu(.Close))
+}
+
+fn seek(mut m: Model, slide: kit.Slide) {
+    let .Some(song) = m.client.player.song else { return }
+    let slice = song.segment
+    let seconds = slice.start_time + (slice.end_time - slice.start_time) * slide.value
+    if slide.is_done {
+        m.seeking = .None
+        tell(mut m, .Player(.Seek { seconds }))
+    } else {
+        m.seeking = .Some(seconds)
+    }
+}
+
+fn set_song_volume(mut m: Model, volume: f64) {
+    let .Some(song) = m.client.player.song else { return }
+    let track_id = song.track.id.clone()
+    tell(mut m, .SetTrackVolume { track_id, volume })
+}
+
+fn drop_row(mut m: Model, list: RowList, from: u64, is_moved: bool) {
+    let drag = std.mem.take(mut m.drag)
+    if !is_moved {
+        if list == .Queue { tell(mut m, .Queue(.PlayAt { index: from })) } else { press_row(mut m, from) }
+        return
+    }
+    let .Some(dropped) = drag else { return }
+    if dropped.from == dropped.to { return }
+    let to = dropped.to
+    tell(mut m, if list == .Queue { .Queue(.Move { from, to }) } else { .View(.MoveRow { from, to }) })
+}
+
+const ONE_FRAME: std.time.Duration = std.time.millis(16)
+
+/// The place in a list that is at this point of the window.
+fn place_at(m: Model, list: RowList, x: f32, y: f32) -> u64 {
+    if list == .Page && m.client.view.is_grid { return card_at(m, x, y) }
+    let (top, height, count): (f32, f32, u64) = match list {
+        .Queue => (QUEUE_TOP - ui.engine.points(m.queue.offset()), QUEUE_ROW_H, m.client.player.queue().len()),
+        .Page => {
+            let above = HEADER_H - ui.engine.points(m.page.offset())
+            for block in m.blocks {
+                if block is .Row(_) { break }
+                above += height_of(m, block)
+            }
+            (above, ROW_H, m.client.view.shown.len())
+        }
+    }
+    let place = std.num.max((y - top) / height, 0.0).to_u64()
+    std.num.min(place, count.saturating_sub(1))
+}
+
+fn card_at(m: Model, x: f32, y: f32) -> u64 {
+    let columns = m.card_columns()
+    let bottom = HEADER_H - ui.engine.points(m.page.offset())
+    let line: u64 = 0
+    for block in m.blocks {
+        bottom += height_of(m, block)
+        if block is .Cards(first) {
+            line = first
+            if y < bottom { break }
+        }
+    }
+    let column = std.num.max((x - m.sidebar_width() - PAGE_PAD) / (columns.width + columns.gap), 0.0).to_u64()
+    std.num.min(line + std.num.min(column, columns.count - 1), m.client.view.shown.len().saturating_sub(1))
+}
+
+/// How far a list scrolls at each step while a row is held near its top or bottom.
+fn drag_speed(m: Model, drag: RowDrag) -> f32 {
+    let (top, bottom): (f32, f32) = if drag.list == .Queue { (QUEUE_TOP, QUEUE_TOP + queue_list_height(m)) } else { (HEADER_H, m.height) }
+    if drag.y < top + 40.0 { -10.0 } else if drag.y > bottom - 40.0 { 10.0 } else { 0.0 }
+}
+
+/// A click on a row plays it, or picks it while rows are being picked.
+fn press_row(mut m: Model, at: u64) {
+    let row = m.client.view.shown.get_cloned(at) ?? return
+    tell(mut m, row_press(m, row))
+}
+
+fn row_press(m: Model, row: client.Row) -> client.Msg {
+    if m.client.selection.items.len() > 0 { .Selection(.Toggle { row, to_here: false }) } else { .Play(.Row { row }) }
+}
+
+/// Escape closes the innermost thing open, and at last clears the search.
+fn escape(mut m: Model) {
+    if m.drag is .Some(_) {
+        m.drag = .None
+        m.is_drag_given_up = true
+        return
+    }
+    if !(m.popup is .Closed) { return close_popup(mut m) }
+    if !(m.client.dialog is .Closed) { return tell(mut m, .Dialog(.Close)) }
+    if m.client.studio is .Some(_) { return tell(mut m, .Studio(.Close)) }
+    if m.client.logs.is_open { return tell(mut m, .Logs(.Close)) }
+    if m.rename is .Some(_) { m.rename = .None; return }
+    if m.client.selection.items.len() > 0 { return tell(mut m, .Selection(.Clear)) }
+    if !m.client.queue_view.is_docked && m.client.queue_view.is_sheet_open { m.client.queue_view.is_sheet_open = false; return }
+    if m.client.view.query != "" { tell(mut m, .View(.Search { query: "" })) }
+}
+
+/// How far the page can scroll, in the list's units.
+fn scroll_room(m: Model) -> i64 {
+    let total: i64 = 0
+    for block in m.blocks { total += ui.engine.units(height_of(m, block)) }
+    std.num.max(total - ui.engine.units(m.page_height()), 0)
+}
+
+/// Brings the lists in line with the state.
+fn arrange(mut m: Model) {
+    follow_playhead(mut m)
+    arrange_logs(mut m)
+    let name = page_name(m)
+    let is_other_page = name != m.page_name
+    if is_other_page { m.page_offsets.insert(m.page_name.clone(), m.page.offset()) }
+    let offset = if is_other_page { m.page_offsets.lookup(name) ?? 0 } else { m.page.offset() }
+    m.page_name = name
+    let blocks = blocks_of(m)
+    let heights = blocks.map { block => ui.engine.units(height_of(m, block)) }
+    let heads: Vec<bool> = [false for _ in 0..blocks.len()]
+    m.page = ui.VList.from(blocks.len(), 0, heights, heads, m.page_height(), 300.0)
+    m.blocks = blocks
+    let _ = m.page.scroll_to(offset)
+    if m.reveal is .Some(row) { reveal_row(mut m, row) }
+
+    let count = m.client.player.queue().len()
+    if count != m.queue.len() || m.queue_index != m.client.player.index {
+        lay_queue(mut m)
+        if m.queue_index != m.client.player.index && m.client.player.index is .Some(index) {
+            let _ = m.queue.scroll_to(ui.engine.units(index.to_f32() * QUEUE_ROW_H))
+        }
+        m.queue_index = m.client.player.index
+    }
+}
+
+/// Lays the queue out for the songs and the height there are now.
+fn lay_queue(mut m: Model) {
+    let count = m.client.player.queue().len()
+    let at = m.queue.offset()
+    m.queue = ui.VList.from(count, 0, [ui.engine.units(QUEUE_ROW_H) for _ in 0..count], [false for _ in 0..count], queue_list_height(m), 200.0)
+    let _ = m.queue.scroll_to(at)
+}
+
+fn reveal_row(mut m: Model, row: u64) {
+    let top: f32 = 0.0
+    for block in m.blocks {
+        let height = height_of(m, block)
+        if holds_row(m, block, row) {
+            m.reveal = .None
+            let _ = m.page.scroll_to(ui.engine.units(top - (m.page_height() - height) * 0.5))
+            return
+        }
+        top += height
+    }
+}

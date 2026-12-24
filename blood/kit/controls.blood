@@ -1,0 +1,294 @@
+/// The small controls pages are built of: buttons, checkboxes, sliders, badges and covers.
+namespace kit
+
+/// The colours of a button at rest and pointed at.
+@derive(Copy, Eq)
+pub enum Look { Accent, Outline, Secondary, Ghost, Danger }
+
+@derive(Copy)
+pub struct Button {
+    pub look: Look = .Ghost,
+    pub icon: Option<icons.Icon> = .None,
+    pub is_icon_solid: bool = false,
+    /// The icon's own colour, where it differs from the text's.
+    pub icon_color: Option<ui.Color> = .None,
+    /// 20, 24, 28 or 32. The type and the padding follow.
+    pub height: f32 = 28.0,
+    /// The icon's size, where it differs from what goes with the height.
+    pub icon_size: Option<f32> = .None,
+    /// The menu or panel it opens is open.
+    pub is_on: bool = false,
+    pub is_disabled: bool = false,
+    /// What it does is under way: its icon turns.
+    pub is_loading: bool = false,
+}
+
+priv fn Button.icon_points(b: Button) -> f32 {
+    if b.icon_size is .Some(size) { return size }
+    if b.height >= 32.0 { 16.0 } else if b.height >= 28.0 { 14.0 } else if b.height >= 24.0 { 12.0 } else { 10.0 }
+}
+
+priv fn Button.radius(b: Button) -> f32 { if b.height >= 24.0 { 8.0 } else { 6.0 } }
+
+priv fn Look.text(look: Look) -> ui.Color {
+    match look {
+        .Accent => ink(PAPER),
+        .Danger => ink(RED),
+        _ => ink(TEXT),
+    }
+}
+
+priv fn box_style<Msg>(mut v: ui.View<Msg>, b: Button, font: ui.Font) -> ui.StyleId {
+    let style = ui.Style { radius: b.radius(), font, color: .Some(b.look.text()), opacity: if b.is_disabled { 0.5 } else { 1.0 } }
+    match b.look {
+        .Accent => {
+            style.bg = .Some(ink(RED))
+            style.hover_bg = .Some(ink(RED, 0.8))
+        }
+        .Outline => {
+            style.border_w = 1.0
+            style.border = .Some(ink(RAISED))
+            style.bg = .Some(ink(ACTIVE, 0.3))
+            style.hover_bg = .Some(ink(ACTIVE, 0.5))
+        }
+        .Secondary => {
+            style.bg = .Some(ink(RAISED))
+            style.hover_bg = .Some(ink(0x2F2E2D))
+        }
+        .Ghost => style.hover_bg = .Some(ink(RAISED, 0.5)),
+        .Danger => {
+            style.bg = .Some(ink(RED, 0.2))
+            style.hover_bg = .Some(ink(RED, 0.3))
+        }
+    }
+    if b.is_on && b.look != .Accent {
+        style.bg = .Some(ink(RAISED))
+        if b.look == .Outline { style.border = .Some(ink(ACTIVE)) }
+    }
+    if b.is_disabled { style.hover_bg = style.bg }
+    v.style(style)
+}
+
+/// A square button that shows an icon. `label` is its name for those who can't see it.
+pub fn icon_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, which: icons.Icon, b: Button, move msg: Msg) {
+    let side: ui.Sizing = .Fixed(b.height)
+    let style = box_style(mut v, b, ui.Font.sized(13.0, ui.fonts.Face.Regular.slot()))
+    v.row(key, ui.Box { style, w: side, h: side, align: .Center, justify: .Center }) { mut v =>
+        if !b.is_disabled { v.on_click(msg) }
+        v.describe(0u8, label)
+        button_icon(mut v, which, b)
+    }
+}
+
+priv fn button_icon<Msg>(mut v: ui.View<Msg>, which: icons.Icon, b: Button) {
+    let color = b.icon_color ?? b.look.text()
+    if b.is_icon_solid { solid_icon(mut v, "icon", which, b.icon_points(), color) } else { icon(mut v, "icon", which, b.icon_points(), color) }
+}
+
+priv fn Button.type(b: Button) -> Type {
+    Type { size: if b.height < 24.0 { .Xs3 } else { .Xs }, weight: .Medium, color: b.look.text() }
+}
+
+/// How wide `button` draws `label`.
+pub fn Button.width(b: Button, label: str) -> f32 {
+    let pad: f32 = if b.height >= 32.0 { 10.0 } else { 8.0 }
+    let text = b.type().width(label).ceil()
+    if b.icon is .Some(_) || b.is_loading { pad - 2.0 + b.icon_points() + 4.0 + text + pad } else { pad + text + pad }
+}
+
+/// A button with a text, and an icon before it if it has one.
+pub fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, b: Button, move msg: Msg) {
+    let style = box_style(mut v, b, b.type().font())
+    let at = ui.Box { style, w: .Fixed(b.width(label)), h: .Fixed(b.height), gap: 4.0, align: .Center, justify: .Center }
+    v.row(key, at) { mut v =>
+        if !b.is_disabled { v.on_click(msg) }
+        if b.is_loading {
+            moving_picture(mut v, "busy", SPINNER, b.icon_points(), b.look.text())
+        } else if b.icon is .Some(which) {
+            button_icon(mut v, which, b)
+        }
+        words(mut v, "label", label, b.type())
+    }
+}
+
+/// Whether a checkbox is ticked, or stands for rows of which some are.
+@derive(Copy, Eq)
+pub enum Ticked { No, Some, Yes }
+
+pub fn checkbox<Msg>(mut v: ui.View<Msg>, key: str, label: str, ticked: Ticked, move msg: Msg) {
+    let is_on = ticked != .No
+    let style = v.style(ui.Style {
+        radius: 4.0, border_w: 1.0
+        border: .Some(ink(if is_on { RED } else { ACTIVE }))
+        bg: .Some(if is_on { ink(RED) } else { ink(ACTIVE, 0.3) })
+    })
+    v.row(key, ui.Box { style, w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center }) { mut v =>
+        v.on_click(msg)
+        v.describe(0u8, label)
+        if is_on { icon(mut v, "tick", if ticked == .Yes { .Check } else { .Minus }, 12.0, ink(PAPER)) }
+    }
+}
+
+pub struct Slider {
+    /// 0 to 1.
+    pub value: f64,
+    pub width: f32,
+    /// The part of the track up to the value.
+    pub color: ui.Color = ui.Color.from_rgb(RED, 1.0),
+    pub label: str,
+}
+
+/// What a hand on a slider asks for.
+@derive(Copy)
+pub struct Slide {
+    /// 0 to 1.
+    pub value: f64,
+    /// The hand let go here.
+    pub is_done: bool,
+}
+
+pub fn slider<Msg>(mut v: ui.View<Msg>, key: str, s: Slider, height: f32, send: |Slide| -> Msg) {
+    let value = std.num.clamp(s.value, 0.0, 1.0).to_f32()
+    let track = v.style(ui.Style { bg: .Some(ink(RAISED)), radius: 2.0 })
+    let range = v.style(ui.Style { bg: .Some(s.color), radius: 2.0 })
+    let thumb = v.style(ui.Style { bg: .Some(ink(0xFFFFFF)), radius: 6.0, border_w: 1.0, border: .Some(s.color) })
+    v.stack(key, ui.Box { w: .Fixed(s.width), h: .Fixed(height) }) { mut v =>
+        v.on_drag() { ev =>
+            match ev.kind {
+                .Start | .Move => .Some(send(Slide { value: ev.ratio_x().to_f64(), is_done: false })),
+                .End => .Some(send(Slide { value: ev.ratio_x().to_f64(), is_done: true })),
+                .Cancel => .Some(send(Slide { value: s.value, is_done: true })),
+            }
+        }
+        v.describe(0u8, s.label)
+        let mid = height * 0.5
+        v.col("track", ui.Box { pad: ui.Insets { top: mid - 2.0 } }) { mut v => v.rect("bar", ui.Box { style: track, h: .Fixed(4.0) }) }
+        v.col("range", ui.Box { pad: ui.Insets { top: mid - 2.0 } }) { mut v =>
+            v.rect("bar", ui.Box { style: range, w: .Fixed(s.width * value), h: .Fixed(4.0) })
+        }
+        // Like the browser's own slider, the thumb stays within the track
+        v.col("thumb", ui.Box { pad: ui.Insets { left: (s.width - 12.0) * value, top: mid - 6.0 } }) { mut v =>
+            v.rect("knob", ui.Box { style: thumb, w: .Fixed(12.0), h: .Fixed(12.0) })
+        }
+    }
+}
+
+@derive(Copy)
+pub struct Badge {
+    pub color: ui.Color = ui.Color.from_rgb(TEXT, 1.0),
+    pub bg: ui.Color = ui.Color.from_rgb(RAISED, 1.0),
+    pub border: Option<ui.Color> = .None,
+    pub icon: Option<icons.Icon> = .None,
+    pub is_loading: bool = false,
+    pub weight: Weight = .Medium,
+}
+
+/// A small word in a pill.
+pub fn badge<Msg>(mut v: ui.View<Msg>, key: str, text: str, b: Badge) {
+    let style = v.style(ui.Style { bg: .Some(b.bg), radius: 10.0, border_w: if b.border is .Some(_) { 1.0 } else { 0.0 }, border: b.border })
+    let has_icon = b.is_loading || b.icon is .Some(_)
+    let type = Type { size: .Xs3, weight: b.weight, color: b.color, has_even_digits: true }
+    // Of a fixed width, so that a narrow place doesn't cut its word
+    let w = type.width(text).ceil() + if has_icon { 28.0 } else { 16.0 }
+    v.row(key, ui.Box { style, w: .Fixed(w), h: .Fixed(20.0), gap: 4.0, align: .Center, pad: ui.Insets { left: if has_icon { 6.0 } else { 8.0 }, right: 8.0 } }) { mut v =>
+        if b.is_loading { moving_picture(mut v, "icon", SPINNER, 10.0, b.color) }
+        if b.icon is .Some(which) { icon(mut v, "icon", which, 10.0, b.color) }
+        words(mut v, "text", text, type)
+    }
+}
+
+/// A key of the keyboard.
+pub fn key_cap<Msg>(mut v: ui.View<Msg>, key: str, text: str, bg: ui.Color) {
+    let style = v.style(ui.Style { bg: .Some(bg), radius: 4.0 })
+    v.row(key, ui.Box { style, w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center }) { mut v =>
+        words(mut v, "text", text, Type { size: .Xs3, weight: .Medium, color: ink(SOFT) })
+    }
+}
+
+/// The name of the picture of a song without a cover.
+pub const NO_PICTURE: str = "none"
+
+/// How large a copy of a picture to show.
+@derive(Copy, Eq)
+pub enum Resolution { Small, Large }
+
+/// The picture at `url`, cut to fill the box. The program that shows the page fetches it; `large` asks for the
+/// original where there is a smaller copy.
+pub fn picture<Msg>(mut v: ui.View<Msg>, key: str, url: str, w: f32, h: f32, resolution: Resolution) {
+    let name = if url == "" { NO_PICTURE } else { "${if resolution == .Large { "large" } else { "small" }} ${url}" }
+    v.icon(key, name, ui.Size { w, h }, ui.IconSpec { kind: .File, tint: .Native { alpha: 1.0 } })
+}
+
+/// A picture in a box with round corners.
+pub fn cover<Msg>(mut v: ui.View<Msg>, key: str, url: str, side: f32, radius: f32, resolution: Resolution) {
+    let style = v.style(ui.Style { bg: .Some(ink(RAISED)), radius, clip_children: true })
+    v.stack(key, ui.Box { style, w: .Fixed(side), h: .Fixed(side) }) { mut v => picture(mut v, "picture", url, side, side, resolution) }
+}
+
+/// The pictures of a playlist: one, or four as a mosaic.
+pub fn playlist_cover<Msg>(mut v: ui.View<Msg>, key: str, cover: text.PlaylistCover, side: f32, radius: f32, resolution: Resolution) {
+    let style = v.style(ui.Style { bg: .Some(ink(RAISED)), radius, clip_children: true })
+    v.stack(key, ui.Box { style, w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+        match cover {
+            .Single(url) => picture(mut v, "picture", url, side, side, resolution),
+            .Mosaic(urls) => {
+                let half = side * 0.5
+                v.col("rows", ui.Box { w: .Fixed(side) }) { mut v =>
+                    for y in 0..2 {
+                        v.row_ix(y, ui.Box { w: .Fixed(side), h: .Fixed(half) }) { mut v =>
+                            for x in 0..2 {
+                                v.stack_ix(x, ui.Box { w: .Fixed(half), h: .Fixed(half) }) { mut v =>
+                                    picture(mut v, "picture", urls[y * 2 + x], half, half, .Small)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .Empty => {
+                let size = if side < 40.0 { side * 0.5 } else { side * 0.25 }
+                v.row("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => icon(mut v, "icon", .ListMusic, size, ink(SOFT, 0.6)) }
+            }
+        }
+    }
+}
+
+/// A box drawn with dashes, for what can be dropped into.
+pub fn dashed_frame<Msg>(mut v: ui.View<Msg>, w: f32, h: f32, radius: f32, color: ui.Color) {
+    v.canvas_static("dashed frame", ui.Size { w, h }) { mut c =>
+        let dashes = ui.canvas.StrokeStyle { width: 1.0, ink: color, dash_period: 5.0, dash_duty: 0.6, caps: ui.CAP_DASH }
+        let quarter: f32 = std.f32.PI * 0.5
+        // The middle of a line one point wide
+        let (left, top, right, bottom): (f32, f32, f32, f32) = (0.5, 0.5, w - 0.5, h - 0.5)
+        c.line(ui.canvas.Pt.new(left + radius, top), ui.canvas.Pt.new(right - radius, top), dashes)
+        c.arc(ui.canvas.Pt.new(right - radius, top + radius), radius, 0.0 - quarter, 0.0, dashes)
+        c.line(ui.canvas.Pt.new(right, top + radius), ui.canvas.Pt.new(right, bottom - radius), dashes)
+        c.arc(ui.canvas.Pt.new(right - radius, bottom - radius), radius, 0.0, quarter, dashes)
+        c.line(ui.canvas.Pt.new(right - radius, bottom), ui.canvas.Pt.new(left + radius, bottom), dashes)
+        c.arc(ui.canvas.Pt.new(left + radius, bottom - radius), radius, quarter, quarter * 2.0, dashes)
+        c.line(ui.canvas.Pt.new(left, bottom - radius), ui.canvas.Pt.new(left, top + radius), dashes)
+        c.arc(ui.canvas.Pt.new(left + radius, top + radius), radius, quarter * 2.0, quarter * 3.0, dashes)
+    }
+}
+
+/// The glow around what the keyboard goes to, over a box `w` by `h`.
+pub fn focus_ring<Msg>(mut v: ui.View<Msg>, w: f32, h: f32, radius: f32) {
+    v.canvas_static("focus ring", ui.Size { w, h }) { mut c =>
+        c.path(ui.canvas.Pt.new(w * 0.5, h * 0.5), ui.canvas.PathStyle { ink: ink(RED, 0.3), width: 2.0 }) { mut p =>
+            let r = radius + 1.0
+            // Half as far out as it is wide; `k` makes a quarter of a circle of a cubic
+            let (left, top, right, bottom): (f32, f32, f32, f32) = (-1.0, -1.0, w + 1.0, h + 1.0)
+            let k = r * 0.4477
+            p.move_to(ui.canvas.Pt.new(left + r, top))
+            p.line_to(ui.canvas.Pt.new(right - r, top))
+            p.cubic_to(ui.canvas.Pt.new(right - k, top), ui.canvas.Pt.new(right, top + k), ui.canvas.Pt.new(right, top + r))
+            p.line_to(ui.canvas.Pt.new(right, bottom - r))
+            p.cubic_to(ui.canvas.Pt.new(right, bottom - k), ui.canvas.Pt.new(right - k, bottom), ui.canvas.Pt.new(right - r, bottom))
+            p.line_to(ui.canvas.Pt.new(left + r, bottom))
+            p.cubic_to(ui.canvas.Pt.new(left + k, bottom), ui.canvas.Pt.new(left, bottom - k), ui.canvas.Pt.new(left, bottom - r))
+            p.line_to(ui.canvas.Pt.new(left, top + r))
+            p.cubic_to(ui.canvas.Pt.new(left, top + k), ui.canvas.Pt.new(left + k, top), ui.canvas.Pt.new(left + r, top))
+            p.close()
+        }
+    }
+}

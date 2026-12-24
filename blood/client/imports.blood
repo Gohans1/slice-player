@@ -1,0 +1,247 @@
+/// New songs: links to YouTube, files, and folders of the engine's machine. Links and files wait in a
+/// list and go one after the other, also while their dialog is closed.
+namespace client
+
+@derive(Copy, Eq, Show)
+pub enum ImportKind { Youtube, Files }
+
+@derive(Eq, Show)
+pub enum ImportState {
+    Waiting,
+    Running,
+    /// `count` songs came of it.
+    Added { count: u64 },
+    Failed { reason: str },
+}
+
+@derive(Eq, Show)
+pub struct Import {
+    /// The link, or the name of the file.
+    pub name: str,
+    pub state: ImportState = .Waiting,
+    /// `None` for a link, and for what a scan has brought.
+    priv file: Option<engine_api.PickedFile> = .None,
+}
+
+pub struct Imports {
+    /// Links in any text, or paths, one per line.
+    pub typed: str = "",
+    pub error: Option<str> = .None,
+    pub entries: Vec<Import> = [],
+    /// Asks before the rest of the list is called off.
+    pub is_asking_to_stop: bool = false,
+    /// Another one after the list was called off: what still arrives for the last one is too late.
+    priv run: u64 = 0,
+}
+
+/// Folders and files of the engine's machine, for those the program can't pick.
+@derive(Copy)
+pub struct PathScan {
+    pub is_shown: bool = false,
+    pub is_running: bool = false,
+}
+
+/// What files are picked for.
+@derive(Copy, Eq, Show)
+pub enum FilesFor { Songs, Backup }
+
+pub enum ImportMsg {
+    SetText { kind: ImportKind, typed: str },
+    /// Puts the links typed on the list.
+    AddLinks,
+    /// Opens the program's file picker.
+    PickSongs,
+    TogglePaths,
+    /// Adds the files and folders typed.
+    ScanPaths,
+    /// Empties a list that is done.
+    Clear { kind: ImportKind },
+    AskToStop,
+    GoOn,
+    Stop { kind: ImportKind },
+}
+
+const MAX_LINKS_AT_ONCE: u64 = 50
+const MAX_LINKS_WAITING: u64 = 100
+const MAX_TYPED: u64 = 20000
+const SONG_FILES: [str; 9] = [".flac", ".mp3", ".m4a", ".wav", ".ogg", ".opus", ".webm", ".aac", ".mp4"]
+
+pub fn Imports.is_running(list: Imports) -> bool { list.entries.any({ entry => entry.state is .Running | .Waiting }) }
+
+pub fn Imports.added(list: Imports) -> u64 { list.entries.count { entry => entry.state is .Added { .. } } }
+
+pub fn Imports.failed(list: Imports) -> u64 { list.entries.count { entry => entry.state is .Failed { .. } } }
+
+pub fn Imports.done(list: Imports) -> u64 { list.added() + list.failed() }
+
+priv fn update_imports(mut s: State, mut c: Step, move msg: ImportMsg) {
+    match move msg {
+        .SetText { kind, typed } => {
+            if typed.len() > MAX_TYPED { return }
+            if kind == .Youtube {
+                s.youtube.typed = typed
+                s.youtube.error = .None
+            } else if !s.path_scan.is_running {
+                s.uploads.typed = typed
+            }
+        }
+        .AddLinks => add_links(mut s.youtube, mut c, s.locale),
+        .PickSongs => c.effects.push(.PickFiles { purpose: .Songs }),
+        .TogglePaths => s.path_scan.is_shown = !s.path_scan.is_shown,
+        .ScanPaths => scan_paths(mut s, mut c),
+        .Clear(kind) => if kind == .Youtube { clear_list(mut s.youtube) } else { clear_list(mut s.uploads) },
+        .AskToStop => s.youtube.is_asking_to_stop = s.youtube.is_running(),
+        .GoOn => s.youtube.is_asking_to_stop = false,
+        .Stop(kind) => {
+            if kind == .Youtube {
+                stop(mut s.youtube, mut c, kind, i18n.yt_modal.cancelled(s.locale))
+            } else {
+                stop(mut s.uploads, mut c, kind, i18n.local_modal.cancelled(s.locale))
+                refresh_library(mut s, mut c, .Tracks)
+            }
+        }
+    }
+}
+
+priv fn clear_list(mut list: Imports) { if !list.is_running() { list.entries.clear() } }
+
+priv fn add_links(mut list: Imports, mut c: Step, l: i18n.Locale) {
+    if text.trim(list.typed) == "" { return }
+    let links = text.youtube_links(list.typed)
+    let waiting: Vec<str> = []
+    for entry in list.entries { if entry.state is .Running | .Waiting { waiting.push(entry.name.clone()) } }
+    let new = links.filter { link => !waiting.contains(link) }
+    list.error = if links.is_empty() {
+        .Some(i18n.yt_modal.invalid_url_error(l))
+    } else if links.len() > MAX_LINKS_AT_ONCE {
+        .Some(i18n.yt_modal.max_batch_error(l, MAX_LINKS_AT_ONCE))
+    } else if new.is_empty() {
+        .Some(i18n.yt_modal.already_in_queue_error(l))
+    } else if waiting.len() + new.len() > MAX_LINKS_WAITING {
+        .Some(i18n.yt_modal.queue_full_error(l, waiting.len(), MAX_LINKS_WAITING))
+    } else {
+        .None
+    }
+    if list.error is .Some(_) { return }
+    for link in new { list.entries.push(Import { name: link.clone() }) }
+    list.typed = ""
+    run_next(mut list, mut c, .Youtube)
+}
+
+/// Files the user picked, or dropped on the dialog.
+priv fn add_files(mut s: State, mut c: Step, move files: Vec<engine_api.PickedFile>) {
+    if files.is_empty() { return }
+    let l = s.locale
+    s.dialog = .Import
+    let refused: Vec<str> = []
+    let count = files.len()
+    for file in move files {
+        if is_song_file(file.name) {
+            s.uploads.entries.push(Import { name: file.name.clone(), file: .Some(file) })
+        } else {
+            refused.push(file.name.clone())
+        }
+    }
+    let names = std.text.join(refused.slice(0, std.num.min(refused.len(), 3)), ", ")
+    s.uploads.error = if refused.is_empty() {
+        .None
+    } else if refused.len() == count {
+        .Some(i18n.local_modal.unsupported_format(l, names, std.text.join([known.clone() for known in SONG_FILES], ", ")))
+    } else {
+        .Some(i18n.local_modal.skipped_invalid(l, refused.len(), names))
+    }
+    run_next(mut s.uploads, mut c, .Files)
+}
+
+priv fn is_song_file(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    std.slice.any(SONG_FILES, { extension => lower.ends_with(extension) })
+}
+
+/// Starts the first that waits, unless one is on its way.
+priv fn run_next(mut list: Imports, mut c: Step, kind: ImportKind) {
+    if list.entries.any({ entry => entry.state is .Running }) { return }
+    let next = list.entries.find_index({ entry => entry.state is .Waiting }) ?? {
+        list.is_asking_to_stop = false
+        return
+    }
+    list.entries[next].state = .Running
+    let request: engine_api.Request = if list.entries[next].file is .Some(file) {
+        .UploadTracks { files: [file.clone()] }
+    } else {
+        .IngestYoutube { url: list.entries[next].name.clone() }
+    }
+    ask(mut c, .Imported { kind, run: list.run }, request)
+}
+
+priv fn on_imported(mut s: State, mut c: Step, kind: ImportKind, run: u64, move outcome: Outcome) {
+    if run != (if kind == .Youtube { s.youtube.run } else { s.uploads.run }) { return }
+    let state = import_state(s.locale, kind, outcome)
+    let is_added = state is .Added { .. }
+    if kind == .Youtube {
+        settle_import(mut s.youtube, mut c, kind, state)
+        if is_added { refresh_library(mut s, mut c, .Tracks) }
+    } else {
+        settle_import(mut s.uploads, mut c, kind, state)
+        if !s.uploads.is_running() { refresh_library(mut s, mut c, .Tracks) }
+    }
+}
+
+priv fn settle_import(mut list: Imports, mut c: Step, kind: ImportKind, move state: ImportState) {
+    let at = list.entries.find_index({ entry => entry.state is .Running }) ?? return
+    list.entries[at].state = state
+    list.entries[at].file = .None
+    run_next(mut list, mut c, kind)
+}
+
+priv fn import_state(l: i18n.Locale, kind: ImportKind, outcome: Outcome) -> ImportState {
+    match outcome {
+        .Reply(.Ingested { result }) => .Added { count: if result.tracks is .Some(tracks) { tracks.len() } else { 0 } },
+        .Refused { message, .. } if message != "" => .Failed { reason: message.clone() },
+        .Unreachable(reason) => .Failed { reason: if kind == .Youtube { i18n.yt_modal.connection_error(l, reason) } else { i18n.local_modal.connection_error(l, reason) } },
+        _ => .Failed { reason: if kind == .Youtube { i18n.yt_modal.ingest_error(l) } else { i18n.local_modal.upload_error(l) } },
+    }
+}
+
+priv fn stop(mut list: Imports, mut c: Step, kind: ImportKind, reason: str) {
+    c.effects.push(.Abandon { asked: .Imported { kind, run: list.run } })
+    list.run += 1
+    list.is_asking_to_stop = false
+    for at in 0..list.entries.len() {
+        if list.entries[at].state is .Running | .Waiting {
+            list.entries[at].state = .Failed { reason: reason.clone() }
+            list.entries[at].file = .None
+        }
+    }
+}
+
+priv fn scan_paths(mut s: State, mut c: Step) {
+    if s.path_scan.is_running { return }
+    let paths: Vec<str> = []
+    for line in s.uploads.typed.lines() {
+        let path = text.trim(line)
+        if path != "" { paths.push(path) }
+    }
+    if paths.is_empty() { return }
+    s.path_scan.is_running = true
+    s.uploads.error = .None
+    ask(mut c, .ScannedPaths, .IngestLocal { paths })
+}
+
+priv fn on_paths_scanned(mut s: State, mut c: Step, move outcome: Outcome) {
+    s.path_scan.is_running = false
+    match move outcome {
+        .Reply(.Ingested { result }) => {
+            s.uploads.typed = ""
+            let tracks = result.tracks.clone() ?? []
+            for track in tracks {
+                let name = if track.title == "" { i18n.local_modal.default_track_name(s.locale) } else { track.title.clone() }
+                s.uploads.entries.push(Import { name, state: .Added { count: 1 } })
+            }
+            refresh_library(mut s, mut c, .Tracks)
+        }
+        .Unreachable(reason) => s.uploads.error = .Some(i18n.local_modal.connection_error(s.locale, reason)),
+        .Refused { message, .. } => s.uploads.error = .Some(if message == "" { i18n.local_modal.ingest_error(s.locale) } else { message }),
+        _ => s.uploads.error = .Some(i18n.local_modal.ingest_error(s.locale)),
+    }
+}

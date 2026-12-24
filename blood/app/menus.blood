@@ -1,0 +1,479 @@
+/// The menus: of songs, playlists and pages, and the small panels of the player bar.
+namespace app
+
+enum Line {
+    Item(MenuItem),
+    /// A fine line between groups.
+    Rule,
+    Label { text: str },
+}
+
+struct MenuItem {
+    icon: Option<icons.Icon> = .None,
+    text: str,
+    msg: Option<Msg>,
+    is_danger: bool = false,
+    is_checked: bool = false,
+    is_loading: bool = false,
+    /// Opens the menu beside this one.
+    has_more: bool = false,
+    /// A playlist below the one before it.
+    is_nested: bool = false,
+    /// At the right, quietly.
+    note: str = "",
+    /// Before the note, marked.
+    badge: str = "",
+    /// One of the choices of a `select`.
+    is_option: bool = false,
+    /// A playlist's cover before its name.
+    cover: Option<text.PlaylistCover> = .None,
+}
+
+const MENU_ITEM_H: f32 = 29.0
+const MENU_CHECK_H: f32 = 30.0
+const MENU_RULE_H: f32 = 9.0
+const MENU_PAD: f32 = 4.0
+
+fn Line.height(line: Line) -> f32 {
+    match line {
+        .Item(item) => if item.icon is .None && !item.is_loading && !item.is_option { MENU_CHECK_H } else { MENU_ITEM_H },
+        .Rule => MENU_RULE_H,
+        .Label(_) => MENU_CHECK_H,
+    }
+}
+
+fn menu_height(lines: [Line]) -> f32 {
+    let h = MENU_PAD * 2.0
+    for line in lines { h += line.height() }
+    h
+}
+
+/// A button that opens a menu when pressed. The keyboard opens it too.
+fn menu_button(m: Model, mut v: ui.View<Msg>, key: str, label: str, icon: icons.Icon, b: kit.Button, move popup: Popup, side: Side) {
+    let is_open = m.popup == popup && m.popup_at.side == side
+    kit.icon_button(mut v, key, label, icon, kit.Button { is_on: is_open, ..b }, .Nothing)
+    opens_popup(mut v, popup, side)
+}
+
+/// Makes the control declared last open a menu. It has to be the control itself: a press goes to the
+/// topmost one under the pointer, not to what is around it.
+fn opens_popup(mut v: ui.View<Msg>, move popup: Popup, side: Side) {
+    v.on_input() { move ev =>
+        match ev.kind {
+            .Down { button, .. } => if button == .Left { .Send(.Open { popup, at: Anchor { rect: ev.rect, side } }) } else { .Pass },
+            .Key { key, .. } => if key is .Enter | .Space { .Send(.Open { popup, at: Anchor { rect: ev.rect, side } }) } else { .Pass },
+            _ => .Pass,
+        }
+    }
+}
+
+fn pointer(at: ui.RightClick) -> Anchor { Anchor { rect: ui.Rect.new(at.x, at.y, 0.0, 0.0), side: .Pointer } }
+
+fn icon_item(icon: icons.Icon, text: str, move msg: client.Msg) -> Line { .Item(MenuItem { icon: .Some(icon), text: text.clone(), msg: .Some(.Pick(msg)) }) }
+
+fn popup_lines(m: Model) -> Vec<Line> {
+    let l = m.client.locale
+    match m.popup {
+        .Closed | .Volume => [],
+        .Row(row) => row_lines(m, row),
+        .Page => page_lines(m, .Page { choice: .Queue(.Next) }, .Page { choice: .Queue(.Later) }),
+        .Playlist(id) => playlist_lines(m, id),
+        .LibraryPage(mode) => [
+            icon_item(.Play, i18n.playlist.play(l), .Play(.LibraryPage { mode, choice: .Play, from_home: false })),
+            icon_item(.Shuffle, i18n.playlist.shuffle(l), .Play(.LibraryPage { mode, choice: .Shuffle, from_home: false })),
+            icon_item(.ListStart, i18n.queue.play_next(l), .Play(.LibraryPage { mode, choice: .Queue(.Next), from_home: false })),
+            icon_item(.ListEnd, i18n.queue.play_later(l), .Play(.LibraryPage { mode, choice: .Queue(.Later), from_home: false })),
+        ],
+        .Selection | .StudioSlice(_) => playlist_choice_lines(m),
+        .NewPlaylist => {
+            let mix = MenuItem { icon: .Some(.Combine), text: i18n.mix_playlist.new_mix(l), msg: .None }
+            if text.can_start_mix(m.client.playlists) { mix.msg = .Some(.Pick(.Dialog(.CreateMix { source_id: .None }))) }
+            [icon_item(.Plus, i18n.library.new_playlist(l), .Dialog(.CreatePlaylist { parent_id: .None })), .Item(mix)]
+        }
+        .Language => [
+            .Item(MenuItem { text: "English", msg: .Some(.Pick(.SetLanguage { code: "en" })), is_checked: l.lang == .En }),
+            .Item(MenuItem { text: "Tiếng Việt", msg: .Some(.Pick(.SetLanguage { code: "vi" })), is_checked: l.lang == .Vi }),
+        ],
+        .SongPlaylists => song_playlists_lines(m),
+        .Shuffle => shuffle_lines(m),
+        .ParentPlaylist => parent_lines(m),
+        .MixSource(key) => source_lines(m, key),
+    }
+}
+
+/// The playlists a new one can go below.
+fn parent_lines(m: Model) -> Vec<Line> {
+    let .CreatePlaylist(draft) = m.client.dialog else { return [] }
+    let out: Vec<Line> = [.Item(MenuItem {
+        text: i18n.playlist.no_parent(m.client.locale), msg: .Some(.Pick(.Dialog(.SetParent { id: .None }))), is_checked: draft.parent_id is .None, is_option: true
+    })]
+    for playlist in m.client.playlists {
+        if can_be_parent(playlist) {
+            let id = playlist.id.clone()
+            let is_checked = draft.parent_id == .Some(id.clone())
+            out.push(.Item(MenuItem { text: playlist.name.clone(), msg: .Some(.Pick(.Dialog(.SetParent { id: .Some(id) }))), is_checked, is_option: true }))
+        }
+    }
+    out
+}
+
+/// The playlists a row of a mix can play. Each goes in once.
+fn source_lines(m: Model, key: u64) -> Vec<Line> {
+    let .Mix(draft) = m.client.dialog else { return [] }
+    let out: Vec<Line> = []
+    for playlist in m.client.playlists {
+        if playlist.is_mix { continue }
+        let id: Option<str> = .Some(playlist.id.clone())
+        let is_checked = draft.rows.any { row => row.key == key && row.source_id == id }
+        let is_taken = draft.rows.any { row => row.key != key && row.source_id == id }
+        let msg: Option<Msg> = if is_taken { .None } else { .Some(.Pick(.Dialog(.PickSource { key, source_id: id.clone() }))) }
+        out.push(.Item(MenuItem { text: playlist.name.clone(), msg, is_checked, is_option: true, cover: .Some(text.resolve_playlist_cover(playlist)) }))
+    }
+    out
+}
+
+fn page_lines(m: Model, move next: client.PlayMsg, move later: client.PlayMsg) -> Vec<Line> {
+    let l = m.client.locale
+    [icon_item(.ListStart, i18n.queue.play_next(l), .Play(next)), icon_item(.ListEnd, i18n.queue.play_later(l), .Play(later))]
+}
+
+fn row_lines(m: Model, row: client.Row) -> Vec<Line> {
+    let l = m.client.locale
+    let .Some(song) = song_of(m.client, row) else { return [] }
+    let first = if m.client.view.is_grid { card_lines(m, row, song) } else { table_lines(m, row, song) }
+    let more: Vec<Line> = []
+    if song.is_ready() {
+        more.push(.Item(MenuItem { icon: .Some(.FolderPlus), text: i18n.add_to_playlist.title(l), msg: .Some(.OpenSubmenu), has_more: true }))
+    }
+    if song.is_youtube {
+        let is_copied = m.client.menu is .Song(menu) && menu.is_link_copied
+        more.push(.Item(MenuItem {
+            icon: .Some(if is_copied { .Check } else { .Link2 }), text: if is_copied { i18n.track_card.copied_link(l) } else { i18n.track_card.copy_link(l) }
+            msg: .Some(.Client(.Menu(.CopyLink)))
+        }))
+    }
+    let label = match row {
+        .Item(_) => i18n.table.remove_from_playlist(l),
+        .Slice { .. } => i18n.table.delete_slice(l),
+        .Track(_) => i18n.table.delete_track(l),
+    }
+    let last: Vec<Line> = [.Item(MenuItem { icon: .Some(.Trash), text: label, msg: .Some(.Pick(.Dialog(.DeleteRow { row }))), is_danger: true })]
+    let out: Vec<Line> = []
+    for group in [first, more, last] {
+        if group.len() > 0 {
+            if out.len() > 0 { out.push(.Rule) }
+            for line in group { out.push(line.clone()) }
+        }
+    }
+    out
+}
+
+fn table_lines(m: Model, row: client.Row, song: SongLine) -> Vec<Line> {
+    let l = m.client.locale
+    let out: Vec<Line> = []
+    if m.client.selection.items.len() == 0 { out.push(icon_item(.SquareCheck, i18n.bulk_actions.select(l), .Selection(.Toggle { row, to_here: false }))) }
+    if can_drag_rows(m) && m.client.view.shown.find_index({ shown => shown == row }) is .Some(from) {
+        let last = m.client.view.shown.len() - 1
+        let up: Option<Msg> = if from > 0 { .Some(.Pick(.View(.MoveRow { from, to: from - 1 }))) } else { .None }
+        let down: Option<Msg> = if from < last { .Some(.Pick(.View(.MoveRow { from, to: from + 1 }))) } else { .None }
+        out.push(.Item(MenuItem { icon: .Some(.ChevronUp), text: i18n.table.move_up(l), msg: up }))
+        out.push(.Item(MenuItem { icon: .Some(.ChevronDown), text: i18n.table.move_down(l), msg: down }))
+    }
+    if song.status == .Error {
+        out.push(retry_line(m, song))
+    } else {
+        let msg: Option<Msg> = if song.is_ready() { .Some(.OpenStudio { track_id: song.track_id.clone() }) } else { .None }
+        out.push(.Item(MenuItem { icon: .Some(.Scissors), text: i18n.table.open_studio(l), msg }))
+    }
+    out
+}
+
+fn retry_line(m: Model, song: SongLine) -> Line {
+    let l = m.client.locale
+    let is_busy = m.client.retry.tracks.contains(song.track_id)
+    let msg: Option<Msg> = if is_busy { .None } else { .Some(.Pick(.Retry(.Track { id: song.track_id.clone() }))) }
+    .Item(MenuItem { icon: .Some(.RotateCcw), text: if is_busy { i18n.table.retrying(l) } else { i18n.table.retry(l) }, msg })
+}
+
+fn card_lines(m: Model, row: client.Row, song: SongLine) -> Vec<Line> {
+    let l = m.client.locale
+    if !(row is .Item(_)) { return [] }
+    let playlist_id = m.client.view.playlist_id() ?? return []
+    let at = m.client.playlists.find_index({ playlist => playlist.id == playlist_id }) ?? return []
+    let playlist = m.client.playlists[at]
+    if playlist.is_mix { return [] }
+    let is_cover = playlist.cover_track_id == .Some(song.track_id.clone())
+    let track_id: Option<str> = if is_cover { .None } else { .Some(song.track_id.clone()) }
+    [icon_item(.Image, if is_cover { i18n.playlist.clear_cover(l) } else { i18n.playlist.set_cover(l) }, .Playlist(.SetCover { id: playlist_id, track_id }))]
+}
+
+fn playlist_lines(m: Model, id: str) -> Vec<Line> {
+    let l = m.client.locale
+    let at = m.client.playlists.find_index({ playlist => playlist.id == id }) ?? return []
+    let playlist = m.client.playlists[at]
+    let out: Vec<Line> = [
+        icon_item(.Play, i18n.playlist.play(l), .Play(.Playlist { id: id.clone(), choice: .Play, from_home: false })),
+        icon_item(.Shuffle, i18n.playlist.shuffle(l), .Play(.Playlist { id: id.clone(), choice: .Shuffle, from_home: false })),
+        icon_item(.ListStart, i18n.queue.play_next(l), .Play(.Playlist { id: id.clone(), choice: .Queue(.Next), from_home: false })),
+        icon_item(.ListEnd, i18n.queue.play_later(l), .Play(.Playlist { id: id.clone(), choice: .Queue(.Later), from_home: false })),
+        .Rule,
+    ]
+    if playlist.is_mix {
+        out.push(icon_item(.Pencil, i18n.mix_playlist.edit_sources(l), .Dialog(.EditMix { id: id.clone() })))
+    } else {
+        if m.client.view.playlist_id() == .Some(id.clone()) {
+            out.push(.Item(MenuItem { icon: .Some(.Pencil), text: i18n.playlist.rename(l), msg: .Some(.StartRename { id: id.clone(), name: playlist.name.clone() }) }))
+        }
+        out.push(icon_item(.Image, i18n.playlist.change_cover(l), .Dialog(.PickCover { playlist_id: id.clone() })))
+        if playlist.parent_id is .None { out.push(icon_item(.ListPlus, i18n.playlist.new_sub_playlist(l), .Dialog(.CreatePlaylist { parent_id: .Some(id.clone()) }))) }
+        if text.can_start_mix(m.client.playlists) { out.push(icon_item(.Combine, i18n.mix_playlist.new_with(l), .Dialog(.CreateMix { source_id: .Some(id.clone()) }))) }
+    }
+    out.push(.Rule)
+    out.push(.Item(MenuItem { icon: .Some(.Trash), text: i18n.playlist.delete(l), msg: .Some(.Pick(.Dialog(.DeletePlaylist { id: id.clone() }))), is_danger: true }))
+    out
+}
+
+/// The playlists a song or the selection can go to.
+fn playlist_choice_lines(m: Model) -> Vec<Line> {
+    let l = m.client.locale
+    let out: Vec<Line> = [
+        .Label { text: i18n.add_to_playlist.title(l) },
+        .Item(MenuItem { icon: .Some(.Plus), text: i18n.add_to_playlist.new_playlist(l), msg: .Some(.Pick(.Dialog(.CreatePlaylistForMenu))) }),
+        .Rule,
+    ]
+    let listed = text.get_hierarchical_playlists(m.client.playlists, .{ exclude_mixes: true })
+    for item in listed {
+        let playlist = m.client.playlists[item.playlist]
+        let (is_checked, is_loading, is_busy): (bool, bool, bool) = match m.client.menu {
+            .Song(menu) => (menu.memberships.contains(playlist.id), menu.changing == .Some(playlist.id.clone()), menu.is_loading),
+            .Selection(menu) => match menu {
+                .Added(id) => (id == playlist.id, false, false),
+                _ => (false, false, false),
+            },
+            .Closed => (false, false, true),
+        }
+        let msg: Option<Msg> = if is_busy { .None } else { .Some(.Client(.Menu(.PickPlaylist { id: playlist.id.clone() }))) }
+        out.push(.Item(MenuItem { text: playlist.name.clone(), msg, is_checked, is_loading, is_nested: item.is_child }))
+    }
+    out
+}
+
+/// Where else the song playing is.
+fn song_playlists_lines(m: Model) -> Vec<Line> {
+    let l = m.client.locale
+    let out: Vec<Line> = [.Label { text: i18n.player.playlists_containing_track(l) }]
+    if m.client.song_playlists.is_loading {
+        out.push(loading_line(l))
+        return out
+    }
+    let playing = m.client.player.playlist_id()
+    let holding = m.client.song_playlists_listed()
+    for playlist in holding {
+        if playing != .Some(playlist.id.clone()) {
+            out.push(.Item(MenuItem {
+                icon: .Some(.Folder), text: playlist.name.clone(), note: i18n.format_number(l, playlist.item_count.to_u64())
+                msg: .Some(.Pick(.ShowSongIn { playlist_id: playlist.id.clone() }))
+            }))
+        }
+    }
+    if out.len() == 1 {
+        let note = if holding.len() > 0 { i18n.player.no_other_playlists_for_track(l) } else { i18n.player.no_playlists_for_track(l) }
+        out.push(.Item(MenuItem { icon: .Some(.Info), text: note, msg: .None }))
+    }
+    out
+}
+
+fn loading_line(l: i18n.Locale) -> Line { .Item(MenuItem { text: i18n.common.loading(l), msg: .None, is_loading: true }) }
+
+fn shuffle_lines(m: Model) -> Vec<Line> {
+    let l = m.client.locale
+    let queue = i18n.player.shuffle_current_queue(l, m.client.playback_source_name())
+    let out: Vec<Line> = [
+        .Label { text: i18n.player.shuffle_menu_header(l) },
+        .Item(MenuItem { icon: .Some(.Shuffle), text: queue, note: i18n.format_number(l, m.client.player.queue().len()), msg: .Some(.Pick(.Player(.ToggleShuffle))) }),
+        .Rule,
+        .Label { text: i18n.player.playlists_containing_track(l) },
+    ]
+    if m.client.song_playlists.is_loading {
+        out.push(loading_line(l))
+        return out
+    }
+    let holding = m.client.song_playlists_listed()
+    if holding.len() == 0 { out.push(.Item(MenuItem { icon: .Some(.Info), text: i18n.player.no_playlists_for_track(l), msg: .None })) }
+    for playlist in holding {
+        let is_last = m.client.last_shuffled_playlist == .Some(playlist.id.clone())
+        out.push(.Item(MenuItem {
+            icon: .Some(.Folder), text: playlist.name.clone(), badge: if is_last { i18n.player.last_used(l) } else { "" }
+            note: i18n.format_number(l, playlist.item_count.to_u64()), msg: .Some(.Pick(.Play(.ShuffleBehindSong { playlist_id: playlist.id.clone() })))
+        }))
+    }
+    out
+}
+
+fn popup_width(m: Model) -> f32 {
+    match m.popup {
+        .Row { .. } | .Playlist { .. } => 208.0,
+        .SongPlaylists | .Shuffle => 256.0,
+        .Selection | .StudioSlice(_) => 224.0,
+        .Volume => 200.0,
+        .ParentPlaylist | .MixSource(_) => m.popup_at.rect.w + 6.0,
+        _ => 192.0,
+    }
+}
+
+/// The menu open, over everything but dialogs. A click beside it closes it.
+fn popups(m: Model, mut v: ui.View<Msg>) {
+    if m.popup is .Closed { return }
+    let lines = popup_lines(m)
+    let w = popup_width(m)
+    let h: f32 = if m.popup is .Volume { 44.0 } else { std.num.min(menu_height(lines), m.height - 16.0) }
+    let (x, y) = popup_place(m, w, h, lines)
+    let scrim = v.style(ui.Style { overlay: true })
+    v.stack("menus", ui.Box { style: scrim, w: .Fixed(m.width), h: .Fixed(m.height) }) { mut v =>
+        v.on_click(.ClosePopup)
+        v.key(.Escape, .{}, .Escape)
+        v.key(.Down, .{}, .StepPopup(.Down))
+        v.key(.Up, .{}, .StepPopup(.Up))
+        v.key(.Right, .{}, .StepPopup(.In))
+        v.key(.Left, .{}, .StepPopup(.Out))
+        if m.popup is .Volume {
+            place(mut v, "volume place", x, y) { mut v => song_volume(m, w, h, mut v) }
+        } else {
+            place(mut v, "menu place", x, y) { mut v => menu(mut v, "menu", w, h, lines, if m.is_submenu_open { .None } else { m.popup_line }) }
+        }
+        if m.is_submenu_open {
+            let choices = playlist_choice_lines(m)
+            let sub_h = std.num.min(menu_height(choices), m.height - 16.0)
+            let sub_x = if x + w + 220.0 <= m.width { x + w - 4.0 } else { x - 220.0 }
+            place(mut v, "submenu place", sub_x, std.num.min(y, m.height - 8.0 - sub_h)) { mut v => menu(mut v, "submenu", 224.0, sub_h, choices, m.popup_line) }
+        }
+    }
+    v.on_right_click() { _at => .ClosePopup }
+}
+
+/// Beside its anchor, or on the other side where there's no room.
+fn popup_place(m: Model, w: f32, h: f32, lines: [Line]) -> (f32, f32) {
+    let at = m.popup_at.rect
+    let below = at.y + at.h + 4.0
+    let above = at.y - h - 4.0
+    let (x, y): (f32, f32) = match m.popup_at.side {
+        .Above => (at.x + at.w - w, if above >= 8.0 { above } else { below }),
+        .Over => (at.x - 3.0, at.y + at.h * 0.5 - checked_middle(lines)),
+        .Below => (at.x + at.w - w, if below + h <= m.height - 8.0 { below } else { above }),
+        .BelowStart | .Pointer => (at.x, if below + h <= m.height - 8.0 { below } else { above }),
+    }
+    (std.num.clamp(x, 8.0, std.num.max(m.width - w - 8.0, 8.0)), std.num.clamp(y, 8.0, std.num.max(m.height - h - 8.0, 8.0)))
+}
+
+/// How far down a menu the middle of its checked item is, or of the first.
+fn checked_middle(lines: [Line]) -> f32 {
+    let top = MENU_PAD
+    for line in lines {
+        if line is .Item(item) && item.is_checked { return top + line.height() * 0.5 }
+        top += line.height()
+    }
+    MENU_PAD + MENU_ITEM_H * 0.5
+}
+
+/// The box menus and small panels are drawn in.
+fn floating_box(mut v: ui.View<Msg>, radius: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        overlay: true, bg: .Some(kit.ink(kit.PANEL)), radius, border_w: 1.0, border: .Some(kit.ink(0x2E2D2B)), pad: ui.Insets.all(MENU_PAD)
+        shadow_blur: 8.0, shadow_dy: 6.0, shadow_alpha: 0.35
+    })
+}
+
+fn menu(mut v: ui.View<Msg>, key: str, w: f32, h: f32, lines: [Line], chosen: Option<u64>) {
+    let style = floating_box(mut v, 10.0)
+    v.stack(key, ui.Box { style, w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        v.scroll("lines", ui.Box { h: .Fill }) { mut v =>
+            let at: u64 = 0
+            for line in lines {
+                menu_line(mut v, at, w - MENU_PAD * 2.0, line, chosen == .Some(at))
+                at += 1
+            }
+        }
+    }
+    v.on_input() { move ev => if ev.kind is .Down { .. } { .Take } else { .Pass } }
+}
+
+fn menu_line(mut v: ui.View<Msg>, at: u64, w: f32, line: Line, is_chosen: bool) {
+    let h = line.height()
+    match line {
+        .Rule => {
+            let rule = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED)) })
+            v.col_ix(at, ui.Box { h: .Fixed(h), pad: ui.Insets { top: 4.0 } }) { mut v => v.rect("rule", ui.Box { style: rule, h: .Fixed(1.0) }) }
+        }
+        .Label(text) => v.row_ix(at, ui.Box { h: .Fixed(h), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => kit.line(mut v, "text", text, .{ color: kit.ink(kit.SOFT) }) },
+        .Item(item) => menu_item(mut v, at, w, h, item, is_chosen),
+    }
+}
+
+fn menu_item(mut v: ui.View<Msg>, at: u64, w: f32, h: f32, item: MenuItem, is_chosen: bool) {
+    let is_off = item.msg is .None
+    let hover = if item.is_danger { kit.ink(kit.RED, 0.15) } else { kit.ink(kit.ACTIVE) }
+    let style = v.style(ui.Style { radius: 8.0, bg: if is_chosen { .Some(hover) } else { .None }, hover_bg: if is_off { .None } else { .Some(hover) }, opacity: if is_off { 0.5 } else { 1.0 } })
+    let color = kit.ink(if item.is_danger { kit.RED } else { kit.TEXT })
+    let type = kit.Type { color, hover: if item.is_danger || is_off { .None } else { .Some(kit.ink(kit.BRIGHT)) } }
+    let name = item.text.clone()
+    v.row_ix(at, ui.Box { style, w: .Fixed(w), h: .Fixed(h), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        if item.msg is .Some(msg) { v.on_click(msg.clone()) }
+        if item.is_nested { kit.words(mut v, "nested", "    ↳", .{ color: kit.ink(kit.SOFT) }) }
+        if item.icon is .Some(icon) { kit.icon(mut v, "icon", icon, 14.0, color) }
+        if item.cover is .Some(cover) { kit.playlist_cover(mut v, "cover", cover, 20.0, 6.0, .Small) }
+        kit.line(mut v, "text", name, type)
+        if item.badge != "" { kit.badge(mut v, "badge", item.badge, .{ color: kit.ink(0xE6E4D9) }) }
+        if item.note != "" { kit.words(mut v, "note", item.note, .{ color: kit.ink(kit.SOFT), has_even_digits: true }) }
+        if item.is_loading { kit.moving_picture(mut v, "busy", kit.SPINNER, 14.0, kit.ink(kit.TEXT)) }
+        if item.is_checked { kit.icon(mut v, "check", .Check, 14.0, kit.ink(kit.TEXT)) }
+        if item.has_more { kit.icon(mut v, "more", .ChevronRight, 14.0, kit.ink(kit.TEXT)) }
+    }
+}
+
+fn song_volume(m: Model, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let volume = m.client.player.volume()
+    let is_muted = volume <= 0.0
+    let style = floating_box(mut v, 10.0)
+    v.row("volume", ui.Box { style, w: .Fixed(w), h: .Fixed(h), align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        let button = kit.Button { height: 24.0, icon_color: if is_muted { .Some(kit.ink(kit.RED)) } else { .None } }
+        kit.icon_button(mut v, "mute", if is_muted { i18n.player.unmute(l) } else { i18n.player.mute(l) }, if is_muted { .VolumeX } else { .Volume2 }, button, .ToggleSongMute)
+        let label = i18n.player.track_volume(l)
+        kit.slider(mut v, "slider", kit.Slider { value: volume, width: 144.0, label }, 24.0) { slide => .SetSongVolume(slide) }
+    }
+    v.on_input() { move ev => if ev.kind is .Down { .. } { .Take } else { .Pass } }
+}
+
+/// What can be done with the rows picked, above the player bar.
+fn selection_bar(m: Model, mut v: ui.View<Msg>) {
+    let count = m.client.selection.items.len()
+    if count == 0 { return }
+    let l = m.client.locale
+    let in_playlist = m.client.view.playlist is .Some(open) && m.client.playlists.any({ playlist => playlist.id == open.id && !playlist.is_mix })
+    let label = "${i18n.format_number(l, count)} ${i18n.bulk_actions.selected(l)}"
+    let type = kit.Type { weight: .Semibold, has_even_digits: true }
+    let is_all = m.client.is_all_shown_selected()
+    let all = kit.Button { height: 32.0, icon: .Some(if is_all { .SquareCheck } else { .Square }) }
+    let all_label = if is_all { i18n.bulk_actions.deselect_all(l) } else { i18n.bulk_actions.select_all(l) }
+    let add = kit.Button { height: 32.0, icon: .Some(.FolderPlus) }
+    let add_label = i18n.bulk_actions.add_to_playlist(l)
+    let delete = kit.Button { look: .Danger, height: 32.0, icon: .Some(.Trash) }
+    let delete_label = if in_playlist { i18n.bulk_actions.remove(l) } else { i18n.bulk_actions.delete(l) }
+    let words_w = type.width(label).ceil() + 20.0
+    let w = 14.0 + words_w + all.width(all_label) + add.width(add_label) + delete.width(delete_label) + 32.0 + 16.0
+    let style = v.style(ui.Style {
+        bg: .Some(kit.ink(kit.PANEL, 0.7)), radius: 22.0, border_w: 1.0, border: .Some(kit.ink(kit.RAISED)), frost: 1.0, frost_blur: 16.0
+        shadow_blur: 12.5, shadow_dy: 20.0, shadow_alpha: 0.1
+    })
+    place(mut v, "selection place", m.sidebar_width() + (m.main_width() - w) * 0.5, m.height - 124.0) { mut v =>
+        v.row("selection", ui.Box { style, w: .Fixed(w), h: .Fixed(44.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
+            v.row("count", ui.Box { w: .Fixed(words_w), justify: .Center }) { mut v => kit.words(mut v, "text", label, type) }
+            kit.button(mut v, "all", all_label, all, .Client(.Selection(.ToggleShown)))
+            kit.button(mut v, "add", add_label, add, .Nothing)
+            opens_popup(mut v, .Selection, .Above)
+            kit.button(mut v, "delete", delete_label, delete, .Client(.Dialog(.DeleteSelection)))
+            kit.icon_button(mut v, "clear", i18n.bulk_actions.clear(l), .X, .{ height: 32.0 }, .Client(.Selection(.Clear)))
+        }
+        v.on_input() { move ev => if ev.kind is .Down { .. } { .Take } else { .Pass } }
+    }
+}

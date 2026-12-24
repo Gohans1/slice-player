@@ -1,0 +1,292 @@
+/// The dialogs that bring songs into the library, and the one that saves and restores all of it.
+namespace app
+
+/// The width of what stands in a dialog.
+const INSIDE_W: f32 = DIALOG_W - DIALOG_PAD * 2.0
+const IMPORT_ROW_H: f32 = 31.0
+
+fn youtube_dialog(m: Model, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let list = m.client.youtube
+    dialog(m, mut v, DIALOG_W, i18n.yt_modal.title(l), i18n.yt_modal.description(l)) { mut v =>
+        v.col("form", ui.Box { gap: 12.0 }) { mut v =>
+            let area = Area { w: INSIDE_W, label: i18n.yt_modal.placeholder(l), value: list.typed.clone() }
+            area_box(m, mut v, "links", area, |move typed| .Client(.Import(.SetText { kind: .Youtube, typed })))
+            link_hints(l, mut v)
+            if list.error is .Some(error) { alert(mut v, "error", .CircleAlert, error, true) }
+            v.row("submit", ui.Box { justify: .End }) { mut v =>
+                kit.button(mut v, "add", i18n.yt_modal.submit(l), .{ look: .Accent, is_disabled: text.trim(list.typed) == "" }, .Client(.Import(.AddLinks)))
+            }
+        }
+        v.key(.Enter, .{}, .Client(.Import(.AddLinks)))
+        if list.entries.len() > 0 {
+            let now = std.num.min(list.done() + 1, list.entries.len())
+            let title = if list.is_running() {
+                i18n.yt_modal.scanning(l, now, list.entries.len())
+            } else if list.failed() > 0 {
+                i18n.yt_modal.completed_with_errors(l, list.added(), list.entries.len(), list.failed())
+            } else {
+                i18n.yt_modal.completed(l, list.added(), list.entries.len())
+            }
+            import_list(l, list, .Youtube, title, mut v)
+        }
+        let stop: Option<(str, client.ImportMsg)> = if list.is_running() { .Some((i18n.yt_modal.cancel(l), .AskToStop)) } else { .None }
+        import_foot(list, .Youtube, i18n.yt_modal.clear_list(l), stop, i18n.yt_modal.close(l), .Outline, mut v)
+    }
+}
+
+/// Two remarks side by side. Where they don't fit, both give way in proportion and break.
+fn link_hints(l: i18n.Locale, mut v: ui.View<Msg>) {
+    let limit = i18n.yt_modal.limit_hint(l)
+    let keys = i18n.yt_modal.key_hint(l)
+    let limit_type = kit.Type { color: kit.ink(kit.ORANGE) }
+    let keys_type = kit.Type { size: .Xs2, color: kit.ink(kit.SOFT, 0.8) }
+    let limit_w = 20.0 + limit_type.width(limit)
+    let keys_w = keys_type.width(keys)
+    let part = std.num.min(1.0, (INSIDE_W - 6.0) / (limit_w + keys_w))
+    v.row("hints", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        kit.icon(mut v, "icon", .CircleAlert, 14.0, kit.ink(kit.ORANGE))
+        v.col("limit", ui.Box { w: .Fixed((limit_w * part - 20.0).ceil()) }) { mut v => kit.paragraph(mut v, "text", limit, limit_type) }
+        v.spacer("between", .Fill, .Fixed(1.0))
+        v.col("keys", ui.Box { w: .Fixed((keys_w * part).ceil()) }) { mut v => kit.paragraph(mut v, "text", keys, keys_type) }
+    }
+}
+
+/// How far a list is, and what came of each entry.
+fn import_list(l: i18n.Locale, list: client.Imports, kind: client.ImportKind, title: str, mut v: ui.View<Msg>) {
+    let frame = v.style(ui.Style { radius: 8.0, border_w: 1.0, border: .Some(kit.ink(kit.RAISED)) })
+    let track = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED)), radius: 2.0 })
+    let bar = v.style(ui.Style { bg: .Some(kit.ink(kit.RED)), radius: 2.0 })
+    let line = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED)) })
+    let count = list.entries.len()
+    let ratio = list.done().to_f32() / count.to_f32()
+    v.col("list", ui.Box { style: frame, gap: 12.0, pad: ui.Insets.all(13.0) }) { mut v =>
+        v.row("head", ui.Box { gap: 8.0 }) { mut v =>
+            kit.line(mut v, "title", title, .{ weight: .Medium, is_relaxed: true })
+            kit.words(mut v, "percent", "${(ratio * 100.0).round().to_u64()}%", .{ color: kit.ink(kit.SOFT), has_even_digits: true, is_relaxed: true })
+        }
+        v.stack("progress", ui.Box { style: track, h: .Fixed(4.0) }) { mut v =>
+            v.rect("done", ui.Box { style: bar, w: .Fixed((INSIDE_W - 26.0) * ratio), h: .Fill })
+        }
+        let h = std.num.min(count.to_f32() * IMPORT_ROW_H - 1.0, 192.0)
+        v.scroll("entries", ui.Box { h: .Fixed(h), pad: ui.Insets { right: 4.0 } }) { mut v =>
+            for at in 0..count {
+                v.col_ix(at, ui.Box { h: .Fixed(IMPORT_ROW_H) }) { mut v =>
+                    v.row("cells", ui.Box { h: .Fixed(IMPORT_ROW_H - 1.0), align: .Center, gap: 8.0 }) { mut v =>
+                        if kind == .Youtube { youtube_logo(mut v, 14.0) } else { kit.icon(mut v, "icon", .FileHeadphone, 14.0, kit.ink(kit.SOFT)) }
+                        kit.line(mut v, "name", list.entries[at].name, .{ weight: .Mono })
+                        import_state(l, list.entries[at].state, kind, mut v)
+                    }
+                    if at + 1 < count { v.rect("line", ui.Box { style: line, h: .Fixed(1.0) }) }
+                }
+            }
+        }
+    }
+}
+
+fn import_state(l: i18n.Locale, state: client.ImportState, kind: client.ImportKind, mut v: ui.View<Msg>) {
+    let is_link = kind == .Youtube
+    v.row("state", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+        match state {
+            .Waiting => kit.words(mut v, "text", if is_link { i18n.yt_modal.status_pending(l) } else { i18n.local_modal.status_pending(l) }, .{ size: .Xs2, color: kit.ink(kit.SOFT) }),
+            .Running => {
+                kit.moving_picture(mut v, "icon", kit.SPINNER, 12.0, kit.ink(kit.TEXT))
+                kit.words(mut v, "text", if is_link { i18n.yt_modal.status_scanning(l) } else { i18n.local_modal.status_uploading(l) }, .{ size: .Xs2 })
+            }
+            .Added(count) => {
+                kit.icon(mut v, "icon", .CircleCheck, 14.0, kit.ink(kit.GREEN))
+                let text = if !is_link { i18n.local_modal.status_success(l) } else if count > 0 { i18n.yt_modal.added_tracks(l, count) } else { i18n.yt_modal.status_success(l) }
+                kit.words(mut v, "text", text, .{ size: .Xs2, color: kit.ink(kit.GREEN) })
+            }
+            .Failed(reason) => {
+                kit.icon(mut v, "icon", .CircleAlert, 14.0, kit.ink(kit.RED))
+                let room: f32 = if is_link { 220.0 } else { 200.0 }
+                kit.line_within(mut v, "text", reason, .{ size: .Xs2, color: kit.ink(kit.RED) }, room)
+                v.describe(0u8, reason)
+            }
+        }
+    }
+}
+
+/// Clears the list once it's done, stops it before, and closes the dialog.
+fn import_foot(list: client.Imports, kind: client.ImportKind, clear: str, stop: Option<(str, client.ImportMsg)>, close: str, close_look: kit.Look, mut v: ui.View<Msg>) {
+    let line = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED)) })
+    v.col("foot", ui.Box { gap: 12.0 }) { mut v =>
+        v.rect("line", ui.Box { style: line, h: .Fixed(1.0) })
+        v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+            if list.entries.len() > 0 && !list.is_running() { kit.button(mut v, "clear", clear, .{ height: 24.0 }, .Client(.Import(.Clear { kind }))) }
+            v.spacer("between", .Fill, .Fixed(24.0))
+            if stop is .Some((label, msg)) { kit.button(mut v, "stop", label, .{ look: .Danger, height: 24.0 }, .Client(.Import(msg.clone()))) }
+            kit.button(mut v, "close", close, .{ look: close_look, height: 24.0 }, .Client(.Dialog(.Close)))
+        }
+    }
+}
+
+struct DropZone {
+    icon: icons.Icon,
+    title: str = "",
+    hint: str,
+    button: str,
+    button_icon: icons.Icon,
+    /// The file picked, if it is shown here.
+    picked: str = "",
+}
+
+/// Takes files dropped on the window, and opens the file picker.
+fn drop_zone(m: Model, z: DropZone, move msg: Msg, mut v: ui.View<Msg>) {
+    let hint_type = kit.Type { color: kit.ink(kit.SOFT), is_relaxed: true, align: .Center }
+    let hint_w: f32 = 384.0
+    let h = 122.0 + hint_type.height(z.hint, hint_w) + (if z.title == "" { 0.0 } else { 26.0 }) + if z.picked == "" { 0.0 } else { 28.0 }
+    let is_over = m.client.are_files_over
+    let back = v.style(ui.Style { radius: 14.0, bg: if is_over { .Some(kit.ink(kit.RED, 0.1)) } else { .None } })
+    let plate = v.style(ui.Style { radius: 8.0, bg: .Some(kit.ink(kit.RAISED)) })
+    v.stack("drop zone", ui.Box { style: back, w: .Fixed(INSIDE_W), h: .Fixed(h) }) { mut v =>
+        kit.dashed_frame(mut v, INSIDE_W, h, 14.0, kit.ink(if is_over { kit.RED } else { kit.RAISED }))
+        v.col("content", ui.Box { align: .Center, gap: 16.0, pad: ui.Insets.xy(25.0, 25.0) }) { mut v =>
+            v.col("words", ui.Box { w: .Fixed(hint_w), align: .Center, gap: 4.0 }) { mut v =>
+                v.col("mark", ui.Box { w: .Hug, pad: ui.Insets { bottom: 8.0 } }) { mut v =>
+                    v.row("plate", ui.Box { style: plate, w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center }) { mut v => kit.icon(mut v, "icon", z.icon, 16.0, kit.ink(kit.TEXT)) }
+                }
+                if z.title != "" { kit.line(mut v, "title", z.title, .{ size: .Sm, weight: .Medium, align: .Center }) }
+                kit.balanced(mut v, "hint", z.hint, hint_type, hint_w)
+            }
+            v.col("choice", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                kit.button(mut v, "pick", z.button, .{ look: .Outline, height: 24.0, icon: .Some(z.button_icon) }, msg)
+                if z.picked != "" { kit.badge(mut v, "picked", z.picked, .{ icon: .Some(.CircleCheck) }) }
+            }
+        }
+    }
+}
+
+fn files_dialog(m: Model, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let list = m.client.uploads
+    dialog(m, mut v, DIALOG_W, i18n.local_modal.title(l), i18n.local_modal.description(l)) { mut v =>
+        let zone = DropZone {
+            icon: .CloudUpload, title: i18n.local_modal.dropzone_title(l), hint: i18n.local_modal.dropzone_hint(l)
+            button: i18n.local_modal.select_more_files(l), button_icon: .FolderPlus
+        }
+        drop_zone(m, zone, .Client(.Import(.PickSongs)), mut v)
+        if list.entries.len() > 0 {
+            let title = if list.is_running() {
+                i18n.local_modal.processing_progress(l, std.num.min(list.done() + 1, list.entries.len()), list.entries.len())
+            } else {
+                i18n.local_modal.completed_progress(l, list.added(), list.entries.len())
+            }
+            import_list(l, list, .Files, title, mut v)
+        }
+        if list.error is .Some(error) { alert(mut v, "error", .CircleAlert, error, true) }
+        path_scan(m, mut v)
+        let stop: Option<(str, client.ImportMsg)> = if list.is_running() { .Some((i18n.local_modal.cancel_upload(l), .Stop { kind: .Files })) } else { .None }
+        import_foot(list, .Files, i18n.local_modal.clear_list(l), stop, i18n.local_modal.close(l), .Accent, mut v)
+    }
+}
+
+/// Folders and files of the machine the library is on, by their paths.
+fn path_scan(m: Model, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let scan = m.client.path_scan
+    v.col("paths", ui.Box { gap: 8.0 }) { mut v =>
+        let icon: icons.Icon = if scan.is_shown { .ChevronDown } else { .ChevronRight }
+        kit.button(mut v, "show", i18n.local_modal.path_fallback(l), .{ height: 24.0, icon: .Some(icon), is_on: scan.is_shown }, .Client(.Import(.TogglePaths)))
+        if !scan.is_shown { return }
+        let typed = m.client.uploads.typed.clone()
+        let is_blank = text.trim(typed) == ""
+        area_box(m, mut v, "typed", Area { w: INSIDE_W, label: i18n.local_modal.path_placeholder(l), value: typed, is_disabled: scan.is_running }, |move typed| .Client(.Import(.SetText { kind: .Files, typed })))
+        kit.line(mut v, "hint", i18n.local_modal.path_hint(l), .{ size: .Xs2, color: kit.ink(kit.SOFT) })
+        v.row("submit", ui.Box { justify: .End }) { mut v =>
+            let label = if scan.is_running { i18n.local_modal.scanning(l) } else { i18n.local_modal.ingest_path(l) }
+            kit.button(mut v, "scan", label, .{ look: .Accent, height: 24.0, is_disabled: scan.is_running || is_blank, is_loading: scan.is_running }, .Client(.Import(.ScanPaths)))
+        }
+    }
+}
+
+fn backup_dialog(m: Model, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let backup = m.client.backup
+    let tabs = v.style(ui.Style { radius: 10.0, bg: .Some(kit.ink(kit.RAISED)) })
+    dialog(m, mut v, DIALOG_W, i18n.backup_modal.title(l), i18n.backup_modal.description(l)) { mut v =>
+        v.col("tabbed", ui.Box { gap: 8.0 }) { mut v =>
+            v.row("tabs", ui.Box { style: tabs, h: .Fixed(32.0), align: .Center, pad: ui.Insets.xy(3.0, 0.0) }) { mut v =>
+                backup_tab(mut v, "export", i18n.backup_modal.export_tab(l), .Download, backup.tab == .Export, .Export)
+                backup_tab(mut v, "restore", i18n.backup_modal.import_tab(l), .CloudUpload, backup.tab == .Restore, .Restore)
+            }
+            v.col("page", ui.Box { gap: 16.0 }) { mut v => if backup.tab == .Export { export_page(m, mut v) } else { restore_page(m, mut v) } }
+        }
+    }
+}
+
+fn backup_tab(mut v: ui.View<Msg>, key: str, label: str, icon: icons.Icon, is_shown: bool, tab: client.BackupTab) {
+    let style = v.style(if is_shown {
+        ui.Style { radius: 8.0, border_w: 1.0, border: .Some(kit.ink(kit.ACTIVE)), bg: .Some(kit.ink(kit.ACTIVE, 0.3)) }
+    } else {
+        ui.Style { radius: 8.0 }
+    })
+    let color = kit.ink(if is_shown { kit.TEXT } else { kit.SOFT })
+    v.row(key, ui.Box { style, h: .Fixed(25.0), gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(.Client(.Backup(.ShowTab { tab })))
+        v.describe(if is_shown { ui.SELECTED } else { 0u8 }, label)
+        kit.icon(mut v, "icon", icon, 14.0, color)
+        kit.words(mut v, "label", label, .{ weight: .Medium, color })
+    }
+}
+
+fn export_page(m: Model, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let backup = m.client.backup
+    let frame = v.style(ui.Style { radius: 10.0, border_w: 1.0, border: .Some(kit.ink(kit.RAISED)) })
+    v.col("library", ui.Box { style: frame, gap: 10.0, pad: ui.Insets.all(13.0) }) { mut v =>
+        v.row("head", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            kit.icon(mut v, "icon", .Database, 16.0, kit.ink(kit.SOFT))
+            kit.line(mut v, "title", i18n.backup_modal.export_stats(l), .{ weight: .Semibold })
+        }
+        v.row("counts", ui.Box { gap: 8.0 }) { mut v =>
+            library_count(mut v, "tracks", .Music, kit.CYAN, i18n.backup_modal.track_count(l, m.client.library.tracks.len()))
+            library_count(mut v, "playlists", .ListMusic, kit.GREEN, i18n.backup_modal.playlist_count(l, m.client.playlists.len()))
+        }
+        kit.paragraph(mut v, "description", i18n.backup_modal.export_desc(l), .{ color: kit.ink(kit.SOFT), is_relaxed: true })
+    }
+    if backup.exported is .Some(report) { alert(mut v, "report", if report.is_failure { .TriangleAlert } else { .CircleCheck }, report.text, report.is_failure) }
+    let label = if backup.is_exporting { i18n.backup_modal.exporting(l) } else { i18n.backup_modal.download_btn(l) }
+    backup_foot(l, label, .Download, backup.is_exporting, false, .Export, mut v)
+}
+
+fn library_count(mut v: ui.View<Msg>, key: str, icon: icons.Icon, color: u32, text: str) {
+    let frame = v.style(ui.Style { radius: 8.0, border_w: 1.0, border: .Some(kit.ink(kit.RAISED)) })
+    v.row(key, ui.Box { style: frame, h: .Fixed(32.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(11.0, 0.0) }) { mut v =>
+        kit.icon(mut v, "icon", icon, 14.0, kit.ink(color))
+        kit.line(mut v, "text", text, .{ color: kit.ink(kit.SOFT) })
+    }
+}
+
+fn restore_page(m: Model, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let backup = m.client.backup
+    alert(mut v, "warning", .TriangleAlert, i18n.backup_modal.import_warning(l), false)
+    let picked: str = if backup.picked is .Some(file) { i18n.backup_modal.selected_file(l, file.name, file_size(file.size)) } else { "" }
+    let zone = DropZone { icon: .FileArchive, hint: i18n.backup_modal.dropzone_hint(l), button: i18n.backup_modal.select_file(l), button_icon: .FolderOpen, picked }
+    drop_zone(m, zone, .Client(.Backup(.PickFile)), mut v)
+    if backup.restored is .Some(report) { alert(mut v, "report", if report.is_failure { .TriangleAlert } else { .CircleCheck }, report.text, report.is_failure) }
+    let label = if backup.is_restoring { i18n.backup_modal.importing(l) } else { i18n.backup_modal.import_btn(l) }
+    backup_foot(l, label, .CloudUpload, backup.is_restoring, backup.picked is .None, .Restore, mut v)
+}
+
+priv fn backup_foot(l: i18n.Locale, label: str, icon: icons.Icon, is_working: bool, is_disabled: bool, move msg: client.BackupMsg, mut v: ui.View<Msg>) {
+    v.row("answers", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+        kit.button(mut v, "cancel", i18n.backup_modal.close(l), .{ look: .Outline, is_disabled: is_working }, .Client(.Dialog(.Close)))
+        kit.button(mut v, "submit", label, .{ look: .Accent, icon: .Some(icon), is_disabled: is_disabled || is_working, is_loading: is_working }, .Client(.Backup(msg)))
+    }
+}
+
+/// `4.1 MB`
+fn file_size(bytes: u64) -> str {
+    let size = bytes.to_f64()
+    let unit: u64 = 0
+    while size >= 1024.0 && unit < 3 {
+        size = size / 1024.0
+        unit += 1
+    }
+    let tenths = (size * 10.0).round().to_u64()
+    let digits = if tenths % 10 == 0 { "${tenths / 10}" } else { "${tenths / 10}.${tenths % 10}" }
+    "$digits ${["B", "KB", "MB", "GB"][unit]}"
+}

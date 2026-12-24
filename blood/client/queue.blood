@@ -181,6 +181,10 @@ priv fn remove_queue_item(mut s: State, mut c: Step, index: u64) {
 /// Tracks that are gone from the library.
 priv fn remove_tracks(mut s: State, mut c: Step, ids: [str]) {
     if ids.len() == 0 { return }
+    if s.studio is .Some(studio) && ids.any({ id => id == studio.track.id }) {
+        tell_studio(mut c, .Unload)
+        s.studio = .None
+    }
     let removal = Removal.Tracks { ids: id_set(ids) }
     for page in mut s.player.pages {
         let items = std.mem.take(mut page.items)

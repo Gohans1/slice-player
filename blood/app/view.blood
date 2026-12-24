@@ -1,0 +1,89 @@
+/// The window: sidebar, page, queue and player bar, and whatever is open over them.
+namespace app
+
+pub fn draw(m: Model, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(kit.ink(kit.BG)) })
+    v.stack("window", ui.Box { style: root, w: .Fixed(m.width), h: .Fixed(m.height) }) { mut v =>
+        v.row("columns", ui.Box { h: .Fill }) { mut v =>
+            sidebar(m, mut v)
+            v.col("main", ui.Box { w: .Fixed(m.main_width()), h: .Fill }) { mut v =>
+                header(m, mut v)
+                page(m, mut v)
+            }
+            if m.is_queue_docked() { queue_panel(m, mut v) }
+            page_scrollbar(m, mut v)
+        }
+        scroll_buttons(m, mut v)
+        player_bar(m, mut v)
+        if m.client.queue_view.is_sheet_open && !m.client.queue_view.is_docked { queue_sheet(m, mut v) }
+        selection_bar(m, mut v)
+        logs_drawer(m, mut v)
+        studio(m, mut v)
+        dialogs(m, mut v)
+        popups(m, mut v)
+        notices(m, mut v)
+        tip(m, mut v)
+        drag_preview(m, mut v)
+        shortcuts(m, mut v)
+    }
+}
+
+/// Sets something down at a place in the window.
+@inline
+fn place(mut v: ui.View<Msg>, key: str, x: f32, y: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Hug, pad: ui.Insets { left: x, top: y } }, |mut inner| body(mut inner))
+}
+
+const SHIFT: ui.Mods = ui.Mods { shift: true }
+
+fn shortcuts(m: Model, mut v: ui.View<Msg>) {
+    v.key(.Escape, .{}, .Escape)
+    if !(m.client.dialog is .Closed) || m.client.studio is .Some(_) { return }
+    v.key(.Space, .{}, .Client(.Player(.Toggle)))
+    v.key(.Char { ch: 'q' }, .{}, .ToggleQueue)
+    v.key(.Char { ch: '/' }, .{}, .FocusSearch)
+    v.key(.Char { ch: 'k' }, ui.Mods { ctrl: true }, .FocusSearch)
+    v.key(.F { n: 6 }, .{}, .FocusNotices)
+    v.key(.Char { ch: '?' }, SHIFT, .Client(.Dialog(.ShowShortcuts)))
+    v.key(.Char { ch: '`' }, .{}, .Client(.Logs(.Toggle)))
+    v.key(.Char { ch: '~' }, SHIFT, .Client(.Logs(.Toggle)))
+    v.key(.F { n: 2 }, .{}, .Client(.Logs(.Toggle)))
+}
+
+/// The page's own scrollbar, at the window's edge.
+fn page_scrollbar(m: Model, mut v: ui.View<Msg>) {
+    let room = ui.engine.points(scroll_room(m))
+    let style = v.style(ui.Style { bg: .Some(kit.ink(kit.PANEL)) })
+    v.stack("scrollbar", ui.Box { style, w: .Fixed(SCROLLBAR_W), h: .Fill }) { mut v =>
+        if room <= 0.0 { return }
+        let whole = room + m.page_height()
+        let thumb_h = std.num.max(m.height * m.page_height() / whole, 24.0)
+        let travel = m.height - thumb_h
+        let top = travel * ui.engine.points(m.page.offset()) / room
+        v.on_drag() { ev =>
+            match ev.kind {
+                .Start | .Move => .Some(.ScrollTo { ratio: std.num.clamp((ev.y - thumb_h * 0.5) / travel, 0.0, 1.0) }),
+                _ => .None,
+            }
+        }
+        let thumb = v.style(ui.Style { bg: .Some(kit.ink(kit.EDGE)), hover_bg: .Some(kit.ink(kit.FAINT)), inherit_hover: true, radius: 4.0 })
+        v.col("thumb", ui.Box { pad: ui.Insets { left: 1.0, top } }) { mut v => v.rect("bar", ui.Box { style: thumb, w: .Fixed(8.0), h: .Fixed(thumb_h) }) }
+    }
+}
+
+/// To the top and to the bottom, at the page's lower right corner.
+fn scroll_buttons(m: Model, mut v: ui.View<Msg>) {
+    let room = scroll_room(m)
+    let offset = m.page.offset()
+    let l = m.client.locale
+    let panel = v.style(ui.Style {
+        bg: .Some(kit.ink(kit.PANEL, 0.9)), radius: 8.0, border_w: 1.0, border: .Some(kit.ink(kit.RAISED))
+        frost: 1.0, frost_blur: 12.0, shadow_blur: 7.5, shadow_dy: 10.0, shadow_alpha: 0.1
+    })
+    place(mut v, "scroll buttons", m.sidebar_width() + m.main_width() - 64.0, m.height - 144.0) { mut v =>
+        v.col("panel", ui.Box { style: panel, w: .Fixed(32.0), h: .Fixed(64.0) }) { mut v =>
+            kit.icon_button(mut v, "top", i18n.scroll.scroll_to_top(l), .ChevronUp, .{ height: 32.0, is_disabled: offset <= 0 }, .ScrollTo { ratio: 0.0 })
+            kit.icon_button(mut v, "bottom", i18n.scroll.scroll_to_bottom(l), .ChevronDown, .{ height: 32.0, is_disabled: offset >= room }, .ScrollTo { ratio: 1.0 })
+        }
+    }
+}

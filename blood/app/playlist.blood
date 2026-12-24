@@ -1,0 +1,131 @@
+/// The head of the playlist open.
+namespace app
+
+fn open_playlist(m: Model) -> Option<view api.Playlist> {
+    let .Some(open) = m.client.view.playlist else { return .None }
+    let at = m.client.playlists.find_index({ playlist => playlist.id == open.id }) ?? return .None
+    .Some(m.client.playlists[at])
+}
+
+fn playlist_head(m: Model, mut v: ui.View<Msg>) {
+    let .Some(playlist) = open_playlist(m) else { return }
+    let side = m.cover_side()
+    let shadow = v.style(ui.Style { radius: 10.0, shadow_blur: 12.5, shadow_dy: 16.0, shadow_alpha: 0.5, bg: .Some(kit.ink(kit.RAISED)) })
+    v.row("playlist", ui.Box { h: .Fixed(side), align: .End, gap: 20.0 }) { mut v =>
+        v.stack("art", ui.Box { style: shadow, w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+            let is_over = v.hover_within(v.last_id()) && !playlist.is_mix
+            if !playlist.is_mix { v.on_click(.Client(.Dialog(.PickCover { playlist_id: playlist.id.clone() }))) }
+            v.describe(0u8, i18n.playlist.change_cover(m.client.locale))
+            kit.playlist_cover(mut v, "cover", text.resolve_playlist_cover(playlist), side, 10.0, .Large)
+            if is_over { change_cover_veil(m, side, mut v) }
+        }
+        v.col("words", ui.Box {}) { mut v => playlist_words(m, playlist, m.content_width() - side - 20.0, mut v) }
+    }
+}
+
+fn change_cover_veil(m: Model, side: f32, mut v: ui.View<Msg>) {
+    let veil = v.style(ui.Style { bg: .Some(kit.ink(0x000000, 0.6)), radius: 10.0 })
+    v.col("veil", ui.Box { style: veil, w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, gap: 4.0 }) { mut v =>
+        kit.icon(mut v, "icon", .Image, 20.0, kit.ink(0xFFFFFF))
+        kit.words(mut v, "text", i18n.playlist.change_cover(m.client.locale), .{ weight: .Semibold, color: kit.ink(0xFFFFFF) })
+    }
+}
+
+fn playlist_words(m: Model, playlist: api.Playlist, room: f32, mut v: ui.View<Msg>) {
+    if playlist.parent_id is .Some(id) && m.client.playlists.find_index({ other => other.id == id }) is .Some(at) {
+        let parent = m.client.playlists[at]
+        v.row("path", ui.Box { h: .Fixed(18.0), align: .Center, gap: 6.0 }) { mut v =>
+            kit.icon(mut v, "icon", .FolderTree, 14.0, kit.ink(kit.PURPLE))
+            v.row("parent", ui.Box { w: .Hug }) { mut v =>
+                v.on_click(.Client(.View(.OpenPlaylist { id: parent.id.clone() })))
+                kit.line_within(mut v, "name", parent.name, .{ color: kit.ink(kit.SOFT), hover: .Some(kit.ink(kit.TEXT)) }, 240.0)
+            }
+            kit.icon(mut v, "arrow", .ChevronRight, 14.0, kit.ink(kit.SOFT))
+            kit.line(mut v, "name", playlist.name, .{})
+        }
+        v.spacer("path gap", .Fill, .Fixed(6.0))
+    }
+    if m.rename is .Some(rename) && rename.id == playlist.id { rename_box(m, rename.name, mut v) } else { playlist_name(m, playlist, room, mut v) }
+    v.spacer("name gap", .Fill, .Fixed(4.0))
+    kit.line(mut v, "facts", playlist_facts(m, playlist), .{ size: .Xs2, weight: .Semibold, color: kit.ink(kit.SOFT) })
+    if playlist.is_mix { mix_sources(m, playlist, mut v) }
+    v.spacer("facts gap", .Fill, .Fixed(16.0))
+    playlist_buttons(m, playlist, mut v)
+}
+
+/// A long name takes as many lines as it needs.
+fn playlist_name(m: Model, playlist: api.Playlist, room: f32, mut v: ui.View<Msg>) {
+    let type = kit.Type { size: .Xl2, weight: .Bold }
+    v.row("name", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        let is_over = v.hover_within(v.last_id())
+        if type.width(playlist.name) > room - 36.0 {
+            kit.paragraph(mut v, "text", playlist.name, type)
+        } else {
+            kit.words(mut v, "text", playlist.name, type)
+            if is_over && !playlist.is_mix {
+                kit.icon_button(mut v, "rename", i18n.playlist.rename(m.client.locale), .Pencil, .{}, .StartRename { id: playlist.id.clone(), name: playlist.name.clone() })
+            }
+        }
+    }
+}
+
+fn rename_box(m: Model, name: str, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    v.row("rename", ui.Box { h: .Fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
+        field_box(m, mut v, "field", Field { w: 320.0, label: i18n.playlist.rename_aria(l), value: name.clone() }, |move typed| .SetRename { name: typed }) { mut _v => }
+        kit.icon_button(mut v, "save", i18n.playlist.save(l), .Check, .{ look: .Accent, height: 32.0 }, .SaveRename)
+        kit.icon_button(mut v, "cancel", i18n.playlist.cancel(l), .X, .{ height: 32.0 }, .CancelRename)
+        v.key(.Enter, .{}, .SaveRename)
+    }
+}
+
+/// "14 items · 4 slices · 39:23"
+fn playlist_facts(m: Model, playlist: api.Playlist) -> str {
+    let l = m.client.locale
+    let slices: u64 = 0
+    let seconds: f64 = 0.0
+    let count = playlist.item_count.to_u64()
+    if m.client.view.playlist is .Some(open) && open.items.len() > 0 {
+        count = open.items.len()
+        for item in open.items {
+            let song = line_of(item.track, item.segment, l)
+            if song.is_slice() { slices += 1 }
+            seconds += song.seconds()
+        }
+    }
+    let parts: Vec<str> = [i18n.playlist.item_count(l, count)]
+    if slices > 0 { parts.push(i18n.playlist.slice_count(l, slices)) }
+    if seconds > 0.0 { parts.push(text.format_duration(seconds)) }
+    std.text.join(parts, " · ")
+}
+
+fn mix_sources(m: Model, playlist: api.Playlist, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let names: Vec<str> = []
+    for id in playlist.source_ids ?? [] {
+        if m.client.playlists.find_index({ other => other.id == id }) is .Some(at) { names.push(m.client.playlists[at].name.clone()) }
+    }
+    v.row("sources", ui.Box { h: .Fixed(32.0), align: .Center, gap: 8.0, pad: ui.Insets { top: 8.0 } }) { mut v =>
+        kit.icon(mut v, "icon", .Combine, 14.0, kit.ink(kit.MAGENTA))
+        kit.line_within(mut v, "names", i18n.mix_playlist.sources(l, i18n.format_list(l, names)), .{ weight: .Semibold, color: kit.ink(kit.MAGENTA) }, 260.0)
+        kit.button(mut v, "edit", i18n.mix_playlist.edit_sources(l), .{ look: .Outline, height: 24.0, icon: .Some(.Pencil) }, .Client(.Dialog(.EditMix { id: playlist.id.clone() })))
+    }
+}
+
+fn playlist_buttons(m: Model, playlist: api.Playlist, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let id = playlist.id.clone()
+    let is_empty = m.client.view.playlist is .Some(open) && open.items.len() == 0
+    v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+        kit.button(mut v, "play", i18n.playlist.play(l), .{ look: .Accent, height: 32.0, icon: .Some(.Play), is_icon_solid: true, is_disabled: is_empty }, .Client(.Play(.Playlist { id: id.clone(), choice: .Play, from_home: false })))
+        kit.button(mut v, "shuffle", i18n.playlist.shuffle(l), .{ look: .Accent, height: 32.0, icon: .Some(.Shuffle), is_disabled: is_empty }, .Client(.Play(.Playlist { id: id.clone(), choice: .Shuffle, from_home: false })))
+        menu_button(m, mut v, "more", i18n.playlist.more_actions(l, playlist.name), .Ellipsis, .{ height: 32.0 }, .Playlist { id: id.clone() }, .BelowStart)
+    }
+}
+
+fn sub_playlists_head(m: Model, mut v: ui.View<Msg>) {
+    let line = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED, 0.4)) })
+    v.rect("line", ui.Box { style: line, h: .Fixed(1.0) })
+    v.spacer("gap", .Fill, .Fixed(16.0))
+    kit.line(mut v, "name", i18n.playlist.sub_playlists(m.client.locale), .{ size: .Base, weight: .Bold })
+}

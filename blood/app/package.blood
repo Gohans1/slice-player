@@ -1,0 +1,16 @@
+/// What the user sees and does (`namespace app`): draws `client`'s state and turns clicks, keys and drags
+/// into its messages. It is the same in the browser and in a window of its own.
+Package {
+    name: "app"
+    caps: []
+    deps: [
+        Dep { name: "api" },
+        Dep { name: "text" },
+        Dep { name: "i18n" },
+        Dep { name: "icons" },
+        Dep { name: "client" },
+        Dep { name: "ui", allow_ffi: true },
+        Dep { name: "ui.fonts" },
+        Dep { name: "kit", allow_ffi: true },
+    ]
+}

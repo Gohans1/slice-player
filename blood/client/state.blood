@@ -5,6 +5,9 @@ pub struct State {
     pub locale: i18n.Locale,
     /// The languages of the system or the browser, best first.
     priv languages: Vec<str>,
+    /// The playlists that hold the song playing.
+    pub song_playlists: SongPlaylists = SongPlaylists {},
+    priv media: MediaCard = MediaCard {},
     /// The playlist the player bar's Shuffle Playlist played last.
     pub last_shuffled_playlist: Option<str> = .None,
     priv collation: text.Collation,
@@ -48,6 +51,16 @@ pub struct State {
     pub notices: Vec<Notice> = [],
     pub logs: Logs = Logs {},
     pub queue_view: QueueView = QueueView {},
+    pub retry: Retry = Retry {},
+    pub youtube: Imports = Imports {},
+    pub uploads: Imports = Imports {},
+    pub path_scan: PathScan = PathScan {},
+    pub backup: Backup = Backup {},
+    pub studio: Option<Studio> = .None,
+    /// Numbers what a studio waits for, so that news for one closed is told apart.
+    priv studio_numbers: u64 = 0,
+    /// Files are held over the window.
+    pub are_files_over: bool = false,
 }
 
 /// Where the queue is shown: beside the page when the window is wide enough, else in a sheet over it.
@@ -99,6 +112,7 @@ pub enum Msg {
     Queue(QueueMsg),
     /// News of the music player.
     Playback(playback.Event),
+    StudioPlayback(playback.Event),
     /// An `Effect.Ask` was carried out.
     Answered { asked: Asked, outcome: Outcome },
     /// An `Effect.StartTimer` ran out.
@@ -109,17 +123,30 @@ pub enum Msg {
     View(ViewMsg),
     Play(PlayMsg),
     Playlist(PlaylistMsg),
+    Retry(RetryMsg),
     Selection(SelectionMsg),
     Dialog(DialogMsg),
+    Import(ImportMsg),
+    Backup(BackupMsg),
+    Studio(StudioMsg),
+    /// An `Effect.PickFiles` was carried out.
+    Picked { purpose: FilesFor, files: Vec<engine_api.PickedFile> },
+    FilesOver { are_over: bool },
+    /// Files were dropped on the window.
+    Dropped { files: Vec<engine_api.PickedFile> },
     Menu(MenuMsg),
     /// Opens where the queue plays from, at the song.
     GoToSource,
     /// Shows the song where it is listed.
     ShowSong,
+    /// Opens a playlist at the song.
+    ShowSongIn { playlist_id: str },
     /// Asks for Home again, after it failed.
     RefreshHome,
     Logs(LogsMsg),
     SetTrackVolume { track_id: str, volume: f64 },
+    /// The code of a language, `en` or `vi`.
+    SetLanguage { code: str },
     DismissNotice(Change),
     /// The window or the page is about to close.
     Leaving,
@@ -130,9 +157,14 @@ pub fn update(mut s: State, move msg: Msg, at: Moment) -> Vec<Effect> {
     let c = Step { at }
     match move msg {
         .Started => start(mut s, mut c),
-        .Player(player) => update_player(mut s, mut c, player),
+        .Player(player) => {
+            update_player(mut s, mut c, player)
+            // Never both at once
+            if s.player.is_playing() && s.studio is .Some(studio) && studio.is_playing { update_studio(mut s, mut c, .Toggle) }
+        }
         .Queue(queue) => update_queue(mut s, mut c, queue),
         .Playback(event) => on_playback(mut s, mut c, event),
+        .StudioPlayback(event) => on_studio_playback(mut s, event),
         .Answered { asked, outcome } => on_answer(mut s, mut c, asked, outcome),
         .Elapsed(timer) => on_timer(mut s, mut c, timer),
         .Copied(copied) => match copied {
@@ -143,22 +175,50 @@ pub fn update(mut s: State, move msg: Msg, at: Moment) -> Vec<Effect> {
         .View(view) => update_view(mut s, mut c, view),
         .Play(play) => update_plays(mut s, mut c, play),
         .Playlist(playlist) => update_playlists(mut s, mut c, playlist),
+        .Retry(retry) => update_retry(mut s, mut c, retry),
         .Selection(selection) => update_selection(mut s, selection),
         .Dialog(dialog) => update_dialog(mut s, mut c, dialog),
+        .Import(import) => update_imports(mut s, mut c, import),
+        .Backup(backup) => update_backup(mut s, mut c, backup),
+        .Studio(studio) => update_studio(mut s, mut c, studio),
+        .Picked { purpose, files } => if purpose == .Songs { add_files(mut s, mut c, files) } else { pick_backup(mut s, files) },
+        .FilesOver(are_over) => s.are_files_over = are_over && takes_files(s),
+        .Dropped(files) => {
+            s.are_files_over = false
+            if takes_files(s) { if s.dialog is .Import { add_files(mut s, mut c, files) } else { pick_backup(mut s, files) } }
+        }
         .Menu(menu) => update_menu(mut s, mut c, menu),
         .GoToSource => go_to_source(mut s, mut c),
         .ShowSong => show_song(mut s, mut c),
+        .ShowSongIn(playlist_id) => {
+            open_playlist(mut s, mut c, playlist_id)
+            reveal_song(mut s, c.at)
+        }
         .RefreshHome => load_home(mut s, mut c),
         .Logs(logs) => update_logs(mut s, mut c, logs),
         .SetTrackVolume { track_id, volume } => set_track_volume(mut s, mut c, track_id, volume),
+        .SetLanguage(code) => set_language(mut s, code),
         .DismissNotice(change) => dismiss_notice(mut s.notices, change),
-        .Leaving => send_last_settings(mut s, mut c),
+        .Leaving => {
+            if std.mem.take(mut s.studio) is .Some(studio) { close_studio(mut s, mut c, studio) }
+            send_last_settings(mut s, mut c)
+        }
     }
     refill_queue(mut s)
     relist(mut s)
     settle_reveal(mut s, mut c)
+    follow_song(mut s, mut c)
+    show_media(mut s, mut c)
     send_settings(mut s, mut c)
     c.effects
+}
+
+/// Only the dialogs that ask for files take those dropped.
+priv fn takes_files(s: State) -> bool { s.dialog is .Import || (s.dialog is .Backup && s.backup.tab == .Restore) }
+
+/// Whether closing the program now would break something off.
+pub fn State.is_busy(s: State) -> bool {
+    s.studio is .Some(studio) && studio.unsaved.len() > 0 || s.library.tracks.any(is_pending) || s.retry.is_all || s.retry.tracks.len() > 0 || s.youtube.is_running() || s.uploads.is_running() || s.backup.is_exporting || s.backup.is_restoring
 }
 
 priv fn on_answer(mut s: State, mut c: Step, move asked: Asked, move outcome: Outcome) {
@@ -178,9 +238,20 @@ priv fn on_answer(mut s: State, mut c: Step, move asked: Asked, move outcome: Ou
         .Reordered(before) => on_reordered(mut s, c.at, before, outcome),
         .AddedToPlaylist { playlist_id, from } => on_added(mut s, mut c, playlist_id, from, outcome),
         .Memberships(menu) => on_memberships(mut s, menu, outcome),
+        .SongPlaylists(number) => on_song_playlists(mut s.song_playlists, number, outcome),
         .CreatedPlaylist => on_playlist_created(mut s, mut c, outcome),
         .SavedMix(mix_id) => on_mix_saved(mut s, mut c, mix_id, outcome),
         .DeletedPlaylist(gone) => on_playlist_deleted(mut s, mut c, gone, outcome),
+        .Retried(track_id) => on_retried(mut s, mut c, track_id, outcome),
+        .Imported { kind, run } => on_imported(mut s, mut c, kind, run, outcome),
+        .ScannedPaths => on_paths_scanned(mut s, mut c, outcome),
+        .Exported => on_exported(mut s, outcome),
+        .Restored => on_restored(mut s, mut c, outcome),
+        .StudioTrack(track_id) => on_studio_track(mut s, track_id, outcome),
+        .StudioSlices(track_id) => on_studio_slices(mut s, mut c, track_id, outcome),
+        .CreatedSlice(track_id) => on_slice_created(mut s, mut c, track_id, outcome),
+        .SavedSlice(status) => on_slice_saved(mut s, mut c, status, outcome),
+        .DeletedSlice(id) => on_slice_deleted(mut s, mut c, id, outcome),
         .Deleted { deletion, from, items_before } => on_deleted(mut s, mut c, deletion, from, items_before, outcome),
     }
 }
@@ -195,5 +266,7 @@ priv fn on_timer(mut s: State, mut c: Step, timer: Timer) {
         .RefreshLibrary(wait) => on_library_wait_over(mut s, mut c, wait),
         .RefreshPlaylists(wait) => if wait == s.live.playlists_wait { load_playlists(mut s, mut c) },
         .PollDownloads => on_poll(mut s, mut c),
+        .SaveSlice(change) => save_slice(mut s, mut c, change),
+        .ForgetStudioStatus(number) => forget_studio_status(mut s, number),
     }
 }

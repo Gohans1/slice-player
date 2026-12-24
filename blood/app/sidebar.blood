@@ -1,0 +1,266 @@
+/// The pages, the playlists and the program's own things.
+namespace app
+
+/// What stands before a name in the sidebar.
+enum Mark {
+    Icon { icon: icons.Icon, color: ui.Color },
+    Spinner,
+    Cover { cover: text.PlaylistCover },
+    /// Its song is playing.
+    Equalizer,
+}
+
+struct Entry {
+    mark: Mark,
+    label: str,
+    /// Shown at the right edge.
+    note: str = "",
+    is_key: bool = false,
+    is_active: bool = false,
+    width: f32 = 239.0,
+    /// Room at the right for a menu button.
+    has_menu: bool = false,
+}
+
+fn entry(m: Model, mut v: ui.View<Msg>, key: str, e: Entry, move msg: Msg) {
+    let is_wide = m.is_sidebar_open
+    let bg = kit.ink(kit.ACTIVE)
+    let style = v.style(ui.Style { radius: 8.0, bg: if e.is_active { .Some(bg) } else { .None }, hover_bg: .Some(bg) })
+    let w: f32 = if is_wide { e.width } else { 32.0 }
+    let color = kit.ink(if e.is_active { kit.BRIGHT } else { kit.TEXT })
+    // Covers are a little larger than icons, around the same middle
+    let grown: f32 = if e.mark is .Cover(cover) && !(cover is .Empty) { 2.0 } else { 0.0 }
+    let label = kit.Type { color, weight: if e.is_active { .Medium } else { .Regular }, hover: .Some(kit.ink(kit.BRIGHT)) }
+    v.row(key, ui.Box { style, w: .Fixed(w), h: .Fixed(32.0), align: .Center, gap: 8.0 - grown, pad: ui.Insets { left: 8.0 - grown, right: if !is_wide { 0.0 } else if e.has_menu { 32.0 } else { 4.0 } } }) { mut v =>
+        v.on_click(msg)
+        v.describe(0u8, e.label)
+        mark(mut v, e.mark)
+        if is_wide {
+            kit.line(mut v, "label", e.label, label)
+            if e.is_key {
+                v.row("key", ui.Box { w: .Fixed(24.0) }) { mut v => kit.key_cap(mut v, "cap", e.note, kit.ink(kit.RAISED)) }
+            } else if e.note != "" {
+                let note = kit.Type { color, weight: .Medium, has_even_digits: true, align: .Center }
+                v.row("note", ui.Box { w: .Hug, pad: ui.Insets.xy(4.0, 0.0) }) { mut v => kit.words(mut v, "text", e.note, note) }
+            }
+        }
+    }
+    if !is_wide {
+        let name = e.label.clone()
+        v.on_input() { move ev =>
+            match ev.kind {
+                .Move => .Send(.ShowTip(Tip { text: name.clone(), rect: ev.rect })),
+                .Leave => .Send(.HideTip),
+                _ => .Pass,
+            }
+        }
+    }
+}
+
+fn mark(mut v: ui.View<Msg>, m: Mark) {
+    match m {
+        .Icon { icon, color } => kit.icon(mut v, "mark", icon, 16.0, color),
+        .Spinner => kit.moving_picture(mut v, "mark", kit.SPINNER, 16.0, kit.ink(kit.RED)),
+        .Cover(cover) => sidebar_cover(mut v, cover),
+        .Equalizer => kit.moving_picture(mut v, "mark", kit.EQUALIZER, 16.0, kit.ink(kit.RED)),
+    }
+}
+
+fn sidebar_cover(mut v: ui.View<Msg>, cover: text.PlaylistCover) {
+    if cover is .Empty { return kit.icon(mut v, "empty", .ListMusic, 16.0, kit.ink(kit.RED)) }
+    kit.playlist_cover(mut v, "cover", cover, 20.0, 6.0, .Small)
+}
+
+fn red(icon: icons.Icon) -> Mark { .Icon { icon, color: kit.ink(kit.RED) } }
+fn plain(icon: icons.Icon) -> Mark { .Icon { icon, color: kit.ink(kit.TEXT) } }
+
+fn group_label(m: Model, mut v: ui.View<Msg>, key: str, label: str) {
+    v.row(key, ui.Box { w: .Fixed(207.0), h: .Fixed(31.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        kit.line(mut v, "text", label, .{ color: kit.ink(kit.TEXT, 0.7) })
+    }
+}
+
+fn mode_icon(mode: text.PlaybackMode) -> icons.Icon {
+    match mode {
+        .Mixed => .Shuffle,
+        .SlicesOnly => .Scissors,
+        .OriginalOnly => .Disc,
+    }
+}
+
+fn mode_name(l: i18n.Locale, mode: text.PlaybackMode) -> str {
+    match mode {
+        .Mixed => i18n.categories.mixed(l),
+        .SlicesOnly => i18n.categories.slices(l),
+        .OriginalOnly => i18n.categories.tracks(l),
+    }
+}
+
+/// How many songs each library page lists, and how many tracks are on their way or failed.
+@derive(Copy)
+struct Counts { tracks: u64 = 0, slices: u64 = 0, downloading: u64 = 0, errors: u64 = 0 }
+
+fn counts_of(library: client.Library) -> Counts {
+    let out = Counts { slices: library.segments.len() }
+    for track in library.tracks {
+        match track.status {
+            .Ready => out.tracks += 1,
+            .Error => out.errors += 1,
+            _ => {
+                out.tracks += 1
+                out.downloading += 1
+            }
+        }
+    }
+    out
+}
+
+fn sidebar(m: Model, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style { bg: .Some(kit.ink(kit.PANEL)) })
+    let edge = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED)) })
+    let w = m.sidebar_width()
+    v.row("sidebar", ui.Box { style, w: .Fixed(w), h: .Fill }) { mut v =>
+        v.col("inside", ui.Box { w: .Fixed(w - 1.0), h: .Fill }) { mut v =>
+            search_box(m, mut v)
+            v.scroll("pages", ui.Box { h: .Fill }) { mut v =>
+                v.col("entries", ui.Box { gap: 1.0, pad: ui.Insets { left: 8.0, top: 4.0, bottom: 8.0 } }) { mut v => entries(m, mut v) }
+            }
+            footer(m, mut v)
+        }
+        v.rect("edge", ui.Box { style: edge, w: .Fixed(1.0), h: .Fill })
+    }
+}
+
+fn search_box(m: Model, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let query = m.client.view.query
+    if !m.is_sidebar_open {
+        v.col("search", ui.Box { h: .Fixed(48.0), pad: ui.Insets.all(8.0) }) { mut v =>
+            entry(m, mut v, "open", Entry { mark: plain(.Search), label: i18n.nav.search_aria(l) }, .ToggleSidebar)
+        }
+        return
+    }
+    let field = Field { w: 239.0, label: i18n.nav.search_placeholder(l), value: query.clone(), icon: .Some(.Search) }
+    v.col("search", ui.Box { h: .Fixed(44.0), pad: ui.Insets.all(8.0) }) { mut v =>
+        field_box(m, mut v, "box", field, |move typed| .Client(.View(.Search { query: typed }))) { mut v =>
+            if query == "" {
+                kit.key_cap(mut v, "key", "/", kit.ink(kit.SOFT, 0.1))
+            } else {
+                kit.icon_button(mut v, "clear", i18n.nav.clear_search(l), .X, .{ height: 20.0, icon_size: .Some(12.0) }, .Client(.View(.Search { query: "" })))
+            }
+        }
+    }
+}
+
+fn entries(m: Model, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let view = m.client.view
+    let counts = counts_of(m.client.library)
+    let here: Option<client.Category> = if view.playlist is .None { .Some(view.category) } else { .None }
+    let is_wide = m.is_sidebar_open
+
+    entry(m, mut v, "home", Entry { mark: red(.House), label: i18n.categories.home(l), is_active: here == .Some(.Home) }, .Client(.View(.Show(.Home))))
+    v.spacer("above library", .Fill, .Fixed(6.0))
+    if is_wide { group_label(m, mut v, "library", i18n.playlist.system_header(l)) }
+    for mode in [text.PlaybackMode.Mixed, .SlicesOnly, .OriginalOnly] {
+        let count = match mode {
+            .Mixed => counts.tracks + counts.slices,
+            .SlicesOnly => counts.slices,
+            .OriginalOnly => counts.tracks,
+        }
+        let category: client.Category = .Library { mode }
+        let name = mode_name(l, mode)
+        let shown = Entry { mark: red(mode_icon(mode)), label: name.clone(), note: i18n.format_number(l, count), is_active: here == .Some(category) }
+        entry(m, mut v, name, shown, .Client(.View(.Show(category))))
+        v.on_right_click() { at => .Open { popup: .LibraryPage { mode }, at: pointer(at) } }
+    }
+    let loading: Mark = if counts.downloading > 0 { .Spinner } else { red(.LoaderCircle) }
+    let downloading = Entry { mark: loading, label: i18n.categories.downloading(l), note: i18n.format_number(l, counts.downloading), is_active: here == .Some(.Downloading) }
+    entry(m, mut v, "downloading", downloading, .Client(.View(.Show(.Downloading))))
+    let errors = Entry { mark: red(.CircleAlert), label: i18n.categories.errors(l), note: i18n.format_number(l, counts.errors), is_active: here == .Some(.Errors) }
+    entry(m, mut v, "errors", errors, .Client(.View(.Show(.Errors))))
+
+    v.spacer("above playlists", .Fill, .Fixed(6.0))
+    if is_wide {
+        v.row("playlists head", ui.Box { w: .Fixed(239.0), h: .Fixed(31.0), align: .Center }) { mut v =>
+            group_label(m, mut v, "label", i18n.nav.playlists(l))
+            v.col("place", ui.Box { w: .Hug, pad: ui.Insets { left: 8.0, top: 8.0 } }) { mut v =>
+                menu_button(m, mut v, "new", i18n.sidebar.new_menu(l), .Plus, .{ height: 20.0, icon_size: .Some(16.0) }, .NewPlaylist, .BelowStart)
+            }
+        }
+    }
+    let all = Entry { mark: red(.LibraryBig), label: i18n.sidebar.all_playlists(l), note: i18n.format_number(l, m.client.playlists.len()), is_active: here == .Some(.Playlists) }
+    entry(m, mut v, "all playlists", all, .Client(.View(.Show(.Playlists))))
+    let open = view.playlist_id()
+    let playing: Option<str> = if m.client.player.is_playing() { m.client.player.playlist_id() } else { .None }
+    for item in text.get_hierarchical_playlists(m.client.playlists, .{}) {
+        playlist_entry(m, mut v, item, open, playing)
+    }
+}
+
+fn playlist_entry(m: Model, mut v: ui.View<Msg>, item: text.HierarchicalPlaylistItem, open: Option<str>, playing: Option<str>) {
+    let playlist = m.client.playlists[item.playlist]
+    let id = playlist.id.clone()
+    let is_active = open == .Some(id.clone())
+    let mark: Mark = if playing == .Some(id.clone()) { .Equalizer } else { .Cover { cover: text.resolve_playlist_cover(playlist) } }
+    let is_nested = item.is_child && m.is_sidebar_open
+    let shown = Entry { mark, label: playlist.name.clone(), is_active, width: if is_nested { 190.0 } else { 239.0 }, has_menu: true }
+    let line = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED)) })
+    let l = m.client.locale
+    let w: f32 = if !m.is_sidebar_open { 32.0 } else if is_nested { 190.0 } else { 239.0 }
+    v.row_ix(item.playlist, ui.Box { w: .Hug, h: .Fixed(if is_nested { 36.0 } else { 32.0 }), align: .Center }) { mut v =>
+        if is_nested {
+            v.row("branch", ui.Box { w: .Fixed(26.0), h: .Fill, pad: ui.Insets { left: 15.0 } }) { mut v => v.rect("line", ui.Box { style: line, w: .Fixed(1.0), h: .Fill }) }
+        }
+        v.stack("both", ui.Box { w: .Fixed(w), h: .Fixed(32.0) }) { mut v =>
+            let is_over = v.hover_within(v.last_id())
+            let has_menu = m.is_sidebar_open && (is_active || is_over || is_menu_of(m, id))
+            entry(m, mut v, "entry", shown, .Client(.View(.OpenPlaylist { id: id.clone() })))
+            if has_menu {
+                place(mut v, "more", w - 24.0, 6.0) { mut v =>
+                    menu_button(m, mut v, "button", i18n.sidebar.playlist_actions(l, playlist.name), .Ellipsis, .{ height: 20.0, icon_size: .Some(16.0) }, .Playlist { id: id.clone() }, .BelowStart)
+                }
+            }
+        }
+    }
+    v.on_right_click() { at => .Open { popup: .Playlist { id: id.clone() }, at: pointer(at) } }
+}
+
+fn footer(m: Model, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    v.col("footer", ui.Box { gap: 1.0, pad: ui.Insets.all(8.0) }) { mut v =>
+        let errors = m.client.logs.unread_errors
+        let logs = Entry { mark: plain(.Terminal), label: i18n.nav.system_logs_aria(l), note: if errors > 0 { i18n.format_number(l, errors) } else { "" } }
+        entry(m, mut v, "logs", logs, .Client(.Logs(.Toggle)))
+        let keys = Entry { mark: plain(.Keyboard), label: i18n.sidebar.shortcuts(l), note: "?", is_key: true }
+        entry(m, mut v, "shortcuts", keys, .Client(.Dialog(.ShowShortcuts)))
+        entry(m, mut v, "backup", Entry { mark: plain(.Archive), label: i18n.nav.backup(l) }, .Client(.Dialog(.ShowBackup)))
+        let language = Entry { mark: plain(.Languages), label: i18n.sidebar.language(l), note: if l.lang == .En { "EN" } else { "VI" } }
+        entry(m, mut v, "language", language, .Open { popup: .Language, at: Anchor { rect: ui.Rect.new(8.0, m.height - 40.0, 239.0, 32.0), side: .Above } })
+    }
+}
+
+fn is_menu_of(m: Model, id: str) -> bool { m.popup is .Playlist { id: open } && open == id }
+
+/// The name of a button of the narrow sidebar, in a bubble that points at it.
+fn tip(m: Model, mut v: ui.View<Msg>) {
+    let shown = m.tip ?? return
+    if !(m.popup is .Closed) { return }
+    let light = kit.ink(kit.TEXT)
+    let bubble = v.style(ui.Style { bg: .Some(light), radius: 6.0 })
+    let middle = shown.rect.y + shown.rect.h * 0.5
+    let tip_x = shown.rect.x + shown.rect.w - 1.0
+    place(mut v, "tip arrow", tip_x, middle - 6.0) { mut v =>
+        v.canvas_static("arrow", ui.Size { w: 6.0, h: 12.0 }) { mut c =>
+            c.path(ui.canvas.Pt.new(3.0, 6.0), ui.canvas.PathStyle { ink: light, fill: true }) { mut p =>
+                p.move_to(ui.canvas.Pt.new(6.0, 0.0))
+                p.line_to(ui.canvas.Pt.new(0.0, 6.0))
+                p.line_to(ui.canvas.Pt.new(6.0, 12.0))
+                p.close()
+            }
+        }
+    }
+    place(mut v, "tip place", tip_x + 5.0, middle - 15.0) { mut v =>
+        v.row("tip", ui.Box { style: bubble, w: .Hug, h: .Fixed(30.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v => kit.words(mut v, "text", shown.text, .{ color: kit.ink(kit.BG) }) }
+    }
+}

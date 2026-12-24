@@ -1,0 +1,84 @@
+/// What rows, cards and the queue say about a song or a slice.
+namespace app
+
+struct SongLine {
+    track_id: str,
+    /// `None` for a whole track.
+    segment_id: Option<str> = .None,
+    title: str,
+    track_title: str,
+    artist: str,
+    cover_url: str,
+    /// The slice's own colour.
+    color: Option<ui.Color> = .None,
+    start: f64 = 0.0,
+    end: f64 = 0.0,
+    status: api.TrackStatus,
+    is_youtube: bool,
+    error: str = "",
+    slice_count: u64 = 0,
+}
+
+fn SongLine.is_slice(song: SongLine) -> bool { song.segment_id is .Some(_) }
+fn SongLine.seconds(song: SongLine) -> f64 { std.num.max(song.end - song.start, 0.0) }
+fn SongLine.is_ready(song: SongLine) -> bool { song.status == .Ready && song.end > 0.0 }
+
+fn line_of(track: api.Track, segment: Option<api.Segment>, l: i18n.Locale) -> SongLine {
+    let artist = text.trim(track.artist)
+    let song = SongLine {
+        track_id: track.id.clone()
+        title: track.title.clone()
+        track_title: track.title.clone()
+        artist: if artist == "" { i18n.table.unknown_artist(l) } else { artist }
+        cover_url: track.thumbnail_url.clone()
+        end: track.duration
+        status: track.status
+        is_youtube: track.source_type == .Youtube
+        error: (track.error_message ?? "").clone()
+        slice_count: (track.segment_count ?? 0).to_u64()
+    }
+    if segment is .Some(slice) {
+        song.segment_id = .Some(slice.id.clone())
+        song.title = slice.name.clone()
+        song.start = slice.start_time
+        song.end = slice.end_time
+        song.color = .Some(color_of(slice.color))
+    }
+    song
+}
+
+/// `#RRGGBB`, or the colour of slices that have none.
+fn color_of(hex: str) -> ui.Color {
+    let digits = std.bytes.of_str(hex)
+    if digits.len() != 7 { return kit.ink(kit.BLUE) }
+    let rgb: u32 = 0
+    for i in 1..7 { rgb = rgb * 16 + (hex_digit(digits[i]) ?? return kit.ink(kit.BLUE)) }
+    kit.ink(rgb)
+}
+
+fn hex_digit(byte: u8) -> Option<u32> {
+    if byte >= '0' && byte <= '9' { return .Some((byte - '0').to_u32()) }
+    if byte >= 'a' && byte <= 'f' { return .Some((byte - 'a').to_u32() + 10) }
+    if byte >= 'A' && byte <= 'F' { return .Some((byte - 'A').to_u32() + 10) }
+    .None
+}
+
+fn song_of(s: client.State, row: client.Row) -> Option<SongLine> {
+    match row {
+        .Track(at) => {
+            let track = s.library.tracks.get_view(at) ?? return .None
+            .Some(line_of(track, .None, s.locale))
+        }
+        .Slice { segment, track } => {
+            let parent = s.library.tracks.get_view(track) ?? return .None
+            .Some(line_of(parent, s.library.segments.get_cloned(segment), s.locale))
+        }
+        .Item(at) => {
+            if s.view.playlist is .Some(open) && open.items.get_view(at) is .Some(item) { return .Some(line_of(item.track, item.segment, s.locale)) }
+            .None
+        }
+    }
+}
+
+/// "1:01 - 1:32"
+fn SongLine.span(song: SongLine) -> str { "${text.format_duration(song.start)} - ${text.format_duration(song.end)}" }

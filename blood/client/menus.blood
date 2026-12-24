@@ -101,7 +101,7 @@ priv fn on_memberships(mut s: State, number: u64, move outcome: Outcome) {
 
 priv fn pick_playlist(mut s: State, mut c: Step, playlist_id: str) {
     if s.menu is .Selection(progress) {
-        if progress is .Adding { .. } { return }
+        if !(progress is .Choosing) { return }
         let items = menu_songs(s)
         if items.len() == 0 { return }
         s.menu = .Selection(.Adding { playlist_id: playlist_id.clone() })

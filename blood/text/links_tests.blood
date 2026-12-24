@@ -1,0 +1,6 @@
+namespace text
+
+test "links are found in any text, each once and with a scheme" {
+    let pasted = "nghe đi: youtu.be/abc, (https://www.youtube.com/watch?v=1&t=2s) rồi HTTP://M.YouTube.com/x!!\nhttps://youtu.be/abc notyoutube.com/a youtube.com"
+    assert youtube_links(pasted) == ["https://youtu.be/abc", "https://www.youtube.com/watch?v=1&t=2s", "HTTP://M.YouTube.com/x"]
+}

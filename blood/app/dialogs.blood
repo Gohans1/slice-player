@@ -1,0 +1,391 @@
+/// The dialogs: a box in the middle of the window, darkened behind it.
+namespace app
+
+const DIALOG_W: f32 = 512.0
+const SMALL_DIALOG_W: f32 = 448.0
+const QUESTION_W: f32 = 384.0
+const DIALOG_PAD: f32 = 16.0
+
+fn dialogs(m: Model, mut v: ui.View<Msg>) {
+    if m.client.dialog is .Closed { return }
+    let scrim = scrim_style(mut v)
+    v.col("dialogs", ui.Box { style: scrim, w: .Fixed(m.width), h: .Fixed(m.height), align: .Center, justify: .Center }) { mut v =>
+        // A question has to be answered
+        if m.client.confirmation() is .None { v.on_click(.Client(.Dialog(.Close))) }
+        v.key(.Escape, .{}, .Escape)
+        match m.client.dialog {
+            .Closed => {}
+            .CreatePlaylist(draft) => create_playlist(m, draft, mut v),
+            .Mix(draft) => mix_dialog(m, draft, mut v),
+            .DeletePlaylist { id, keep_children, is_sending } => delete_playlist(m, id, keep_children, is_sending, mut v),
+            .Delete { is_sending, .. } => question(m, is_sending, mut v),
+            .DeleteSelection(progress) => question(m, progress is .Sending { .. }, mut v),
+            .PickCover(playlist_id) => cover_picker(m, playlist_id, mut v),
+            .Shortcuts => shortcuts_dialog(m, mut v),
+            .Youtube => youtube_dialog(m, mut v),
+            .Import => files_dialog(m, mut v),
+            .Backup => backup_dialog(m, mut v),
+        }
+    }
+    if m.client.youtube.is_asking_to_stop { stop_question(m, mut v) }
+}
+
+/// What darkens the window behind a dialog.
+fn scrim_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { overlay: true, bg: .Some(kit.ink(0x000000, 0.8)), frost: 1.0, frost_blur: 4.0, pad: ui.Insets { right: SCROLLBAR_W } })
+}
+
+fn dialog_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(kit.ink(kit.PANEL)), radius: 14.0, border_w: 1.0, border: .Some(kit.ink(kit.TEXT, 0.1)) })
+}
+
+/// The box of a dialog with its title and the button that closes it.
+@inline
+fn dialog(m: Model, mut v: ui.View<Msg>, w: f32, title: str, description: str, body: |mut ui.View<Msg>| -> ()) {
+    let style = dialog_style(mut v)
+    v.stack("dialog", ui.Box { style, w: .Fixed(w), h: .Hug }) { mut v =>
+        v.col("content", ui.Box { gap: 16.0, pad: ui.Insets.all(DIALOG_PAD) }) { mut v =>
+            v.col("head", ui.Box { gap: 4.0, pad: ui.Insets { right: 24.0 } }) { mut v =>
+                kit.paragraph(mut v, "title", title, .{ size: .Sm, weight: .Medium })
+                if description != "" { kit.paragraph(mut v, "description", description, .{ color: kit.ink(kit.SOFT), is_relaxed: true }) }
+            }
+            body(mut v)
+        }
+        place(mut v, "close place", w - 32.0, 8.0) { mut v =>
+            kit.icon_button(mut v, "close", i18n.common.close(m.client.locale), .X, .{ height: 24.0 }, .Client(.Dialog(.Close)))
+        }
+    }
+    v.on_input() { move ev => if ev.kind is .Down { .. } { .Take } else { .Pass } }
+}
+
+/// Tells how something went, or what to know before it.
+fn alert(mut v: ui.View<Msg>, key: str, icon: icons.Icon, text: str, is_failure: bool) {
+    let style = v.style(ui.Style { radius: 10.0, border_w: 1.0, border: .Some(kit.ink(kit.RAISED)) })
+    v.row(key, ui.Box { style, gap: 6.0, pad: ui.Insets.xy(9.0, 8.0) }) { mut v =>
+        v.col("mark", ui.Box { w: .Hug, pad: ui.Insets { top: 3.0 } }) { mut v => kit.icon(mut v, "icon", icon, 14.0, kit.ink(if is_failure { kit.RED } else { kit.TEXT })) }
+        kit.paragraph(mut v, "text", text, .{ color: if is_failure { kit.ink(kit.RED, 0.9) } else { kit.ink(kit.SOFT) }, is_relaxed: true })
+    }
+}
+
+struct Answer {
+    label: str,
+    look: kit.Look = .Accent,
+    is_disabled: bool = false,
+    is_sending: bool = false,
+}
+
+/// Cancel, and the button that does what the dialog is for.
+fn answers(mut v: ui.View<Msg>, cancel: str, a: Answer) {
+    v.row("answers", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+        kit.button(mut v, "cancel", cancel, .{ look: .Outline, is_disabled: a.is_sending }, .Client(.Dialog(.Close)))
+        kit.button(mut v, "submit", a.label, .{ look: a.look, is_disabled: a.is_disabled || a.is_sending, is_loading: a.is_sending }, .Client(.Dialog(.Submit)))
+    }
+}
+
+/// A control under its name.
+@inline
+fn labelled(mut v: ui.View<Msg>, key: str, label: str, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { gap: 8.0 }) { mut v =>
+        kit.line(mut v, "label", label, .{ weight: .Medium })
+        body(mut v)
+    }
+}
+
+/// Shows what is chosen, and opens the list to choose from.
+fn select(mut v: ui.View<Msg>, key: str, label: str, chosen: str, is_quiet: bool, move popup: Popup) {
+    let style = v.style(ui.Style { radius: 8.0, border_w: 1.0, border: .Some(kit.ink(kit.ACTIVE)), bg: .Some(kit.ink(kit.ACTIVE, 0.3)), hover_bg: .Some(kit.ink(kit.ACTIVE, 0.5)) })
+    v.row(key, ui.Box { style, h: .Fixed(28.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+        v.on_click(.Nothing)
+        v.describe(0u8, label)
+        kit.line(mut v, "chosen", chosen, .{ color: kit.ink(if is_quiet { kit.SOFT } else { kit.TEXT }) })
+        kit.icon(mut v, "arrow", .ChevronDown, 14.0, kit.ink(kit.SOFT))
+    }
+    opens_popup(mut v, popup, .Over)
+}
+
+fn create_playlist(m: Model, draft: client.NewPlaylist, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    dialog(m, mut v, DIALOG_W, i18n.create_playlist.title(l), i18n.create_playlist.description(l)) { mut v =>
+        labelled(mut v, "name", i18n.create_playlist.name_label(l)) { mut v =>
+            let field = Field { w: DIALOG_W - DIALOG_PAD * 2.0, label: i18n.create_playlist.placeholder(l), value: draft.name.clone(), is_wrong: draft.error is .Some(_) }
+            field_box(m, mut v, "field", field, |move typed| .Client(.Dialog(.SetPlaylistName { name: typed }))) { mut _v => }
+            if draft.error is .Some(error) {
+                kit.paragraph(mut v, "error", if error == .Missing { i18n.create_playlist.required_error(l) } else { i18n.create_playlist.server_error(l) }, .{ color: kit.ink(kit.RED) })
+            }
+        }
+        if m.client.playlists.any({ playlist => can_be_parent(playlist) }) {
+            labelled(mut v, "parent", i18n.playlist.select_parent_prompt(l)) { mut v =>
+                let name = playlist_name_of(m, draft.parent_id)
+                select(mut v, "choice", i18n.playlist.select_parent_prompt(l), name ?? i18n.playlist.no_parent(l), draft.parent_id is .None, .ParentPlaylist)
+            }
+        }
+        let submit = Answer { label: i18n.create_playlist.submit(l), is_disabled: text.trim(draft.name) == "", is_sending: draft.is_sending }
+        answers(mut v, i18n.create_playlist.cancel(l), submit)
+        v.key(.Enter, .{}, .Client(.Dialog(.Submit)))
+    }
+}
+
+/// Playlists go one level deep, and a mix holds none.
+fn can_be_parent(playlist: api.Playlist) -> bool { !playlist.is_mix && playlist.parent_id is .None }
+
+fn playlist_name_of(m: Model, id: Option<str>) -> Option<str> {
+    let .Some(wanted) = id else { return .None }
+    let at = m.client.playlists.find_index({ playlist => playlist.id == wanted }) ?? return .None
+    .Some(m.client.playlists[at].name.clone())
+}
+
+const MIX_ROW_H: f32 = 41.0
+
+fn mix_dialog(m: Model, draft: client.MixDraft, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let title = if draft.mix_id is .Some(_) { i18n.mix_playlist.edit_title(l, playlist_name_of(m, draft.mix_id) ?? "") } else { i18n.mix_playlist.title(l) }
+    let frame = v.style(ui.Style { radius: 10.0, border_w: 1.0, border: .Some(kit.ink(kit.RAISED)), clip_children: true })
+    let candidates = m.client.playlists.count { playlist => !playlist.is_mix }
+    dialog(m, mut v, DIALOG_W, title, i18n.mix_playlist.description(l)) { mut v =>
+        v.col("sources", ui.Box { gap: 8.0 }) { mut v =>
+            kit.line(mut v, "lead", i18n.mix_playlist.rules_lead(l), .{ weight: .Medium, is_relaxed: true })
+            let h = std.num.min(draft.rows.len().to_f32() * MIX_ROW_H + 1.0, 320.0)
+            v.stack("frame", ui.Box { style: frame, h: .Fixed(h) }) { mut v =>
+                v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
+                    for index in 0..draft.rows.len() { mix_row(m, draft, index, candidates, mut v) }
+                }
+            }
+            v.spacer("gap", .Fill, .Fixed(0.0))
+            kit.paragraph(mut v, "note", i18n.mix_playlist.live_note(l), .{ color: kit.ink(kit.SOFT) })
+        }
+        if draft.mix_id is .None {
+            labelled(mut v, "name", i18n.mix_playlist.name_label(l)) { mut v =>
+                let field = Field { w: DIALOG_W - DIALOG_PAD * 2.0, label: i18n.mix_playlist.name_placeholder(l), value: draft.name(m.client.playlists) }
+                field_box(m, mut v, "field", field, |move typed| .Client(.Dialog(.SetMixName { name: typed }))) { mut _v => }
+            }
+        }
+        if draft.has_failed { kit.paragraph(mut v, "error", i18n.mix_playlist.server_error(l), .{ color: kit.ink(kit.RED) }) }
+        let label = if draft.mix_id is .Some(_) { i18n.mix_playlist.save(l) } else { i18n.mix_playlist.submit(l) }
+        answers(mut v, i18n.mix_playlist.cancel(l), Answer { label, is_disabled: !draft.can_submit(m.client.playlists), is_sending: draft.is_sending })
+    }
+}
+
+fn mix_row(m: Model, draft: client.MixDraft, index: u64, candidates: u64, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let row = draft.rows[index]
+    let count = draft.rows.len()
+    let chosen = playlist_name_of(m, row.source_id)
+    let label = i18n.mix_playlist.row_label(l, index + 1)
+    let name = chosen.clone() ?? label.clone()
+    let line = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED)) })
+    v.col_ix(row.key, ui.Box { h: .Fixed(MIX_ROW_H) }) { mut v =>
+        v.row("cells", ui.Box { h: .Fixed(MIX_ROW_H - 1.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+            v.row("number", ui.Box { w: .Fixed(16.0) }) { mut v => kit.line(mut v, "text", "${index + 1}", .{ color: kit.ink(kit.SOFT), has_even_digits: true, align: .Right }) }
+            select(mut v, "source", label, chosen.clone() ?? i18n.mix_playlist.choose(l), chosen is .None, .MixSource { key: row.key })
+            v.row("moves", ui.Box { w: .Hug }) { mut v =>
+                let up: Option<client.DialogMsg> = if index > 0 { .Some(.MoveSource { from: index, to: index - 1 }) } else { .None }
+                let down: Option<client.DialogMsg> = if index + 1 < count { .Some(.MoveSource { from: index, to: index + 1 }) } else { .None }
+                pair_button(mut v, "up", i18n.mix_playlist.move_up(l, name), .ChevronUp, true, up)
+                pair_button(mut v, "down", i18n.mix_playlist.move_down(l, name), .ChevronDown, false, down)
+            }
+            v.row("changes", ui.Box { w: .Hug }) { mut v =>
+                let remove: Option<client.DialogMsg> = if count > 2 { .Some(.RemoveSource { index }) } else { .None }
+                let add: Option<client.DialogMsg> = if count < candidates { .Some(.AddSourceAfter { index }) } else { .None }
+                pair_button(mut v, "remove", i18n.mix_playlist.remove(l, name), .Minus, true, remove)
+                pair_button(mut v, "add", i18n.mix_playlist.add_after(l, name), .Plus, false, add)
+            }
+        }
+        if index + 1 < count { v.rect("line", ui.Box { style: line, h: .Fixed(1.0) }) }
+    }
+}
+
+/// One of two joined buttons. Without a message it is off.
+fn pair_button(mut v: ui.View<Msg>, key: str, label: str, icon: icons.Icon, is_first: bool, move msg: Option<client.DialogMsg>) {
+    let left: f32 = if is_first { 1.0 } else { 0.0 }
+    let outer = if is_first { ui.CornerRadii { tl: 8.0, tr: 0.0, br: 0.0, bl: 8.0 } } else { ui.CornerRadii { tl: 0.0, tr: 8.0, br: 8.0, bl: 0.0 } }
+    let inner = if is_first { ui.CornerRadii { tl: 7.0, tr: 0.0, br: 0.0, bl: 7.0 } } else { ui.CornerRadii { tl: 0.0, tr: 7.0, br: 7.0, bl: 0.0 } }
+    let line = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED)), radii: .Some(outer), opacity: if msg is .None { 0.5 } else { 1.0 } })
+    let face = v.style(ui.Style { bg: .Some(kit.ink(0x232221)), hover_bg: .Some(kit.ink(if msg is .None { 0x232221 } else { kit.RAISED })), radii: .Some(inner) })
+    v.row(key, ui.Box { style: line, w: .Fixed(28.0), h: .Fixed(28.0), pad: ui.Insets { left, top: 1.0, right: 1.0, bottom: 1.0 } }) { mut v =>
+        v.row("face", ui.Box { style: face, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            if msg is .Some(change) { v.on_click(.Client(.Dialog(change.clone()))) }
+            v.describe(0u8, label)
+            kit.icon(mut v, "icon", icon, 14.0, kit.ink(kit.TEXT))
+        }
+    }
+}
+
+priv fn delete_playlist(m: Model, id: str, keep_children: bool, is_sending: bool, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let children = m.client.playlists.count { playlist => playlist.parent_id == .Some(id.clone()) }
+    dialog(m, mut v, DIALOG_W, i18n.playlist.delete_playlist_title(l), "") { mut v =>
+        if children > 0 {
+            alert(mut v, "alert", .TriangleAlert, i18n.playlist.delete_parent_prompt(l, children), true)
+            v.col("choices", ui.Box { gap: 12.0 }) { mut v =>
+                radio(mut v, "cascade", i18n.playlist.delete_cascade_option(l), !keep_children, .Client(.Dialog(.KeepChildren { is_kept: false })))
+                radio(mut v, "keep", i18n.playlist.delete_keep_option(l), keep_children, .Client(.Dialog(.KeepChildren { is_kept: true })))
+            }
+        } else {
+            kit.paragraph(mut v, "text", i18n.playlist.confirm_delete(l, playlist_name_of(m, .Some(id.clone())) ?? ""), .{ size: .Sm, color: kit.ink(kit.SOFT) })
+        }
+        answers(mut v, i18n.playlist.cancel(l), Answer { label: i18n.playlist.delete(l), look: .Danger, is_sending })
+    }
+}
+
+fn radio(mut v: ui.View<Msg>, key: str, label: str, is_on: bool, move msg: Msg) {
+    let style = v.style(ui.Style { radius: 8.0, border_w: 1.0, border: .Some(kit.ink(kit.RAISED)), bg: if is_on { .Some(kit.ink(kit.RED, 0.1)) } else { .None } })
+    let ring = v.style(ui.Style {
+        radius: 8.0, border_w: 1.0, border: .Some(kit.ink(if is_on { kit.RED } else { kit.ACTIVE })), bg: .Some(if is_on { kit.ink(kit.RED) } else { kit.ink(kit.ACTIVE, 0.3) })
+    })
+    let dot = v.style(ui.Style { radius: 4.0, bg: .Some(kit.ink(kit.PAPER)) })
+    v.row(key, ui.Box { style, h: .Fixed(39.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+        v.on_click(msg)
+        v.describe(if is_on { ui.SELECTED } else { 0u8 }, label)
+        v.row("ring", ui.Box { style: ring, w: .Fixed(16.0), h: .Fixed(16.0), align: .Center, justify: .Center }) { mut v =>
+            if is_on { v.rect("dot", ui.Box { style: dot, w: .Fixed(8.0), h: .Fixed(8.0) }) }
+        }
+        kit.line(mut v, "label", label, .{ weight: .Medium, is_relaxed: true })
+    }
+}
+
+/// Asks before deleting. Enter answers Cancel, which has the focus.
+fn question(m: Model, is_sending: bool, mut v: ui.View<Msg>) {
+    let .Some(asked) = m.client.confirmation() else { return }
+    let l = m.client.locale
+    question_box(mut v, asked.title, asked.description) { mut v =>
+        answers(mut v, i18n.common.cancel(l), Answer { label: i18n.common.delete(l), look: .Danger, is_sending })
+    }
+}
+
+/// Over the dialog of the links, which stays.
+fn stop_question(m: Model, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let scrim = v.style(ui.Style { overlay: true, pad: ui.Insets { right: SCROLLBAR_W } })
+    v.col("stop question", ui.Box { style: scrim, w: .Fixed(m.width), h: .Fixed(m.height), align: .Center, justify: .Center }) { mut v =>
+        v.key(.Escape, .{}, .Escape)
+        question_box(mut v, i18n.yt_modal.confirm_cancel_title(l), i18n.yt_modal.confirm_cancel_desc(l)) { mut v =>
+            v.row("answers", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+                kit.button(mut v, "cancel", i18n.yt_modal.keep_going(l), .{ look: .Outline }, .Client(.Import(.GoOn)))
+                kit.button(mut v, "submit", i18n.yt_modal.confirm_cancel_action(l), .{ look: .Danger }, .Client(.Import(.Stop { kind: .Youtube })))
+            }
+        }
+    }
+}
+
+@inline
+fn question_box(mut v: ui.View<Msg>, title: str, description: str, choices: |mut ui.View<Msg>| -> ()) {
+    let style = dialog_style(mut v)
+    let plate = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED)), radius: 8.0 })
+    v.col("dialog", ui.Box { style, w: .Fixed(QUESTION_W), gap: 12.0, pad: ui.Insets.all(DIALOG_PAD) }) { mut v =>
+        v.row("head", ui.Box { gap: 16.0 }) { mut v =>
+            v.row("mark", ui.Box { style: plate, w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center }) { mut v => kit.icon(mut v, "icon", .TriangleAlert, 16.0, kit.ink(kit.RED)) }
+            v.col("words", ui.Box { gap: 4.0 }) { mut v =>
+                kit.paragraph(mut v, "title", title, .{ size: .Sm, weight: .Medium })
+                kit.paragraph(mut v, "description", description, .{ color: kit.ink(kit.SOFT), is_relaxed: true })
+            }
+        }
+        choices(mut v)
+    }
+}
+
+fn cover_picker(m: Model, playlist_id: str, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let at = m.client.playlists.find_index({ playlist => playlist.id == playlist_id }) ?? return
+    let chosen = m.client.playlists[at].cover_track_id.clone()
+    dialog(m, mut v, SMALL_DIALOG_W, i18n.playlist.change_cover_title(l), "") { mut v =>
+        v.col("choices", ui.Box { gap: 12.0 }) { mut v =>
+            kit.paragraph(mut v, "hint", i18n.playlist.cover_picker_hint(l), .{ color: kit.ink(kit.SOFT) })
+            let automatic = CoverChoice { track_id: .None, title: i18n.playlist.cover_auto_mosaic(l), detail: i18n.playlist.cover_auto_desc(l), url: "" }
+            cover_choice(playlist_id, automatic, chosen is .None, 0, mut v)
+            v.scroll("tracks", ui.Box { h: .Fixed(240.0), gap: 6.0 }) { mut v =>
+                let seen: Set<str> = Set.new()
+                let n: u64 = 1
+                if m.client.view.playlist is .Some(open) && open.id == playlist_id {
+                    for item in open.items {
+                        if seen.insert(item.track.id.clone()) {
+                            let choice = CoverChoice { track_id: .Some(item.track.id.clone()), title: item.track.title.clone(), detail: item.track.artist.clone(), url: item.track.thumbnail_url.clone() }
+                            cover_choice(playlist_id, choice, chosen == .Some(item.track.id.clone()), n, mut v)
+                            n += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct CoverChoice {
+    /// `None` for the mosaic.
+    track_id: Option<str>,
+    title: str,
+    detail: str,
+    url: str,
+}
+
+fn cover_choice(playlist_id: str, choice: CoverChoice, is_chosen: bool, n: u64, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style { radius: 8.0, border_w: 1.0, border: .Some(kit.ink(kit.RAISED)), hover_bg: .Some(kit.ink(kit.RAISED, 0.5)) })
+    let title = choice.title.clone()
+    v.row_ix(n, ui.Box { style, h: .Fixed(65.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(13.0, 0.0) }) { mut v =>
+        v.on_click(.SetCover { playlist_id: playlist_id.clone(), track_id: choice.track_id.clone() })
+        v.describe(if is_chosen { ui.SELECTED } else { 0u8 }, title)
+        if choice.url == "" { kit.icon(mut v, "icon", .Image, 16.0, kit.ink(kit.TEXT)) } else { kit.cover(mut v, "cover", choice.url, 32.0, 6.0, .Small) }
+        v.col("words", ui.Box { gap: 4.0 }) { mut v =>
+            kit.line(mut v, "title", title, .{ weight: .Medium })
+            if choice.detail != "" { kit.line(mut v, "detail", choice.detail, .{ color: kit.ink(kit.SOFT), is_relaxed: true }) }
+        }
+        if is_chosen { kit.icon(mut v, "check", .Check, 24.0, kit.ink(kit.TEXT)) }
+    }
+}
+
+struct Shortcut { keys: Vec<str>, text: str }
+
+fn shortcuts_dialog(m: Model, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let playing: Vec<Shortcut> = [
+        Shortcut { keys: ["Space"], text: i18n.shortcuts_modal.play_pause(l) },
+        Shortcut { keys: ["Q"], text: i18n.shortcuts_modal.toggle_queue(l) },
+    ]
+    let finding: Vec<Shortcut> = [
+        Shortcut { keys: ["/", "Ctrl+K"], text: i18n.shortcuts_modal.focus_search(l) },
+        Shortcut { keys: ["~", "F2"], text: i18n.shortcuts_modal.system_logs(l) },
+        Shortcut { keys: ["F6"], text: i18n.shortcuts_modal.focus_notifications(l) },
+        Shortcut { keys: ["?"], text: i18n.shortcuts_modal.open_help(l) },
+        Shortcut { keys: ["Esc"], text: i18n.shortcuts_modal.close_modal(l) },
+    ]
+    let slicing: Vec<Shortcut> = [
+        Shortcut { keys: ["Space"], text: i18n.shortcuts_modal.studio_play_pause(l) },
+        Shortcut { keys: ["←", "→"], text: i18n.shortcuts_modal.studio_nudge_cursor(l) },
+        Shortcut { keys: ["Ctrl", "Scroll"], text: i18n.shortcuts_modal.studio_zoom(l) },
+    ]
+    let h = std.num.min(m.height * 0.9 - 116.0, 631.0)
+    dialog(m, mut v, SMALL_DIALOG_W, i18n.shortcuts_modal.title(l), i18n.shortcuts_modal.description(l)) { mut v =>
+        v.scroll("sections", ui.Box { h: .Fixed(h) }) { mut v =>
+            v.spacer("start", .Fill, .Fixed(4.0))
+            shortcut_section(mut v, "playing", .Play, kit.RED, i18n.shortcuts_modal.playback_section(l), playing)
+            shortcut_section(mut v, "finding", .Search, kit.CYAN, i18n.shortcuts_modal.nav_section(l), finding)
+            shortcut_section(mut v, "slicing", .Scissors, kit.YELLOW, i18n.shortcuts_modal.studio_section(l), slicing)
+            v.row("end", ui.Box { justify: .End, pad: ui.Insets { top: 8.0 } }) { mut v => kit.button(mut v, "close", i18n.shortcuts_modal.close(l), .{ look: .Outline, height: 24.0 }, .Client(.Dialog(.Close))) }
+        }
+    }
+}
+
+fn shortcut_section(mut v: ui.View<Msg>, key: str, icon: icons.Icon, color: u32, title: str, rows: [Shortcut]) {
+    let frame = v.style(ui.Style { radius: 10.0, border_w: 1.0, border: .Some(kit.ink(kit.RAISED, 0.7)), bg: .Some(kit.ink(kit.RAISED, 0.3)) })
+    let line = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED, 0.4)) })
+    let cap = v.style(ui.Style { radius: 4.0, border_w: 1.0, border: .Some(kit.ink(kit.RAISED, 0.8)), bg: .Some(kit.ink(kit.RAISED, 0.8)) })
+    v.col(key, ui.Box { gap: 8.0, pad: ui.Insets { bottom: 20.0 } }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            kit.icon(mut v, "icon", icon, 14.0, kit.ink(color))
+            kit.line(mut v, "title", kit.capitals(title), .{ weight: .Semibold, color: kit.ink(kit.SOFT) })
+        }
+        v.col("frame", ui.Box { style: frame, pad: ui.Insets.all(1.0) }) { mut v =>
+            for i in 0..rows.len() {
+                let row = rows[i]
+                v.row_ix(i, ui.Box { h: .Fixed(44.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+                    kit.line(mut v, "text", row.text, .{ weight: .Medium, color: kit.ink(kit.TEXT, 0.9) })
+                    let type = kit.Type { size: .Xs2, weight: .Mono }
+                    for k in 0..row.keys.len() {
+                        let w = std.num.max(type.width(row.keys[k]) + 14.0, 24.0)
+                        v.row_ix(k, ui.Box { style: cap, w: .Fixed(w), h: .Fixed(24.0), align: .Center, justify: .Center }) { mut v => kit.words(mut v, "text", row.keys[k], type) }
+                    }
+                }
+                if i + 1 < rows.len() { v.col_ix(100 + i, ui.Box { h: .Fixed(1.0) }) { mut v => v.rect("line", ui.Box { style: line, h: .Fixed(1.0) }) } }
+            }
+        }
+    }
+}

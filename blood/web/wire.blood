@@ -1,0 +1,135 @@
+/// What the page's scripts and the program say to each other, as JSON.
+namespace web
+
+/// From the page to the program.
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum Told {
+    /// Comes first. `unix_ms` is the time now.
+    Start { languages: Vec<str>, seed: u64, utc_offset_minutes: i64, unix_ms: i64 },
+    Replied { id: u64, reply: engine_api.Reply },
+    Refused { id: u64, status: u16, message: str },
+    Unreachable { id: u64, reason: str },
+    Elapsed { id: u64 },
+    Copied { id: u64 },
+    Connected,
+    Disconnected,
+    Happened { event: api.Event },
+    Played { news: PlayerNews },
+    /// Of the studio's own player.
+    StudioPlayed { news: PlayerNews },
+    /// A key of the keyboard or the headset for media, or the system's media controls.
+    Media { key: MediaKey },
+    Picked { purpose: PickedFor, files: Vec<engine_api.PickedFile> },
+    /// Files are held over the page, or no longer.
+    FilesOver { are_over: bool },
+    Dropped { files: Vec<engine_api.PickedFile> },
+    Leaving,
+}
+
+@derive(Copy, std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum PlayerNews {
+    Started { request: u64 },
+    Time { request: u64, seconds: f64 },
+    CrossfadeDue { request: u64 },
+    Ended { request: u64 },
+    Failed { request: u64, is_playing: bool, error: PlayError },
+    NothingLoaded,
+    Buffering { is_buffering: bool },
+}
+
+priv fn player_event(news: PlayerNews) -> playback.Event {
+    match news {
+        .Started { request } => .Started { request },
+        .Time { request, seconds } => .Time { request, seconds },
+        .CrossfadeDue { request } => .CrossfadeDue { request },
+        .Ended { request } => .Ended { request },
+        .Failed { request, is_playing, error } => .Failed { request, at: if is_playing { .Playing } else { .Loading }, error: song_error(error) },
+        .NothingLoaded => .NothingLoaded,
+        .Buffering { is_buffering } => .Buffering { is_buffering },
+    }
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+priv enum PickedFor { Songs, Backup }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+priv enum MediaKey { Toggle, Play, Pause, Next, Previous }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "snake_case")
+priv enum PlayError { Unreadable, Damaged, Unsupported, TimedOut }
+
+priv fn song_error(error: PlayError) -> playback.SongError {
+    match error {
+        .Unreadable => .Unreadable,
+        .Damaged => .Damaged,
+        .Unsupported => .Unsupported,
+        .TimedOut => .TimedOut,
+    }
+}
+
+/// From the program to the page.
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum Order {
+    Ask { id: u64, request: engine_api.Request },
+    StartTimer { id: u64, after_ms: u64 },
+    CopyText { id: u64, text: str },
+    /// The answer to this request isn't needed any more.
+    Abandon { id: u64 },
+    PickFiles { purpose: PickedFor },
+    Connect,
+    Player { order: PlayerOrder },
+    StudioPlayer { order: PlayerOrder },
+    ShowMedia { title: str, artist: str, cover_url: str, is_playing: bool },
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum PlayerOrder {
+    Play {
+        request: u64,
+        track_id: str,
+        from: f64,
+        start: f64,
+        end: f64,
+        volume: f64,
+        sound_check_gain: f64,
+        is_crossfade: bool,
+    },
+    Pause,
+    Resume,
+    Seek { seconds: f64 },
+    SetSlice { start: f64, end: f64 },
+    SetCrossfade { seconds: f64 },
+    SetVolume { volume: f64 },
+    SetMasterVolume { volume: f64 },
+    Unload,
+}
+
+priv fn player_order(command: playback.Command) -> PlayerOrder {
+    match command {
+        .Play { request, segment } => .Play {
+            request,
+            track_id: segment.source.clone(),
+            from: segment.from,
+            start: segment.slice.start,
+            end: segment.slice.end,
+            volume: segment.volume,
+            sound_check_gain: segment.sound_check_gain,
+            is_crossfade: segment.transition is .Crossfade,
+        },
+        .Pause => .Pause,
+        .Resume => .Resume,
+        .Seek { seconds } => .Seek { seconds },
+        .SetSlice(slice) => .SetSlice { start: slice.start, end: slice.end },
+        .SetCrossfade { seconds } => .SetCrossfade { seconds },
+        .SetVolume(volume) => .SetVolume { volume },
+        .SetMasterVolume(volume) => .SetMasterVolume { volume },
+        .Unload => .Unload,
+    }
+}

@@ -230,13 +230,16 @@ priv fn logs_text(logs: Logs, utc_offset_minutes: i64) -> str {
             .Some(value) => match value { .Str(plain) => " | details: $plain", _ => " | details: ${value.encode()}" },
             .None => "",
         }
-        lines.push("[${log_time(entry.timestamp, utc_offset_minutes)}] [$level] [$category] ${entry.message}$details")
+        lines.push("[${clock_time(entry.timestamp, utc_offset_minutes)}] [$level] [$category] ${entry.message}$details")
     }
     std.text.join(lines, "\n")
 }
 
-/// `hh:mm:ss.mmm` on the user's clock.
-pub fn log_time(unix_ms: i64, utc_offset_minutes: i64) -> str {
+/// When an entry was made, on the user's clock.
+pub fn State.log_time(s: State, unix_ms: i64) -> str { clock_time(unix_ms, s.utc_offset_minutes) }
+
+/// `hh:mm:ss.mmm`.
+priv fn clock_time(unix_ms: i64, utc_offset_minutes: i64) -> str {
     let day: i64 = 86_400_000
     let of_day = ((unix_ms + utc_offset_minutes * 60_000) % day + day) % day
     let seconds = of_day / 1000

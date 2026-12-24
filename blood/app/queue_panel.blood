@@ -1,0 +1,182 @@
+/// The queue: what plays now and after it.
+namespace app
+
+fn queue_panel(m: Model, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let player = m.client.player
+    let style = v.style(ui.Style { bg: .Some(kit.ink(kit.PANEL)) })
+    let edge = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED)) })
+    let faint = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED, 0.5)) })
+    let count = player.queue().len()
+    v.row("queue", ui.Box { style, w: .Fixed(m.queue_width()), h: .Fixed(m.height) }) { mut v =>
+        v.rect("edge", ui.Box { style: edge, w: .Fixed(1.0), h: .Fill })
+        v.col("inside", ui.Box { w: .Fixed(m.queue_width() - 1.0), h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(26.0), align: .Center, gap: 8.0 }) { mut v =>
+                kit.words(mut v, "name", i18n.queue.title(l), .{ size: .Base, weight: .Bold })
+                kit.badge(mut v, "count", i18n.format_number(l, count), .{ color: kit.ink(0xE6E4D9) })
+                v.space()
+                kit.icon_button(mut v, "close", i18n.queue.close(l), .X, .{ height: 24.0 }, .CloseQueue)
+            }
+            v.spacer("gap", .Fill, .Fixed(8.0))
+            queue_source(m, mut v)
+            v.rect("line", ui.Box { style: faint, h: .Fixed(1.0) })
+            if count == 0 {
+                empty_note(EmptyWords { icon: .Music, name: i18n.queue.empty(l), hint: i18n.queue.empty_hint(l), room: m.queue_width() - 81.0 }, mut v) { _ => () }
+            } else {
+                queue_rows(m, mut v)
+            }
+        }
+    }
+}
+
+fn source_icon(m: Model) -> (icons.Icon, u32) {
+    match m.client.playback_source() {
+        .Playlist(_) => (.Folder, kit.YELLOW),
+        .HomeShelf(_) => (.House, kit.RED),
+        .Page(mode) => match mode {
+            .Mixed => (.Shuffle, kit.BLUE),
+            .SlicesOnly => (.Scissors, kit.YELLOW),
+            .OriginalOnly => (.Disc, kit.GREEN),
+        },
+    }
+}
+
+fn queue_source(m: Model, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let player = m.client.player
+    let is_empty = player.queue().len() == 0
+    let name = m.client.playback_source_name()
+    v.row("source", ui.Box { h: .Fixed(40.0), align: .Center }) { mut v =>
+        kit.words(mut v, "from", i18n.queue.playing_from(l), .{ color: kit.ink(kit.SOFT) })
+        v.spacer("gap", .Fixed(6.0), .Fixed(1.0))
+        let (icon, color) = source_icon(m)
+        let style = v.style(ui.Style { radius: 8.0, hover_bg: .Some(kit.ink(kit.RAISED, 0.5)) })
+        v.row("name", ui.Box { style, w: .Hug, h: .Fixed(24.0), align: .Center, gap: 4.0, pad: ui.Insets { left: 7.0, right: 9.0 } }) { mut v =>
+            v.on_click(.Client(.GoToSource))
+            v.describe(0u8, i18n.queue.go_to_source(l, name))
+            kit.icon(mut v, "icon", icon, 12.0, kit.ink(color))
+            kit.line_within(mut v, "text", name, .{ weight: .Medium, color: kit.ink(kit.RED) }, if player.is_shuffle { 76.0 } else { 100.0 })
+        }
+        v.space()
+        if player.is_shuffle {
+            kit.icon_button(mut v, "restore", i18n.queue.restore_order(l), .RotateCcw, .{ height: 24.0 }, .Client(.Player(.ToggleShuffle)))
+            kit.icon_button(mut v, "again", i18n.queue.reshuffle(l), .Shuffle, .{ height: 24.0, is_on: true, icon_color: .Some(kit.ink(kit.RED)) }, .Client(.Queue(.Reshuffle)))
+        } else {
+            kit.icon_button(mut v, "shuffle", i18n.queue.shuffle_title(l), .Shuffle, .{ height: 24.0, is_disabled: is_empty }, .Client(.Player(.ToggleShuffle)))
+        }
+        queue_toggle(mut v, "repeat", i18n.queue.loop_queue_title(l), .Repeat, player.is_loop_queue, .Client(.Player(.ToggleLoopQueue)))
+        queue_toggle(mut v, "crossfade", i18n.queue.crossfade_title(l), .Blend, player.is_crossfade, .Client(.Player(.ToggleCrossfade)))
+    }
+}
+
+fn queue_toggle(mut v: ui.View<Msg>, key: str, label: str, icon: icons.Icon, is_on: bool, move msg: Msg) {
+    kit.icon_button(mut v, key, label, icon, .{ height: 24.0, is_on, icon_color: if is_on { .Some(kit.ink(0xE6E4D9)) } else { .None } }, msg)
+}
+
+fn queue_list_height(m: Model) -> f32 { m.height - QUEUE_TOP - 16.0 }
+
+fn queue_row_width(m: Model) -> f32 {
+    let has_scrollbar = m.queue.len().to_f32() * QUEUE_ROW_H > queue_list_height(m)
+    m.queue_width() - 33.0 - if has_scrollbar { SCROLLBAR_W } else { 0.0 }
+}
+
+fn queue_rows(m: Model, mut v: ui.View<Msg>) {
+    let at = m.queue.shown()
+    let h = queue_list_height(m)
+    v.row("rows box", ui.Box { h: .Fixed(h) }) { mut v =>
+        v.list("rows", ui.Box { w: .Fixed(queue_row_width(m)), h: .Fixed(h) }, at) { mut v =>
+            for place in at.first..at.end { queue_row(m, place, dragged_row(m, .Queue, place), mut v) }
+        }
+        list_scrollbar(mut v, m.queue, h, m.queue.len().to_f32() * QUEUE_ROW_H) { dy => .ScrollQueue { dy } }
+    }
+    v.on_input() { move ev =>
+        match ev.kind {
+            .Wheel { dy, .. } => .Send(.ScrollQueue { dy }),
+            _ => .Pass,
+        }
+    }
+}
+
+/// The scrollbar of a list in a panel: `whole` is how high the list is, `h` how much of it shows.
+fn list_scrollbar(mut v: ui.View<Msg>, list: ui.VList, h: f32, whole: f32, scroll: |f32| -> Msg) {
+    if whole <= h { return }
+    let thumb_h = std.num.max(h * h / whole, 24.0)
+    let at = ui.engine.points(list.offset())
+    let top = (h - thumb_h) * at / (whole - h)
+    let thumb = v.style(ui.Style { bg: .Some(kit.ink(kit.EDGE)), hover_bg: .Some(kit.ink(kit.FAINT)), inherit_hover: true, radius: 4.0 })
+    v.stack("scrollbar", ui.Box { w: .Fixed(10.0), h: .Fixed(h) }) { mut v =>
+        v.on_drag() { ev =>
+            match ev.kind {
+                .Start | .Move => .Some(scroll(std.num.clamp((ev.y - ev.rect.y - thumb_h * 0.5) / (h - thumb_h), 0.0, 1.0) * (whole - h) - at)),
+                _ => .None,
+            }
+        }
+        v.col("thumb", ui.Box { pad: ui.Insets { left: 1.0, top } }) { mut v => v.rect("bar", ui.Box { style: thumb, w: .Fixed(8.0), h: .Fixed(thumb_h) }) }
+    }
+}
+
+fn queue_row(m: Model, place: u64, index: u64, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let player = m.client.player
+    let item = player.queue().get_view(index) ?? return
+    let is_slice = !text.is_full_track_segment(.Some(item.segment.id.clone()))
+    let song = line_of(item.track, if is_slice { .Some(item.segment.clone()) } else { .None }, l)
+    let is_current = player.index == .Some(index)
+    let is_playing = is_current && player.is_playing()
+    let is_dragged = m.drag is .Some(drag) && drag.list == .Queue && drag.from == index
+    let red = kit.ink(kit.RED, 0.1)
+    let style = v.style(ui.Style {
+        radius: 8.0, bg: if is_current { .Some(red) } else { .None }, hover_bg: .Some(if is_current { red } else { kit.ink(kit.ACTIVE, 0.6) })
+        opacity: if is_dragged { 0.4 } else { 1.0 }, animate: m.drag is .Some(_)
+    })
+    let line = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED)) })
+    v.stack_ix(index, ui.Box { style, w: .Fixed(queue_row_width(m)), h: .Fixed(QUEUE_ROW_H) }) { mut v =>
+        let is_over = v.hover_within(v.last_id())
+        row_drag(mut v, .Queue, index)
+        v.describe(0u8, i18n.track_card.play_title(l, song.title))
+        let is_after_current = player.index is .Some(now) && now + 1 == index
+        if place > 0 && !is_over && !is_current && !is_after_current {
+            v.row("line", ui.Box { pad: ui.Insets.xy(12.0, 0.0) }) { mut v => v.rect("bar", ui.Box { style: line, h: .Fixed(1.0) }) }
+        }
+        v.row("cells", ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            small_cover(mut v, "cover", song.cover_url, 40.0, 4.0, .Some(color_of(item.segment.color)))
+            queue_words(song, is_current, is_playing, queue_row_width(m) - 112.0, mut v)
+            if is_over {
+                v.row("grip", ui.Box { w: .Fixed(18.0), h: .Fixed(24.0), align: .Center, justify: .Center }) { mut v => kit.icon(mut v, "icon", .GripVertical, 14.0, kit.ink(kit.SOFT)) }
+                kit.icon_button(mut v, "remove", i18n.queue.remove(l), .X, .{ height: 24.0 }, .Client(.Queue(.RemoveAt { index })))
+            } else {
+                kit.words(mut v, "length", text.format_duration(song.seconds()), .{ color: kit.ink(kit.SOFT), has_even_digits: true })
+            }
+        }
+    }
+}
+
+priv fn queue_words(song: SongLine, is_current: bool, is_playing: bool, whole_room: f32, mut v: ui.View<Msg>) {
+    v.col("words", ui.Box {}) { mut v =>
+        let span = if song.is_slice() { "[${song.span()}]" } else { "" }
+        let span_type = kit.Type { size: .Xs2, color: kit.ink(kit.SOFT), has_even_digits: true }
+        v.row("title", ui.Box { h: .Fixed(18.0), align: .Center, gap: 6.0 }) { mut v =>
+            let room = whole_room
+            if is_playing {
+                kit.moving_picture(mut v, "playing", kit.EQUALIZER, 12.0, kit.ink(kit.RED))
+                room -= 18.0
+            }
+            if span != "" { room -= span_type.width(span).ceil() + 6.0 }
+            kit.line_within(mut v, "text", song.title, .{ color: kit.ink(if is_current { kit.RED } else { kit.TEXT }) }, room)
+            if span != "" { kit.words(mut v, "span", span, span_type) }
+        }
+        let detail = if song.is_slice() { "${song.track_title} • ${song.artist}" } else { song.artist.clone() }
+        kit.line(mut v, "detail", detail, .{ color: kit.ink(kit.SOFT) })
+    }
+}
+
+/// The queue over the page, where the window is too narrow for both.
+fn queue_sheet(m: Model, mut v: ui.View<Msg>) {
+    let scrim = scrim_style(mut v)
+    v.row("queue sheet", ui.Box { style: scrim, w: .Fixed(m.width), h: .Fixed(m.height), justify: .End }) { mut v =>
+        v.on_click(.CloseQueue)
+        v.key(.Escape, .{}, .Escape)
+        v.stack("panel", ui.Box { w: .Fixed(m.queue_width()), h: .Fill }) { mut v => queue_panel(m, mut v) }
+        v.on_input() { move ev => if ev.kind is .Down { .. } { .Take } else { .Pass } }
+    }
+}

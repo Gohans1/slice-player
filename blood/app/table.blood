@@ -1,0 +1,250 @@
+/// The rows of a page.
+namespace app
+
+/// The widths of a table's columns, 0 for one there is no room for.
+@derive(Copy)
+struct TableColumns { song: f32, artist: f32, third: f32, length: f32, actions: f32 }
+
+const TABLE_GAP: f32 = 16.0
+
+fn is_tracks_page(m: Model) -> bool { m.client.view.playlist is .None && m.client.view.category is .Library(.OriginalOnly) | .Downloading | .Errors }
+
+fn table_columns(m: Model) -> TableColumns {
+    let w = m.content_width()
+    let is_tracks = is_tracks_page(m)
+    let out = TableColumns {
+        song: 0.0, artist: 0.0
+        third: if w < 896.0 { 0.0 } else if is_tracks { 112.0 } else { 168.0 }
+        length: if is_tracks { 100.0 } else { 90.0 }
+        actions: if m.client.view.playlist is .Some(_) { 52.0 } else { 28.0 }
+    }
+    let has_artist = w >= 672.0
+    let gaps: f32 = 3.0 + if has_artist { 1.0 } else { 0.0 } + if out.third > 0.0 { 1.0 } else { 0.0 }
+    let rest = w - 24.0 - 16.0 - out.third - out.length - out.actions - TABLE_GAP * gaps
+    if has_artist {
+        out.song = (rest / 1.6).floor()
+        out.artist = rest - out.song
+    } else {
+        out.song = rest
+    }
+    out
+}
+
+fn table_head(m: Model, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let columns = table_columns(m)
+    let head = kit.Type { size: .Xs2, weight: .Semibold, color: kit.ink(kit.SOFT) }
+    v.row("head", ui.Box { h: .Fixed(32.0), align: .Center, gap: TABLE_GAP, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        let ticked: kit.Ticked = if m.client.is_all_shown_selected() { .Yes } else if m.client.selection.items.len() > 0 { .Some } else { .No }
+        kit.checkbox(mut v, "all", i18n.bulk_actions.select_all(l), ticked, .Client(.Selection(.ToggleShown)))
+        head_cell(mut v, "song", columns.song, first_head(m), head)
+        if columns.artist > 0.0 { head_cell(mut v, "artist", columns.artist, i18n.table.artist(l), head) }
+        if columns.third > 0.0 { head_cell(mut v, "third", columns.third, third_head(m), head) }
+        head_cell(mut v, "length", columns.length, i18n.table.duration(l), head)
+    }
+}
+
+fn first_head(m: Model) -> str {
+    let l = m.client.locale
+    if m.client.view.playlist is .None && m.client.view.category is .Library(.SlicesOnly) { return i18n.table.slices(l) }
+    if is_tracks_page(m) { i18n.table.track(l) } else { i18n.table.track_or_slice(l) }
+}
+
+fn third_head(m: Model) -> str {
+    let l = m.client.locale
+    if m.client.view.playlist is .Some(_) { return i18n.table.r#type(l) }
+    match m.client.view.category {
+        .Library(mode) => match mode {
+            .Mixed => i18n.table.r#type(l),
+            .SlicesOnly => i18n.table.original_track(l),
+            .OriginalOnly => i18n.table.slices(l),
+        },
+        _ => i18n.table.slices(l),
+    }
+}
+
+fn head_cell(mut v: ui.View<Msg>, key: str, w: f32, label: str, type: kit.Type) {
+    v.row(key, ui.Box { w: .Fixed(w) }) { mut v => kit.line(mut v, "text", label, type) }
+}
+
+/// Rows of a playlist in its own order can be dragged to another place.
+fn can_drag_rows(m: Model) -> bool {
+    let view = m.client.view
+    let .Some(open) = view.playlist else { return false }
+    if view.playlist_sort != .Manual || text.trim(view.query) != "" { return false }
+    let at = m.client.playlists.find_index({ playlist => playlist.id == open.id }) ?? return false
+    !m.client.playlists[at].is_mix
+}
+
+fn table_row(m: Model, at: u64, mut v: ui.View<Msg>) {
+    let row = m.client.view.shown[at]
+    let song = song_of(m.client, row) ?? return
+    let id = client.row_id(m.client, row) ?? ""
+    let is_picking = m.client.selection.items.len() > 0
+    let is_picked = m.client.selection.contains(id)
+    let is_ready = song.is_ready()
+    let is_dragged = m.drag is .Some(drag) && drag.list == .Page && drag.from == at
+    let is_open = m.popup is .Row(open) && open == row
+    let hover = kit.ink(kit.ACTIVE, 0.6)
+    let style = v.style(ui.Style {
+        radius: 8.0
+        bg: if is_picked { .Some(kit.ink(kit.RED, 0.15)) } else if is_open { .Some(hover) } else { .None }
+        hover_bg: if is_picked { .Some(kit.ink(kit.RED, 0.15)) } else if is_ready { .Some(hover) } else { .None }
+        opacity: if is_dragged { 0.4 } else if is_ready { 1.0 } else { 0.6 }
+    })
+    let line = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED)) })
+    let is_draggable = can_drag_rows(m)
+    v.stack("row", ui.Box { style, h: .Fixed(ROW_H) }) { mut v =>
+        let is_over = v.hover_within(v.last_id())
+        if is_draggable && !is_picking { row_drag(mut v, .Page, at) } else if is_ready || is_picking { v.on_click(.Client(row_press(m, row))) }
+        v.describe(0u8, song.title)
+        if !is_picked && !is_over { v.row("line", ui.Box { pad: ui.Insets.xy(12.0, 0.0) }) { mut v => v.rect("bar", ui.Box { style: line, h: .Fixed(1.0) }) } }
+        row_cells(m, row, song, RowState { is_over, is_picked, is_picking, is_draggable }, mut v)
+    }
+    // A row where nothing can be clicked is still pointed at
+    if is_picking { picks_to_here(mut v, row) } else { v.on_input() { move _ => .Pass } }
+    v.on_right_click() { at => .Open { popup: .Row { row }, at: pointer(at) } }
+}
+
+/// A press with Shift on what was drawn last picks every row from the one picked before up to `row`.
+fn picks_to_here(mut v: ui.View<Msg>, row: client.Row) {
+    v.on_input() { move ev =>
+        if ev.kind is .Down { button, .. } && button == .Left && ev.mods.shift { .Send(.Client(.Selection(.Toggle { row, to_here: true }))) } else { .Pass }
+    }
+}
+
+/// A row that can be dragged is pressed where it's let go without having moved.
+fn row_drag(mut v: ui.View<Msg>, list: RowList, at: u64) {
+    v.on_drag() { ev =>
+        let is_moved = ev.dy.abs() > 4.0
+        match ev.kind {
+            .Start => .None,
+            .Move => if is_moved { .Some(.Drag { list, from: at, x: ev.x, y: ev.y }) } else { .None },
+            .End => .Some(.Drop { list, from: at, is_moved }),
+            .Cancel => .Some(.CancelDrag),
+        }
+    }
+}
+
+/// The name of the song being dragged, beside the pointer.
+fn drag_preview(m: Model, mut v: ui.View<Msg>) {
+    let .Some(drag) = m.drag else { return }
+    if drag.list != .Page { return }
+    let row = m.client.view.shown.get_cloned(drag.from) ?? return
+    let song = song_of(m.client, row) ?? return
+    let red = kit.ink(kit.RED)
+    let style = v.style(ui.Style {
+        overlay: true, bg: .Some(kit.ink(kit.PANEL, 0.95)), radius: 8.0, border_w: 1.0, border: .Some(kit.ink(kit.RED, 0.7))
+        shadow_blur: 25.0, shadow_dy: 20.0, shadow_alpha: 0.35
+    })
+    let is_grid = m.client.view.is_grid
+    place(mut v, "drag preview", drag.x + 16.0, drag.y + if is_grid { 16.0 } else { -20.0 }) { mut v =>
+        v.row("box", ui.Box { style, w: .Hug, h: .Fixed(if is_grid { 46.0 } else { 36.0 }), align: .Center, gap: 10.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+            kit.icon(mut v, "grip", .GripVertical, 14.0, red)
+            if is_grid { small_cover(mut v, "cover", song.cover_url, 28.0, 4.0, .None) } else { kit.icon(mut v, "music", .Music, 14.0, red) }
+            let type = kit.Type { weight: .Semibold }
+            kit.line_within(mut v, "name", song.title, type, std.num.min(type.width(song.title).ceil(), 200.0))
+            if !is_grid { kit.badge(mut v, "place", "#${drag.from + 1}", kit.Badge { bg: kit.ink(kit.PANEL, 0.0), border: .Some(kit.ink(kit.RAISED)) }) }
+        }
+    }
+}
+
+@derive(Copy)
+struct RowState { is_over: bool, is_picked: bool, is_picking: bool, is_draggable: bool }
+
+fn row_cells(m: Model, row: client.Row, song: SongLine, state: RowState, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let columns = table_columns(m)
+    let is_song = m.client.is_song_row(row)
+    let is_playing = is_song && m.client.player.is_playing()
+    let soft = kit.Type { color: kit.ink(kit.SOFT) }
+    v.row("cells", ui.Box { h: .Fixed(ROW_H), align: .Center, gap: TABLE_GAP, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        v.stack("tick", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0) }) { mut v =>
+            if state.is_over || state.is_picking {
+                kit.checkbox(mut v, "box", i18n.track_card.select_track(l, song.title), if state.is_picked { .Yes } else { .No }, .Client(.Selection(.Toggle { row, to_here: false })))
+                picks_to_here(mut v, row)
+            }
+        }
+        v.row("song", ui.Box { w: .Fixed(columns.song), align: .Center, gap: 12.0 }) { mut v =>
+            row_cover(song, is_playing, state.is_over && song.is_ready() && !state.is_picking, mut v)
+            let room = columns.song - 52.0
+            v.col("words", ui.Box { w: .Fixed(room) }) { mut v =>
+                v.row("title", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+                    let mark_w: f32 = if song.is_slice() { 16.0 } else { 0.0 }
+                    kit.line_within(mut v, "text", song.title, .{ color: kit.ink(if is_playing { kit.RED } else { kit.TEXT }) }, room - mark_w)
+                    if song.is_slice() { kit.icon(mut v, "slice", .Scissors, 12.0, kit.ink(kit.YELLOW)) }
+                }
+                let is_track_shown = columns.third > 0.0 && m.client.view.playlist is .None && m.client.view.category == .Library(.SlicesOnly)
+                if song.is_slice() {
+                    if !is_track_shown { kit.line(mut v, "detail", i18n.table.r#from(l, song.track_title), soft) }
+                } else if columns.artist == 0.0 {
+                    kit.line(mut v, "detail", song.artist, soft)
+                }
+                if song.status == .Error && song.error != "" && is_tracks_page(m) {
+                    kit.line(mut v, "error", song.error, .{ size: .Xs2, color: kit.ink(kit.RED, 0.9) })
+                }
+            }
+        }
+        if columns.artist > 0.0 { v.row("artist", ui.Box { w: .Fixed(columns.artist) }) { mut v => kit.line(mut v, "text", song.artist, soft) } }
+        if columns.third > 0.0 { v.row("third", ui.Box { w: .Fixed(columns.third) }) { mut v => third_cell(m, song, mut v) } }
+        v.row("length", ui.Box { w: .Fixed(columns.length), align: .Center, gap: 6.0 }) { mut v =>
+            if song.end > 0.0 || song.status == .Ready { kit.words(mut v, "text", text.format_duration(song.seconds()), .{ color: kit.ink(kit.SOFT), has_even_digits: true }) }
+            status_badge(l, song.status, mut v)
+        }
+        v.row("actions", ui.Box { w: .Fixed(columns.actions), align: .Center, justify: .End, gap: 4.0 }) { mut v =>
+            if state.is_draggable && state.is_over { v.row("grip", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center }) { mut v => kit.icon(mut v, "icon", .GripVertical, 14.0, kit.ink(kit.SOFT)) } }
+            menu_button(m, mut v, "more", i18n.table.more_actions(l, song.title), .Ellipsis, .{ height: 24.0 }, .Row { row }, .Below)
+        }
+    }
+}
+
+fn status_badge(l: i18n.Locale, status: api.TrackStatus, mut v: ui.View<Msg>) {
+    let quiet = kit.Badge { bg: kit.ink(kit.ACTIVE, 0.3), border: .Some(kit.ink(kit.RAISED)) }
+    match status {
+        .Ready => {}
+        .Downloading => {
+            quiet.is_loading = true
+            kit.badge(mut v, "status", i18n.table.downloading(l), quiet)
+        }
+        .Queued => {
+            quiet.icon = .Some(.Clock)
+            kit.badge(mut v, "status", i18n.table.queued(l), quiet)
+        }
+        .Error => kit.badge(mut v, "status", i18n.table.download_error(l), kit.Badge { bg: kit.ink(kit.RED, 0.2), color: kit.ink(kit.RED), icon: .Some(.CircleAlert) }),
+    }
+}
+
+fn third_cell(m: Model, song: SongLine, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let soft = kit.Type { color: kit.ink(kit.SOFT) }
+    if is_tracks_page(m) {
+        kit.badge(mut v, "slices", i18n.table.slices_count_badge(l, song.slice_count), .{ color: kit.ink(0xE6E4D9) })
+    } else if m.client.view.playlist is .None && m.client.view.category is .Library(.SlicesOnly) {
+        kit.line(mut v, "text", song.track_title, soft)
+    } else if song.is_slice() {
+        let badge = kit.Badge { bg: kit.ink(kit.YELLOW, 0.15), color: kit.ink(kit.YELLOW), icon: .Some(.Scissors) }
+        kit.badge(mut v, "slice", i18n.table.slice_badge(l, text.format_duration(song.start), text.format_duration(song.end)), badge)
+    } else {
+        kit.line(mut v, "text", i18n.table.full_track(l), soft)
+    }
+}
+
+/// The cover says whether the row plays, and what a click on it would do.
+fn row_cover(song: SongLine, is_playing: bool, shows_action: bool, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED)), radius: 8.0, clip_children: true })
+    let shade = v.style(ui.Style { bg: .Some(kit.ink(0x000000, 0.45)) })
+    v.stack("cover", ui.Box { style, w: .Fixed(40.0), h: .Fixed(40.0) }) { mut v =>
+        kit.picture(mut v, "picture", song.cover_url, 40.0, 40.0, .Small)
+        if is_playing || shows_action {
+            v.row("shade", ui.Box { style: shade, w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center }) { mut v =>
+                let white = kit.ink(0xFFFFFF)
+                if !shows_action {
+                    kit.moving_picture(mut v, "icon", kit.EQUALIZER, 12.0, white)
+                } else {
+                    kit.solid_icon(mut v, "icon", if is_playing { .Pause } else { .Play }, 16.0, white)
+                }
+            }
+        }
+        if song.color is .Some(color) { color_bar(mut v, color, 40.0, 40.0, 2.0) }
+    }
+}

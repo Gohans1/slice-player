@@ -1,0 +1,48 @@
+/// The icons of `icons`, drawn on a page.
+namespace kit
+
+/// Draws `icon` in a square `size` points wide.
+pub fn icon<Msg>(mut v: ui.View<Msg>, key: str, which: icons.Icon, size: f32, color: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c => paint_icon(mut c, which, size, ui.canvas.PathStyle { ink: color }) }
+}
+
+/// Draws `icon` with its outline filled, as the play button's.
+pub fn solid_icon<Msg>(mut v: ui.View<Msg>, key: str, which: icons.Icon, size: f32, color: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut c =>
+        paint_icon(mut c, which, size, ui.canvas.PathStyle { ink: color, fill: true })
+        paint_icon(mut c, which, size, ui.canvas.PathStyle { ink: color })
+    }
+}
+
+/// Pictures that move by themselves: the program that shows the page draws them under these names, so
+/// that they don't cost a frame of the whole page.
+pub const SPINNER: str = "spinner"
+/// Three bars going up and down, beside the song playing.
+pub const EQUALIZER: str = "equalizer"
+
+pub fn moving_picture<Msg>(mut v: ui.View<Msg>, key: str, name: str, size: f32, color: ui.Color) {
+    v.icon(key, name, ui.Size { w: size, h: size }, ui.IconSpec { kind: .Symbol, tint: .Color(color) })
+}
+
+priv fn paint_icon(mut c: ui.canvas.Ctx, which: icons.Icon, size: f32, style: ui.canvas.PathStyle) {
+    let k = size.to_f64() / icons.VIEW_BOX
+    let set = ui.canvas.PathStyle { width: (icons.STROKE_WIDTH * k).to_f32(), ..style }
+    let pivot = ui.canvas.Pt.new(size * 0.5, size * 0.5)
+    for n in 0..which.shape_count() {
+        let shape = which.shape(n)
+        c.path(pivot, set) { mut p =>
+            for i in 0..shape.len { add_segment(mut p, shape.segment(i), k) }
+        }
+    }
+}
+
+priv fn add_segment(mut p: ui.canvas.Pen, segment: icons.Segment, k: f64) {
+    match segment {
+        .Move { x, y } => p.move_to(scaled(x, y, k)),
+        .Line { x, y } => p.line_to(scaled(x, y, k)),
+        .Cubic { c1x, c1y, c2x, c2y, x, y } => p.cubic_to(scaled(c1x, c1y, k), scaled(c2x, c2y, k), scaled(x, y, k)),
+        .Close => p.close(),
+    }
+}
+
+priv fn scaled(x: f64, y: f64, k: f64) -> ui.canvas.Pt { ui.canvas.Pt.new((x * k).to_f32(), (y * k).to_f32()) }

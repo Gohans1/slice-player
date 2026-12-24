@@ -1,0 +1,72 @@
+/// Changes that failed, over the page's lower right corner until they are dismissed.
+namespace app
+
+const NOTICE_W: f32 = 384.0
+/// How many are shown at once.
+const MAX_NOTICES: u64 = 3
+const NOTICE_GAP: f32 = 12.0
+/// From the window's lower edge, above the player bar.
+const NOTICES_BOTTOM: f32 = 72.0
+
+fn notice_type() -> kit.Type { .{ size: .Sm, color: kit.ink(kit.SOFT) } }
+
+fn notice_height(l: i18n.Locale, notice: client.Notice) -> f32 { 60.0 + notice_type().height(notice.description(l), 286.0) }
+
+/// The newest lies in front. The others stand behind it, and in a column while one is pointed at.
+fn notices(m: Model, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let all = m.client.notices
+    let shown = std.num.min(all.len(), MAX_NOTICES)
+    if shown == 0 { return }
+    let front_h = notice_height(l, all[all.len() - 1])
+    let id = notices_id()
+    let is_open = v.hover_within(id)
+    let whole = front_h + NOTICE_GAP * (shown - 1).to_f32()
+    if is_open {
+        for i in 1..shown { whole += notice_height(l, all[all.len() - 1 - i]) }
+    }
+    place(mut v, "notices place", m.width - SCROLLBAR_W - 16.0 - NOTICE_W, m.height - NOTICES_BOTTOM - whole) { mut v =>
+        v.stack("notices", ui.Box { w: .Fixed(NOTICE_W), h: .Fixed(whole) }) { mut v =>
+            // From the last one behind to the one in front
+            for back in 0..shown {
+                let depth = shown - 1 - back
+                let notice = all[all.len() - 1 - depth]
+                let h = notice_height(l, notice)
+                if is_open {
+                    let top: f32 = 0.0
+                    for i in depth + 1..shown { top += notice_height(l, all[all.len() - 1 - i]) + NOTICE_GAP }
+                    notice_card(l, notice, 0.0, top, NOTICE_W, h, true, mut v)
+                } else {
+                    let w = NOTICE_W * (1.0 - depth.to_f32() * 0.1)
+                    notice_card(l, notice, (NOTICE_W - w) * 0.5, whole - front_h - NOTICE_GAP * depth.to_f32(), w, front_h, depth == 0, mut v)
+                }
+            }
+        }
+    }
+}
+
+fn notices_id() -> ui.Id { id_at(["window", "notices place", "notices"]) }
+
+/// The button that dismisses the newest one.
+fn newest_notice_id(m: Model) -> ui.Id {
+    let newest = m.client.notices[m.client.notices.len() - 1]
+    notices_id().child(newest.title(m.client.locale)).child("card").child("close")
+}
+
+fn notice_card(l: i18n.Locale, notice: client.Notice, x: f32, y: f32, w: f32, h: f32, is_readable: bool, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style {
+        bg: .Some(kit.ink(kit.PANEL)), radius: 8.0, border_w: 1.0, border: .Some(kit.ink(kit.RAISED)), shadow_blur: 7.5, shadow_dy: 10.0, shadow_alpha: 0.1, animate: true
+    })
+    let title = notice.title(l)
+    v.col(title, ui.Box { w: .Hug, pad: ui.Insets { left: x, top: y } }) { mut v =>
+        v.row("card", ui.Box { style, w: .Fixed(w), h: .Fixed(h), align: .Center, gap: 12.0, pad: ui.Insets.xy(17.0, 0.0) }) { mut v =>
+            if !is_readable { return }
+            kit.icon(mut v, "icon", .OctagonX, 16.0, kit.ink(kit.RED))
+            v.col("words", ui.Box { gap: 4.0 }) { mut v =>
+                kit.line(mut v, "title", title, .{ size: .Sm, weight: .Medium })
+                kit.paragraph(mut v, "text", notice.description(l), notice_type())
+            }
+            kit.icon_button(mut v, "close", i18n.common.close(l), .X, .{ height: 24.0 }, .Client(.DismissNotice(notice.change)))
+        }
+    }
+}

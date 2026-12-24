@@ -1,0 +1,385 @@
+/// Cards and tiles: songs in a grid, playlists, and the shelves of Home.
+namespace app
+
+fn cards(m: Model, first: u64, mut v: ui.View<Msg>) {
+    let columns = m.card_columns()
+    v.row("cards", ui.Box { gap: columns.gap }) { mut v =>
+        let end = std.num.min(first + columns.count, m.client.view.shown.len())
+        for at in first..end { card(m, at, columns.width, mut v) }
+    }
+}
+
+fn card(m: Model, at: u64, w: f32, mut v: ui.View<Msg>) {
+    let row = m.client.view.shown[at]
+    let song = song_of(m.client, row) ?? return
+    let is_dragged = m.drag is .Some(drag) && drag.list == .Page && drag.from == at
+    let style = v.style(ui.Style { opacity: if is_dragged { 0.4 } else { 1.0 } })
+    v.col_ix(at, ui.Box { style, w: .Fixed(w), gap: 8.0 }) { mut v =>
+        let is_over = v.hover_within(v.last_id())
+        v.stack("cover box", ui.Box { w: .Fixed(w), h: .Fixed(w * 9.0 / 16.0) }) { mut v =>
+            card_cover(m, row, song, w, is_over, mut v)
+            if can_drag_rows(m) && (is_over || is_dragged) { card_grip(m, at, w, mut v) }
+            let is_target = m.drag is .Some(drag) && drag.list == .Page && drag.to == at && !is_dragged
+            if is_target || m.client.selection.contains(client.row_id(m.client, row) ?? "") {
+                let ring = v.style(ui.Style { radius: 14.0, border_w: 2.0, border: .Some(kit.ink(kit.RED)) })
+                place(mut v, "ring place", -4.0, -4.0) { mut v => v.rect("ring", ui.Box { style: ring, w: .Fixed(w + 8.0), h: .Fixed(w * 9.0 / 16.0 + 8.0) }) }
+            }
+        }
+        card_words(m, row, song, is_over, mut v)
+    }
+    // Makes the whole card one that can be pointed at, also where nothing can be clicked
+    v.on_input() { move _ => .Pass }
+    v.on_right_click() { at => .Open { popup: .Row { row }, at: pointer(at) } }
+}
+
+fn card_cover(m: Model, row: client.Row, song: SongLine, w: f32, is_over: bool, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let id = client.row_id(m.client, row) ?? ""
+    let is_picking = m.client.selection.items.len() > 0
+    let is_picked = m.client.selection.contains(id)
+    let is_ready = song.is_ready()
+    let is_playing = m.client.is_song_row(row) && m.client.player.is_playing()
+    let h = w * 9.0 / 16.0
+    let style = v.style(ui.Style {
+        bg: .Some(kit.ink(kit.RAISED)), radius: 10.0, clip_children: true
+    })
+    let shade = v.style(ui.Style { bg: .Some(kit.ink(kit.BG, 0.3)) })
+    v.stack("cover", ui.Box { style, w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        if is_ready || is_picking { v.on_click(.Client(row_press(m, row))) }
+        v.describe(0u8, song.title)
+        kit.picture(mut v, "picture", song.cover_url, w, h, .Large)
+        if song.color is .Some(color) { color_bar(mut v, color, w, h, 4.0) }
+        if !is_ready { card_status(m, song, w, h, mut v) }
+        if is_ready && is_over && !is_picking {
+            v.rect("shade", ui.Box { style: shade, w: .Fixed(w), h: .Fixed(h) })
+            place(mut v, "play place", 8.0, h - 44.0) { mut v => round_button_face(mut v, if is_playing { .Pause } else { .Play }, 36.0) }
+        }
+        if is_playing {
+            let badge = kit.Badge { bg: kit.ink(kit.RED), color: kit.ink(kit.PAPER) }
+            let label = i18n.player.now_playing(l)
+            place(mut v, "playing place", w - 24.0 - (kit.Type { size: .Xs3, weight: .Medium }).width(label), h - 28.0) { mut v => kit.badge(mut v, "playing", label, badge) }
+        }
+        if is_over || is_picking {
+            place(mut v, "tick place", 8.0, 8.0) { mut v =>
+                kit.checkbox(mut v, "tick", i18n.track_card.select_track(l, song.title), if is_picked { .Yes } else { .No }, .Client(.Selection(.Toggle { row, to_here: false })))
+                picks_to_here(mut v, row)
+            }
+        }
+    }
+    if is_picking { picks_to_here(mut v, row) }
+}
+
+/// Where a card of a playlist in its own order is dragged by.
+fn card_grip(m: Model, at: u64, w: f32, mut v: ui.View<Msg>) {
+    let plate = v.style(ui.Style { bg: .Some(kit.ink(kit.BG, 0.8)), radius: 6.0 })
+    place(mut v, "grip place", w - 32.0, 8.0) { mut v =>
+        v.row("grip", ui.Box { style: plate, w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center }) { mut v =>
+            v.on_drag() { ev =>
+                match ev.kind {
+                    .Start | .Move => .Some(.Drag { list: .Page, from: at, x: ev.x, y: ev.y }),
+                    .End => .Some(.Drop { list: .Page, from: at, is_moved: true }),
+                    .Cancel => .Some(.CancelDrag),
+                }
+            }
+            v.describe(0u8, i18n.queue.drag_handle_title(m.client.locale))
+            kit.icon(mut v, "icon", .GripVertical, 14.0, kit.ink(kit.TEXT))
+        }
+    }
+}
+
+/// The look of a round play button; what it sits on takes the click.
+fn round_button_face(mut v: ui.View<Msg>, icon: icons.Icon, side: f32) {
+    let face = v.style(ui.Style { bg: .Some(kit.ink(kit.RED)), radius: side * 0.5, shadow_blur: 7.5, shadow_dy: 6.0, shadow_alpha: 0.2 })
+    v.row("face", ui.Box { style: face, w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center }) { mut v => kit.solid_icon(mut v, "icon", icon, 16.0, kit.ink(kit.PAPER)) }
+}
+
+fn card_status(m: Model, song: SongLine, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let veil = v.style(ui.Style { bg: .Some(kit.ink(kit.BG, 0.7)) })
+    v.col("status", ui.Box { style: veil, w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+        let type = kit.Type { weight: .Medium }
+        match song.status {
+            .Queued => {
+                kit.icon(mut v, "icon", .Clock, 20.0, kit.ink(kit.TEXT))
+                kit.words(mut v, "text", i18n.track_card.queued(l), type)
+            }
+            .Downloading => {
+                kit.moving_picture(mut v, "icon", kit.SPINNER, 20.0, kit.ink(kit.TEXT))
+                kit.words(mut v, "text", i18n.track_card.downloading(l), type)
+            }
+            .Error => {
+                kit.icon(mut v, "icon", .CircleAlert, 20.0, kit.ink(kit.RED))
+                kit.words(mut v, "text", i18n.track_card.error(l), .{ weight: .Medium, color: kit.ink(kit.RED) })
+                if is_failed_track(m, song) {
+                    let is_busy = m.client.retry.tracks.contains(song.track_id)
+                    let label = if is_busy { i18n.track_card.retrying(l) } else { i18n.track_card.retry(l) }
+                    kit.button(mut v, "retry", label, .{ look: .Danger, height: 24.0, icon: .Some(.RotateCcw), is_disabled: is_busy }, .Client(.Retry(.Track { id: song.track_id.clone() })))
+                }
+            }
+            .Ready => {}
+        }
+    }
+}
+
+/// Whether a card says why its track failed and offers to try again, which cards in a playlist don't.
+fn is_failed_track(m: Model, song: SongLine) -> bool { song.status == .Error && !song.is_slice() && m.client.view.playlist is .None }
+
+fn card_words(m: Model, row: client.Row, song: SongLine, is_over: bool, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let is_playing = m.client.is_song_row(row) && m.client.player.is_playing()
+    let soft = kit.ink(kit.SOFT)
+    let facts = if song.is_slice() {
+        i18n.table.slice_badge(l, text.format_duration(song.start), text.format_duration(song.end))
+    } else {
+        "${text.format_duration(song.seconds())} · ${i18n.table.slices_count_badge(l, song.slice_count)}"
+    }
+    let is_open = m.popup is .Row(open) && open == row
+    v.row("under", ui.Box { gap: 4.0 }) { mut v =>
+        v.col("words", ui.Box {}) { mut v =>
+            kit.line(mut v, "title", song.title, .{ color: kit.ink(if is_playing { kit.RED } else { kit.TEXT }) })
+            kit.line(mut v, "detail", if song.is_slice() { song.track_title } else { song.artist }, .{ color: soft })
+            if is_failed_track(m, song) {
+                kit.line(mut v, "facts", if song.error == "" { i18n.track_card.unknown_error(l) } else { song.error }, .{ size: .Xs2, color: kit.ink(kit.RED) })
+            } else {
+                kit.line(mut v, "facts", facts, .{ size: .Xs2, color: soft, has_even_digits: true })
+            }
+        }
+        v.row("actions", ui.Box { w: .Fixed(48.0) }) { mut v =>
+            if is_over || is_open {
+                kit.icon_button(mut v, "studio", i18n.table.open_studio(l), .Scissors, .{ height: 24.0, is_disabled: !song.is_ready() }, .OpenStudio { track_id: song.track_id.clone() })
+                menu_button(m, mut v, "more", i18n.table.more_actions(l, song.title), .Ellipsis, .{ height: 24.0 }, .Row { row }, .Below)
+            }
+        }
+    }
+}
+
+/// What a tile stands for.
+@derive(Copy, Eq)
+enum Tile { Playlist { playlist: u64 }, Page { mode: text.PlaybackMode } }
+
+/// A square with a name, and on it, when pointed at, a button to play and one for the rest.
+fn tile(m: Model, what: Tile, side: f32, from_home: bool, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let (name, detail): (str, str) = match what {
+        .Playlist(at) => (m.client.playlists[at].name.clone(), i18n.playlist.item_count(l, playlist_size(m, at))),
+        .Page(mode) => (mode_name(l, mode), i18n.playlist.system_header(l)),
+    }
+    let open: client.Msg = match what {
+        .Playlist(at) => .View(.OpenPlaylist { id: m.client.playlists[at].id.clone() }),
+        .Page(mode) => .View(.Show(.Library { mode })),
+    }
+    let popup: Popup = match what {
+        .Playlist(at) => .Playlist { id: m.client.playlists[at].id.clone() },
+        .Page(mode) => .LibraryPage { mode },
+    }
+    let is_open = match (what, m.popup) {
+        (.Playlist(at), .Playlist(id)) => m.client.playlists[at].id == id,
+        (.Page(mode), .LibraryPage { mode: shown }) => mode == shown,
+        _ => false,
+    }
+    v.col("tile", ui.Box { w: .Fixed(side), gap: 8.0 }) { mut v =>
+        v.stack("cover", ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+            let is_over = v.hover_within(v.last_id())
+            v.on_click(.Client(open))
+            v.describe(0u8, i18n.playlist.open_named(l, name))
+            match what {
+                .Playlist(at) => kit.playlist_cover(mut v, "picture", text.resolve_playlist_cover(m.client.playlists[at]), side, 10.0, .Large),
+                .Page(mode) => page_cover(mode, side, mut v),
+            }
+            if is_over || is_open { tile_buttons(m, what, name, side, from_home, popup, mut v) }
+        }
+        v.col("words", ui.Box {}) { mut v =>
+            kit.line(mut v, "name", name, .{})
+            tile_detail(m, what, detail, mut v)
+        }
+    }
+}
+
+fn playlist_size(m: Model, at: u64) -> u64 { m.client.playlists[at].item_count.to_u64() }
+
+/// How many items it has, after the playlist it belongs to or that it's a mix.
+fn tile_detail(m: Model, what: Tile, detail: str, mut v: ui.View<Msg>) {
+    let soft = kit.Type { color: kit.ink(kit.SOFT) }
+    let .Playlist(at) = what else { return kit.line(mut v, "detail", detail, soft) }
+    let playlist = m.client.playlists[at]
+    let l = m.client.locale
+    let (icon, label, color): (icons.Icon, str, u32) = if playlist.is_mix {
+        (.Combine, i18n.mix_playlist.badge(l), kit.MAGENTA)
+    } else if playlist.parent_id is .Some(id) && m.client.playlists.find_index({ other => other.id == id }) is .Some(parent) {
+        (.FolderTree, m.client.playlists[parent].name.clone(), kit.BLUE)
+    } else {
+        return kit.line(mut v, "detail", detail, soft)
+    }
+    v.row("detail", ui.Box { h: .Fixed(18.0), align: .Center, gap: 4.0 }) { mut v =>
+        kit.icon(mut v, "icon", icon, 12.0, kit.ink(color))
+        kit.line_within(mut v, "of", "${label} ·", .{ color: kit.ink(color) }, 110.0)
+        kit.line(mut v, "count", detail, soft)
+    }
+}
+
+fn page_cover(mode: text.PlaybackMode, side: f32, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED)), radius: 10.0 })
+    v.row("picture", ui.Box { style, w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center }) { mut v =>
+        kit.icon(mut v, "icon", mode_icon(mode), (side * 0.25).round(), kit.ink(kit.RED))
+    }
+}
+
+fn tile_buttons(m: Model, what: Tile, name: str, side: f32, from_home: bool, move popup: Popup, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let play: client.Msg = match what {
+        .Playlist(at) => .Play(.Playlist { id: m.client.playlists[at].id.clone(), choice: .Play, from_home }),
+        .Page(mode) => .Play(.LibraryPage { mode, choice: .Play, from_home }),
+    }
+    let shade = v.style(ui.Style { bg: .Some(kit.ink(0x000000, 0.2)), radius: 10.0 })
+    v.rect("shade", ui.Box { style: shade, w: .Fixed(side), h: .Fixed(side) })
+    let dark = v.style(ui.Style { bg: .Some(kit.ink(kit.PANEL, 0.85)), hover_bg: .Some(kit.ink(kit.RAISED)), radius: 8.0 })
+    place(mut v, "play place", 8.0, side - 40.0) { mut v =>
+        v.row("play", ui.Box { style: dark, w: .Fixed(32.0), h: .Fixed(32.0) }) { mut v =>
+            kit.icon_button(mut v, "button", i18n.playlist.play_named(l, name), .Play, .{ height: 32.0, is_icon_solid: true }, .Client(play))
+        }
+    }
+    place(mut v, "more place", side - 40.0, side - 40.0) { mut v =>
+        v.row("more", ui.Box { style: dark, w: .Fixed(32.0), h: .Fixed(32.0) }) { mut v =>
+            menu_button(m, mut v, "button", i18n.playlist.more_actions(l, name), .Ellipsis, .{ height: 32.0 }, popup, .BelowStart)
+        }
+    }
+}
+
+fn tile_menu(what: Tile, playlists: [api.Playlist]) -> Popup {
+    match what {
+        .Playlist(at) => .Playlist { id: playlists[at].id.clone() },
+        .Page(mode) => .LibraryPage { mode },
+    }
+}
+
+fn playlist_tiles(m: Model, first: u64, mut v: ui.View<Msg>) {
+    let columns = m.playlist_columns()
+    let listed = listed_playlists(m)
+    let l = m.client.locale
+    v.row("tiles", ui.Box { gap: columns.gap }) { mut v =>
+        for i in first..first + columns.count {
+            v.col_ix(i, ui.Box { w: .Fixed(columns.width) }) { mut v =>
+                if i < listed.len() {
+                    let what: Tile = .Playlist { playlist: listed[i] }
+                    tile(m, what, columns.width, false, mut v)
+                    v.on_right_click() { at => .Open { popup: tile_menu(what, m.client.playlists), at: pointer(at) } }
+                } else if i == listed.len() {
+                    let parent_id = m.client.view.playlist_id()
+                    let label = if parent_id is .Some(_) { i18n.playlist.new_sub_playlist(l) } else { i18n.library.new_playlist(l) }
+                    new_tile(mut v, .Plus, label, columns.width, .Client(.Dialog(.CreatePlaylist { parent_id })))
+                } else if i == listed.len() + 1 && new_tiles(m) == 2 {
+                    new_tile(mut v, .Combine, i18n.mix_playlist.new_tile(l), columns.width, .Client(.Dialog(.CreateMix { source_id: .None })))
+                }
+            }
+        }
+    }
+}
+
+fn new_tile(mut v: ui.View<Msg>, icon: icons.Icon, label: str, side: f32, move msg: Msg) {
+    let style = v.style(ui.Style { radius: 10.0, border_w: 1.0, border: .Some(kit.ink(kit.ACTIVE)), hover_bg: .Some(kit.ink(kit.RAISED, 0.5)) })
+    v.col("new", ui.Box { w: .Fixed(side), gap: 8.0 }) { mut v =>
+        v.row("box", ui.Box { style, w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center }) { mut v =>
+            v.on_click(msg)
+            v.describe(0u8, label)
+            kit.icon(mut v, "icon", icon, 32.0, kit.ink(kit.SOFT))
+        }
+        kit.line(mut v, "label", label, .{})
+    }
+}
+
+fn shelf_head(m: Model, shelf: Shelf, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let name = shelf_name(l, shelf)
+    let description = shelf_description(l, shelf)
+    let (count, fits) = shelf_span(m, shelf)
+    let start = shelf_start(m, shelf)
+    v.row("head", ui.Box { h: .Fixed(if description == "" { 26.0 } else { 44.0 }), align: .End, gap: 10.0 }) { mut v =>
+        v.col("words", ui.Box {}) { mut v =>
+            kit.line(mut v, "name", name, .{ size: .Base, weight: .Bold })
+            if description != "" { kit.line(mut v, "description", description, .{ color: kit.ink(kit.SOFT) }) }
+        }
+        if is_song_shelf(shelf) {
+            let which: text.HomeShelf = if shelf == .HeavyRotation { .HeavyRotation } else { .RecentlyAdded }
+            kit.button(mut v, "play", i18n.playlist.play(l), .{ look: .Secondary, height: 24.0, icon: .Some(.Play), is_icon_solid: true }, .Client(.Play(.Shelf { shelf: which, is_shuffle: false })))
+            kit.button(mut v, "shuffle", i18n.playlist.shuffle(l), .{ look: .Secondary, height: 24.0, icon: .Some(.Shuffle) }, .Client(.Play(.Shelf { shelf: which, is_shuffle: true })))
+        }
+        if count > fits {
+            v.row("turn", ui.Box { w: .Hug }) { mut v =>
+                kit.icon_button(mut v, "back", i18n.home.previous_page(l, name), .ChevronLeft, .{ height: 24.0, is_disabled: start == 0 }, .TurnShelf { shelf, is_back: true })
+                kit.icon_button(mut v, "on", i18n.home.next_page(l, name), .ChevronRight, .{ height: 24.0, is_disabled: start + fits >= count }, .TurnShelf { shelf, is_back: false })
+            }
+        }
+    }
+}
+
+/// The columns of a shelf in view, and the edge of the one after them.
+@inline
+fn shelf_line(m: Model, shelf: Shelf, columns: Columns, mut v: ui.View<Msg>, body: |mut ui.View<Msg>, u64| -> ()) {
+    let (count, fits) = shelf_span(m, shelf)
+    let start = shelf_start(m, shelf)
+    let end = std.num.min(start + fits + 1, count)
+    let h = height_of(m, if is_song_shelf(shelf) { .ShelfSongs { shelf } } else { .ShelfTiles { shelf } })
+    let clip = v.style(ui.Style { clip_children: true })
+    v.row("line", ui.Box { style: clip, w: .Fixed(m.content_width() + PAGE_PAD), h: .Fixed(h) }) { mut v =>
+        let whole = (columns.width + columns.gap) * (end - start).to_f32()
+        v.row("all", ui.Box { w: .Fixed(whole), gap: columns.gap }) { mut v => for i in start..end { body(mut v, i) } }
+    }
+}
+
+fn shelf_tiles(m: Model, shelf: Shelf, mut v: ui.View<Msg>) {
+    let shelves = m.client.home_shelves()
+    let columns = m.shelf_columns()
+    shelf_line(m, shelf, columns, mut v) { mut v, i =>
+        let what: Tile = if shelf == .TopPlaylists {
+            .Playlist { playlist: shelves.top_playlists[i] }
+        } else {
+            match shelves.recently_played[i] {
+                .Playlist(playlist) => .Playlist { playlist },
+                .Page(mode) => .Page { mode },
+            }
+        }
+        v.col_ix(i, ui.Box { w: .Fixed(columns.width) }) { mut v =>
+            tile(m, what, columns.width, true, mut v)
+            v.on_right_click() { at => .Open { popup: tile_menu(what, m.client.playlists), at: pointer(at) } }
+        }
+    }
+}
+
+fn shelf_songs(m: Model, shelf: Shelf, mut v: ui.View<Msg>) {
+    let shelves = m.client.home_shelves()
+    let columns = m.song_columns()
+    let count = shelf_len(shelves, shelf)
+    shelf_line(m, shelf, columns, mut v) { mut v, column =>
+        v.col_ix(column, ui.Box { w: .Fixed(columns.width) }) { mut v =>
+            let first = column * SONGS_IN_COLUMN
+            for i in first..std.num.min(first + SONGS_IN_COLUMN, count) {
+                let (track, plays): (u64, u64) = if shelf == .HeavyRotation {
+                    (shelves.heavy_rotation[i].track, shelves.heavy_rotation[i].plays.to_u64())
+                } else {
+                    (shelves.recently_added[i], 0)
+                }
+                shelf_song(m, shelf, i, track, plays, columns.width, mut v)
+            }
+        }
+    }
+}
+
+fn shelf_song(m: Model, shelf: Shelf, i: u64, track: u64, plays: u64, w: f32, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let song = line_of(m.client.library.tracks[track], .None, l)
+    let is_song = m.client.player.song is .Some(now) && now.track.id == song.track_id && text.is_full_track_segment(.Some(now.segment.id.clone()))
+    let is_playing = is_song && m.client.player.is_playing()
+    let which: text.HomeShelf = if shelf == .HeavyRotation { .HeavyRotation } else { .RecentlyAdded }
+    let style = v.style(ui.Style { radius: 8.0, hover_bg: .Some(kit.ink(kit.RAISED)) })
+    v.row_ix(i, ui.Box { style, w: .Fixed(w), h: .Fixed(SHELF_SONG_H), align: .Center, gap: 12.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        let is_over = v.hover_within(v.last_id())
+        v.on_click(.Client(if is_song { .Player(.Toggle) } else { .Play(.ShelfSong { shelf: which, index: i }) }))
+        v.describe(0u8, i18n.track_card.play_title(l, song.title))
+        row_cover(song, is_playing, is_over, mut v)
+        v.col("words", ui.Box {}) { mut v =>
+            kit.line(mut v, "title", song.title, .{ color: kit.ink(if is_playing { kit.RED } else { kit.TEXT }) })
+            kit.line(mut v, "artist", song.artist, .{ size: .Xs2, color: kit.ink(kit.SOFT) })
+        }
+        if plays > 0 { kit.words(mut v, "plays", i18n.home.plays(l, plays), .{ size: .Xs2, color: kit.ink(kit.SOFT), has_even_digits: true }) }
+    }
+}

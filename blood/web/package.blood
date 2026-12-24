@@ -1,0 +1,17 @@
+/// The program for the browser (`namespace web`): `app` behind the exports the page's scripts call.
+/// `web/build.sh` builds it and puts the page together.
+Package {
+    name: "web"
+    caps: []
+    deps: [
+        Dep { name: "api" },
+        Dep { name: "engine_api" },
+        Dep { name: "playback" },
+        Dep { name: "client" },
+        Dep { name: "ui", allow_ffi: true },
+        Dep { name: "ui.web", allow_ffi: true },
+        Dep { name: "kit", allow_ffi: true },
+        Dep { name: "app", allow_ffi: true },
+    ]
+    ffi: Ffi { symbols: ["open_surface", "close_surface", "step_surface", "edit_surface", "read_surface_*", "tell", "orders_len", "read_orders", "pointer_cursor", "is_busy", "does_enter_break_lines", "does_wheel_zoom", "does_show_tip"] }
+}

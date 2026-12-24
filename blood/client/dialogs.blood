@@ -71,7 +71,6 @@ pub enum DialogMsg {
     /// The dialog's button: create, save or delete.
     Submit,
     ShowShortcuts,
-    ShowImport,
     ShowYoutube,
     ShowBackup,
     CreatePlaylist { parent_id: Option<str> },
@@ -101,10 +100,15 @@ priv const MIN_SOURCES: u64 = 2
 
 priv fn update_dialog(mut s: State, mut c: Step, move msg: DialogMsg) {
     match move msg {
-        .Close => if !is_waiting(s.dialog) { s.dialog = .Closed },
+        .Close => if s.youtube.is_asking_to_stop {
+            s.youtube.is_asking_to_stop = false
+        } else if !is_waiting(s.dialog) {
+            s.youtube.error = .None
+            s.uploads.error = .None
+            s.dialog = .Closed
+        },
         .Submit => submit(mut s, mut c),
         .ShowShortcuts => s.dialog = .Shortcuts,
-        .ShowImport => s.dialog = .Import,
         .ShowYoutube => s.dialog = .Youtube,
         .ShowBackup => s.dialog = .Backup,
         .CreatePlaylist(parent_id) => s.dialog = .CreatePlaylist(NewPlaylist { parent_id, then: .Open }),

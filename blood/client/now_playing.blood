@@ -143,3 +143,76 @@ priv fn song_row(s: State) -> Option<u64> {
         }
     }
 }
+
+/// The playlists that hold the song playing, whole or a slice of it.
+pub struct SongPlaylists {
+    priv track_id: str = "",
+    /// Numbers the times they were asked for.
+    priv number: u64 = 0,
+    pub is_loading: bool = false,
+    priv ids: Vec<str> = [],
+}
+
+/// Those there are, in the order of `State.playlists`.
+pub fn State.song_playlists_listed(s: State) -> Vec<api.Playlist> {
+    s.playlists.filter({ playlist => s.song_playlists.ids.contains(playlist.id) })
+}
+
+/// Looks up the playlists of another song that started.
+priv fn follow_song(mut s: State, mut c: Step) {
+    let track_id = if s.player.song is .Some(song) { song.track.id.clone() } else { "" }
+    if track_id == s.song_playlists.track_id { return }
+    s.song_playlists = SongPlaylists { track_id, number: s.song_playlists.number }
+    load_song_playlists(mut s, mut c)
+}
+
+priv fn load_song_playlists(mut s: State, mut c: Step) {
+    let song = std.mem.replace(mut s.song_playlists, SongPlaylists {})
+    song.number += 1
+    song.is_loading = song.track_id != ""
+    if song.is_loading { ask(mut c, .SongPlaylists { number: song.number }, .ListMemberships { track_id: song.track_id.clone(), scope: .Any }) }
+    s.song_playlists = song
+}
+
+priv fn on_song_playlists(mut song: SongPlaylists, number: u64, move outcome: Outcome) {
+    if number != song.number { return }
+    song.is_loading = false
+    song.ids = []
+    if outcome is .Reply(.Memberships { memberships }) {
+        for membership in memberships { song.ids.push(membership.playlist_id.clone()) }
+    }
+}
+
+/// The playlist the shuffle button shuffles instead of the queue: the one it shuffled last, when that holds the song.
+pub fn State.quick_shuffle(s: State) -> Option<str> {
+    if s.player.playlist_id() is .Some(_) { return .None }
+    if s.player.origin is .Some(origin) && origin is .Search { .. } { return .None }
+    let last = s.last_shuffled_playlist ?? return .None
+    if s.song_playlists.ids.contains(last) && find_playlist(s.playlists, last) is .Some(_) { .Some(last.clone()) } else { .None }
+}
+
+/// What the system's media controls say. Without a title there is no song.
+@derive(Eq, Show)
+pub struct MediaCard {
+    pub title: str = "",
+    /// Of a slice, its name.
+    pub artist: str = "",
+    pub cover_url: str = "",
+    pub is_playing: bool = false,
+}
+
+priv fn show_media(mut s: State, mut c: Step) {
+    let card = MediaCard {}
+    if s.player.song is .Some(song) {
+        let is_whole = text.is_full_track_segment(.Some(song.segment.id.clone()))
+        card = MediaCard {
+            title: song.track.title.clone(),
+            artist: if is_whole { text.trim(song.track.artist).clone() } else { song.segment.name.clone() },
+            cover_url: song.track.thumbnail_url.clone(),
+            is_playing: s.player.is_playing(),
+        }
+    }
+    if card == s.media { return }
+    s.media = card.clone()
+    c.effects.push(.ShowMedia(card))
+}

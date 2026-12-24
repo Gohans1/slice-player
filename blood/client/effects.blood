@@ -17,10 +17,18 @@ pub enum Effect {
     /// For the music player, whose events come back as `Msg.Playback`. The source of a `Play` is the id of
     /// its track: the program knows the file or the URL.
     Player(playback.Command),
+    /// The same for a second player, the studio's. Its events come back as `Msg.StudioPlayback`.
+    StudioPlayer(playback.Command),
     /// Answered with `Msg.Elapsed` once. A timer nobody waits for any more is let run out.
     StartTimer { timer: Timer, after_ms: u64 },
     /// Puts text on the clipboard. Answered with `Msg.Copied`, which carries `copied` back, if it worked.
     CopyText { text: str, copied: Copied },
+    /// Stops the work on a request nobody waits for any more, as far as that is possible. Its answer is dropped.
+    Abandon { asked: Asked },
+    /// Lets the user pick files. Answered with `Msg.Picked`, unless they pick none.
+    PickFiles { purpose: FilesFor },
+    /// Tells the system's media controls what plays.
+    ShowMedia(MediaCard),
     /// Scrolls the row at this place of `View.shown` into view.
     ShowRow { row: u64 },
     /// Opens the stream of the engine's events. Answered with `LiveMsg.Connected` or `Disconnected`.
@@ -68,9 +76,22 @@ pub enum Asked {
     Reordered(OrderBefore),
     AddedToPlaylist { playlist_id: str, from: AddedFrom },
     Memberships { menu: u64 },
+    /// Which playlists hold the song playing.
+    SongPlaylists { number: u64 },
     CreatedPlaylist,
     SavedMix { mix_id: Option<str> },
     DeletedPlaylist { gone: Vec<str> },
+    /// `None` for all tracks that failed.
+    Retried { track_id: Option<str> },
+    Imported { kind: ImportKind, run: u64 },
+    ScannedPaths,
+    Exported,
+    Restored,
+    StudioTrack { track_id: str },
+    StudioSlices { track_id: str },
+    CreatedSlice { track_id: str },
+    SavedSlice { status: StudioStatus },
+    DeletedSlice { id: str },
     /// `items_before` are the open playlist's, from before the change was shown there.
     Deleted { deletion: Deletion, from: DeletedFrom, items_before: Vec<api.PlaylistItemWithDetails> },
 }
@@ -86,6 +107,8 @@ pub enum Timer {
     RefreshLibrary { wait: u64 },
     RefreshPlaylists { wait: u64 },
     PollDownloads,
+    SaveSlice { change: u64 },
+    ForgetStudioStatus { number: u64 },
 }
 
 /// One message being handled: when, and the effects so far.

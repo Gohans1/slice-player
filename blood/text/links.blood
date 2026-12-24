@@ -1,0 +1,39 @@
+/// Links to YouTube in what the user pasted: chat messages, lists, addresses without `https://`.
+namespace text
+
+const YOUTUBE_HOSTS: [str; 5] = ["www.youtube.com/", "music.youtube.com/", "m.youtube.com/", "youtube.com/", "youtu.be/"]
+
+/// Each link once, in the order they stand, with `https://` before those that have no scheme.
+pub fn youtube_links(pasted: str) -> Vec<str> {
+    let lower = std.text.ascii_lower_str(pasted)
+    let links: Vec<str> = []
+    let at: u64 = 0
+    while at < pasted.len() {
+        if !pasted.is_char_boundary(at) || (at > 0 && is_word_byte(pasted.byte(at - 1))) { at += 1; continue }
+        let rest = lower[at..lower.len()]
+        let scheme: u64 = if rest.starts_with("https://") { 8 } else if rest.starts_with("http://") { 7 } else { 0 }
+        let host = YOUTUBE_HOSTS.find_index({ host => rest[scheme..rest.len()].starts_with(host) }) ?? {
+            at += 1
+            continue
+        }
+        let path = at + scheme + YOUTUBE_HOSTS[host].len()
+        let end = path
+        while end < pasted.len() && !ends_link(pasted.byte(end)) { end += 1 }
+        if end > path {
+            while is_punctuation(pasted.byte(end - 1)) { end -= 1 }
+            let link = if scheme == 0 { "https://${pasted[at..end]}" } else { pasted[at..end].clone() }
+            if !links.contains(link) { links.push(link) }
+        }
+        at = std.num.max(end, path)
+    }
+    links
+}
+
+priv fn is_word_byte(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' }
+
+priv fn ends_link(b: u8) -> bool { b <= ' ' || b == ',' || b == '"' || b == '\'' || b == ';' || b == ')' }
+
+/// The end of the sentence a link stands in is no part of it.
+priv fn is_punctuation(b: u8) -> bool {
+    b == '.' || b == ',' || b == '!' || b == '?' || b == ':' || b == ';' || b == '>' || b == ']' || b == '"' || b == '\''
+}

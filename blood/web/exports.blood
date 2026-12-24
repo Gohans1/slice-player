@@ -1,0 +1,318 @@
+/// The exports of the program: those `ui.web`'s scripts call, and `tell`, `orders_len`, `read_orders` and
+/// `pointer_cursor`, which the page's own scripts call.
+namespace web
+
+/// What the program waits for from the page, under the number the page answers with.
+priv enum Waiting {
+    Answer(client.Asked),
+    Timer(client.Timer),
+    Copy(client.Copied),
+}
+
+priv struct State {
+    model: app.Model,
+    surface: ui.web.Surface<app.Msg>,
+    waiting: Map<u64, Waiting> = Map.new(),
+    /// Numbers what the page is asked for.
+    asked: u64 = 0,
+    orders: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The Unix time at zero of the page's clock.
+    epoch_ms: f64 = 0.0,
+}
+
+priv fn on(mut model: app.Model, move msg: app.Msg, move cmds: ui.Cmds<app.Msg>) -> ui.Cmds<app.Msg> {
+    app.on(mut model, move msg, mut cmds)
+    cmds
+}
+
+@export("open_surface")
+pub fn open_surface(width: f32, height: f32, reduced: bool) -> u64 {
+    std.hot.box_new<State>(State {
+        model: app.Model.new(width, height)
+        surface: ui.web.Surface.open<app.Msg>(width, height, reduced)
+    })
+}
+
+@export("close_surface")
+pub fn close_surface(handle: u64) -> bool { std.hot.try_box_drop<State>(handle) }
+
+priv fn set_clock(mut s: State, now_ns: u64) {
+    let steady_ms = now_ns.to_f64() / 1000000.0
+    s.model.at = client.Moment { unix_ms: (s.epoch_ms + steady_ms).to_i64(), steady_ms }
+}
+
+@export("step_surface")
+pub fn step_surface(handle: u64, now_ns: u64, kind: u32, mods: u32, a: i32, b: i32, mut header: [u32]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    set_clock(mut s, now_ns)
+    if kind == ui.engine.EV_RESIZE { s.model.resize(a.to_f32() / 16.0, b.to_f32() / 16.0) }
+    let h = s.surface.step_with(mut s.model, kit.Metrics {}, now_ns, kind, mods, a, b, app.draw, on)
+    write_orders(mut s)
+    ui.web.write_header(h, mut header)
+}
+
+/// Hands the program a message of the page, as JSON. False if it can't be read. A step has to follow.
+@export("tell")
+pub fn tell(handle: u64, now_ns: u64, message: [u8]) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    set_clock(mut s, now_ns)
+    let told: Told = std.json.decode(std.text.from_utf8_slice(message) catch { std.Malformed { .. } => return false }) catch { std.json.Bad { .. } => return false }
+    let .Some(msg) = msg_of(mut s, move told) else { return true }
+    ui.dispatch_with(mut s.surface.win, mut s.model, .Client(msg), app.draw, on)
+    write_orders(mut s)
+    true
+}
+
+priv fn msg_of(mut s: State, move told: Told) -> Option<client.Msg> {
+    match move told {
+        .Start { languages, seed, utc_offset_minutes, unix_ms } => {
+            s.epoch_ms = unix_ms.to_f64() - s.model.at.steady_ms
+            s.model.at.unix_ms = unix_ms
+            s.model.start(client.Start { languages, seed, utc_offset_minutes })
+            .Some(.Started)
+        }
+        .Replied { id, reply } => answer(mut s, id, .Reply(reply)),
+        .Refused { id, status, message } => answer(mut s, id, .Refused { status, message }),
+        .Unreachable { id, reason } => answer(mut s, id, .Unreachable { reason }),
+        .Elapsed { id } => if s.waiting.remove(id) is .Some(.Timer(timer)) { .Some(.Elapsed(timer)) } else { .None },
+        .Copied { id } => if s.waiting.remove(id) is .Some(.Copy(copied)) { .Some(.Copied(copied)) } else { .None },
+        .Connected => .Some(.Live(.Connected)),
+        .Disconnected => .Some(.Live(.Disconnected)),
+        .Happened { event } => .Some(.Live(.Event(event))),
+        .Played(news) => .Some(.Playback(player_event(news))),
+        .StudioPlayed(news) => .Some(.StudioPlayback(player_event(news))),
+        .Media { key } => .Some(.Player(match key {
+            .Toggle => .Toggle,
+            .Play => .Resume,
+            .Pause => .Pause,
+            .Next => .Next,
+            .Previous => .Previous,
+        })),
+        .Picked { purpose, files } => .Some(.Picked { purpose: if purpose is .Songs { .Songs } else { .Backup }, files }),
+        .FilesOver(are_over) => .Some(.FilesOver { are_over }),
+        .Dropped(files) => .Some(.Dropped { files }),
+        .Leaving => .Some(.Leaving),
+    }
+}
+
+priv fn answer(mut s: State, id: u64, move outcome: client.Outcome) -> Option<client.Msg> {
+    if s.waiting.remove(id) is .Some(.Answer(asked)) { .Some(.Answered { asked, outcome }) } else { .None }
+}
+
+priv fn number_of(waiting: Map<u64, Waiting>, asked: client.Asked) -> Option<u64> {
+    for id in waiting.keys_view() {
+        if waiting.get_view(id) is .Some(.Answer(waits)) && waits == asked { return .Some(id) }
+    }
+    .None
+}
+
+priv fn wait_for(mut s: State, move what: Waiting) -> u64 {
+    s.asked += 1
+    s.waiting.insert(s.asked, what)
+    s.asked
+}
+
+/// Appends what the program wants of the page to `orders`, one JSON object per line.
+priv fn write_orders(mut s: State) {
+    let effects = std.mem.take(mut s.model.effects)
+    for effect in move effects {
+        let order: Order = match move effect {
+            .Ask { asked, request } => .Ask { id: wait_for(mut s, .Answer(asked)), request },
+            .Player(command) => .Player { order: player_order(command) },
+            .StudioPlayer(command) => .StudioPlayer { order: player_order(command) },
+            .StartTimer { timer, after_ms } => .StartTimer { id: wait_for(mut s, .Timer(timer)), after_ms },
+            .CopyText { text, copied } => .CopyText { id: wait_for(mut s, .Copy(copied)), text },
+            .Abandon(asked) => match number_of(s.waiting, asked) {
+                .Some(id) => {
+                    let _ = s.waiting.remove(id)
+                    .Abandon { id }
+                }
+                .None => continue,
+            },
+            .PickFiles(purpose) => .PickFiles { purpose: if purpose == .Songs { .Songs } else { .Backup } },
+            .Connect => .Connect,
+            .ShowMedia(card) => .ShowMedia { title: card.title.clone(), artist: card.artist.clone(), cover_url: card.cover_url.clone(), is_playing: card.is_playing },
+            // The app scrolls by itself
+            .ShowRow(_) => continue,
+        }
+        s.orders.push_str(std.json.encode(order))
+        s.orders.push_byte('\n')
+    }
+}
+
+@export("orders_len")
+pub fn orders_len(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.orders.len().to_u32()
+}
+
+/// Moves the orders to `out`, which has room for `orders_len`.
+@export("read_orders")
+pub fn read_orders(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = s.orders.len()
+    if len > out.len() { return 0u32 }
+    for i in 0..len { out[i] = s.orders.view_of()[i] }
+    s.orders.clear()
+    len.to_u32()
+}
+
+/// 0 for the usual pointer, else 1 text, 2 grab, 3 grabbing, 4 not allowed, 5 hand, 6 left and right.
+@export("pointer_cursor")
+pub fn pointer_cursor(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    match s.surface.win.cursor() ?? return 0u32 {
+        .Text => 1u32,
+        .Grab => 2u32,
+        .Grabbing => 3u32,
+        .NotAllowed => 4u32,
+        .Pointer => 5u32,
+        .ResizeEW => 6u32,
+        _ => 0u32,
+    }
+}
+
+/// Whether closing the page now would break something off.
+@export("is_busy")
+pub fn is_busy(handle: u64) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.model.client.is_busy()
+}
+
+/// Whether Enter breaks the line in the field typed in, instead of doing what the dialog is for.
+@export("does_enter_break_lines")
+pub fn does_enter_break_lines(handle: u64) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.model.client.dialog is .Import
+}
+
+/// Whether the program itself names what is under the pointer.
+@export("does_show_tip")
+pub fn does_show_tip(handle: u64) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.model.tip is .Some(_)
+}
+
+/// Whether the wheel with Ctrl zooms something of the program's, instead of the page.
+@export("does_wheel_zoom")
+pub fn does_wheel_zoom(handle: u64) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    s.model.client.studio is .Some(_)
+}
+
+@export("edit_surface")
+pub fn edit_surface(
+    handle: u64, id: u64, time_ns: u64, basis: u64, command: u32, anchor: u32, caret: u32, data: [u8],
+) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    set_clock(mut s, time_ns)
+    s.surface.edit_with(mut s.model, id, time_ns, basis, command, anchor, caret, data, app.draw, on)
+}
+
+// Reborrow `out` as `out[0u64..len]` so its scope ends before `defer` restores `s`
+// (all `Surface.copy_*` planes hold plain `Copy` values, never views into `s`).
+@export("read_surface_text")
+pub fn read_surface_text(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_text(mut out[0u64..len])
+}
+
+@export("read_surface_quads")
+pub fn read_surface_quads(handle: u64, mut out: [ui.engine.QuadInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_quads(mut out[0u64..len])
+}
+
+@export("read_surface_tris")
+pub fn read_surface_tris(handle: u64, mut out: [ui.engine.TriInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_tris(mut out[0u64..len])
+}
+
+@export("read_surface_icons")
+pub fn read_surface_icons(handle: u64, mut out: [ui.engine.IconRun]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_icons(mut out[0u64..len])
+}
+
+@export("read_surface_runs")
+pub fn read_surface_runs(handle: u64, mut out: [ui.engine.TextRun]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_runs(mut out[0u64..len])
+}
+
+@export("read_surface_glyphs")
+pub fn read_surface_glyphs(handle: u64, mut out: [ui.engine.GlyphInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_glyphs(mut out[0u64..len])
+}
+
+@export("read_surface_strokes")
+pub fn read_surface_strokes(handle: u64, mut out: [ui.engine.StrokeInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_strokes(mut out[0u64..len])
+}
+
+@export("read_surface_images")
+pub fn read_surface_images(handle: u64, mut out: [ui.engine.ImageInst]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_images(mut out[0u64..len])
+}
+
+@export("read_surface_clips")
+pub fn read_surface_clips(handle: u64, mut out: [ui.engine.ClipRect]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_clips(mut out[0u64..len])
+}
+
+@export("read_surface_controls")
+pub fn read_surface_controls(handle: u64, mut out: [ui.engine.A11yNode]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_controls(mut out[0u64..len])
+}
+
+@export("read_surface_names")
+pub fn read_surface_names(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_names(mut out[0u64..len])
+}
+
+@export("read_surface_surfaces")
+pub fn read_surface_surfaces(handle: u64, mut out: [ui.web.SurfaceWire]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let len = out.len()
+    s.surface.copy_surfaces(mut out[0u64..len])
+}

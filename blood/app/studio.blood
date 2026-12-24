@@ -1,0 +1,582 @@
+/// Slice Studio: the waveform of a track, the slice being cut on it, and the track's slices beside it.
+namespace app
+
+/// What only lives on screen of the studio.
+struct StudioView {
+    /// How far the waveform is zoomed in: points per second, 0 for the whole track.
+    zoom: u64 = 0,
+    /// How far it is scrolled, in points.
+    scroll: f32 = 0.0,
+    hand: Option<Hand> = .None,
+    /// Where a hand holds the playhead, in seconds.
+    seeking: Option<f64> = .None,
+    /// Where the playhead was when the waveform last scrolled along.
+    followed: f64 = 0.0,
+}
+
+/// A hand on the waveform.
+@derive(Copy)
+struct Hand { grip: Grip, is_moved: bool = false }
+
+/// What a hand holds, and the slice's span when it took hold.
+@derive(Copy)
+enum Grip {
+    Playhead,
+    Slice { slice: u64, start: f64, end: f64 },
+    Edge { slice: u64, edge: client.SliceEdge, start: f64, end: f64 },
+}
+
+const STUDIO_W: f32 = 1152.0
+const STUDIO_H: f32 = 640.0
+const SLICES_W: f32 = 272.0
+const STUDIO_GAP: f32 = 24.0
+const WAVE_H: f32 = 128.0
+const RULER_H: f32 = 18.0
+const WAVE_SCROLLBAR_H: f32 = 15.0
+const HANDLE_W: f32 = 10.0
+const BAR_STEP: f32 = 4.0
+const MAX_ZOOM: u64 = 200
+const ZOOM_STEP: u64 = 20
+/// What a click on the zoom's number goes to from the whole track.
+const CLOSE_ZOOM: u64 = 40
+/// A press that moves less is a click.
+const DRAG_FROM: f32 = 3.0
+
+fn Model.studio_width(m: Model) -> f32 { std.num.min(STUDIO_W, m.width - SCROLLBAR_W) }
+fn Model.editor_width(m: Model) -> f32 { m.studio_width() - DIALOG_PAD * 2.0 - STUDIO_GAP - SLICES_W }
+
+/// Where seconds are on the waveform.
+@derive(Copy)
+struct Wave {
+    /// Of the part in view.
+    w: f32,
+    /// Points per second.
+    pace: f64,
+    scroll: f32,
+    seconds: f64,
+}
+
+fn Wave.x(wave: Wave, seconds: f64) -> f32 { (seconds * wave.pace).to_f32() - wave.scroll }
+fn Wave.total(wave: Wave) -> f32 { (wave.seconds * wave.pace).to_f32() }
+fn Wave.at(wave: Wave, x: f32) -> f64 { std.num.clamp((x + wave.scroll).to_f64() / wave.pace, 0.0, wave.seconds) }
+fn Wave.is_zoomed(wave: Wave) -> bool { wave.total() > wave.w + 0.5 }
+fn Wave.scrolled_to(wave: Wave, scroll: f32) -> f32 { std.num.clamp(scroll, 0.0, std.num.max(wave.total() - wave.w, 0.0)) }
+
+fn wave_of(m: Model, studio: client.Studio) -> Wave {
+    let w = m.editor_width() - 16.0
+    let seconds = std.num.max(studio.track.duration, 0.1)
+    Wave { w, pace: std.num.max(m.studio.zoom.to_f64(), w.to_f64() / seconds), scroll: m.studio.scroll, seconds }
+}
+
+/// Keeps the playhead in view: in the middle while it plays.
+fn follow_playhead(mut m: Model) {
+    let .Some(studio) = m.client.studio else { return }
+    let wave = wave_of(m, studio)
+    if m.studio.followed != studio.seconds && m.studio.hand is .None {
+        let x = wave.x(studio.seconds)
+        if studio.is_playing || x < 0.0 || x > wave.w { wave.scroll += x - wave.w * 0.5 }
+    }
+    m.studio.followed = studio.seconds
+    m.studio.scroll = wave.scrolled_to(wave.scroll)
+}
+
+/// Zooms around the playhead, which stays where it is on screen.
+fn zoom_studio(mut m: Model, zoom: u64) {
+    let .Some(studio) = m.client.studio else { return }
+    let before = wave_of(m, studio)
+    m.studio.zoom = std.num.min(zoom, MAX_ZOOM)
+    let after = wave_of(m, studio)
+    m.studio.scroll = after.scrolled_to(before.scroll + after.x(studio.seconds) - before.x(studio.seconds))
+}
+
+fn scroll_studio(mut m: Model, scroll: f32) {
+    let .Some(studio) = m.client.studio else { return }
+    m.studio.scroll = wave_of(m, studio).scrolled_to(scroll)
+}
+
+/// What there is to hold at `x` of the waveform. Only the slice being edited can be moved and trimmed.
+fn grip_at(studio: client.Studio, wave: Wave, x: f32) -> Grip {
+    let slice = studio.selected() ?? return .Playhead
+    let (start, end) = (studio.slices[slice].start_time, studio.slices[slice].end_time)
+    let (left, right) = (wave.x(start), wave.x(end))
+    if x < left || x > right { return .Playhead }
+    if x <= left + HANDLE_W { return .Edge { slice, edge: .Start, start, end } }
+    if x >= right - HANDLE_W { return .Edge { slice, edge: .End, start, end } }
+    .Slice { slice, start, end }
+}
+
+fn drag_waveform(mut m: Model, ev: ui.DragEvent) {
+    let .Some(studio) = m.client.studio else { return }
+    let wave = wave_of(m, studio)
+    let x = ev.x - ev.rect.x
+    if ev.kind == .Start {
+        m.studio.hand = .Some(Hand { grip: grip_at(studio, wave, x) })
+        return
+    }
+    let hand = m.studio.hand ?? return
+    if ev.dx.abs() > DRAG_FROM { hand.is_moved = true }
+    let msg: Option<client.StudioMsg> = if !hand.is_moved { .None } else { pull(studio, wave, hand.grip, (ev.x - ev.start_x).to_f64() / wave.pace) }
+    let seconds = wave.at(x)
+    let picked = studio.slices.find_index({ slice => seconds >= slice.start_time && seconds <= slice.end_time })
+    let picked_id: Option<str> = if picked is .Some(at) { .Some(studio.slices[at].id.clone()) } else { .None }
+    m.studio.hand = .Some(hand)
+    if hand.is_moved && hand.grip is .Playhead { m.studio.seeking = .Some(seconds) }
+    if msg is .Some(change) { tell(mut m, .Studio(change.clone())) }
+    if ev.kind == .Move { return }
+    m.studio.hand = .None
+    m.studio.seeking = .None
+    if ev.kind == .Cancel { return }
+    if !hand.is_moved && picked_id is .Some(id) { tell(mut m, .Studio(.Pick { id: id.clone() })) }
+    if !hand.is_moved || hand.grip is .Playhead { tell(mut m, .Studio(.Seek { seconds })) }
+}
+
+/// The slice held, `by` seconds from where it was taken.
+fn pull(studio: client.Studio, wave: Wave, grip: Grip, by: f64) -> Option<client.StudioMsg> {
+    match grip {
+        .Playhead => .None,
+        .Slice { slice, start, end } => {
+            let id = (studio.slices.get_view(slice) ?? return .None).id.clone()
+            let move_by = std.num.clamp(by, 0.0 - start, std.num.max(wave.seconds - end, 0.0 - start))
+            .Some(.SetSpan { id, start: start + move_by, end: end + move_by })
+        }
+        .Edge { slice, edge, start, end } => {
+            let id = (studio.slices.get_view(slice) ?? return .None).id.clone()
+            if edge == .Start {
+                .Some(.SetSpan { id, start: std.num.clamp(start + by, 0.0, std.num.max(end - client.MIN_SLICE_SECONDS, 0.0)), end })
+            } else {
+                .Some(.SetSpan { id, start, end: std.num.max(std.num.min(end + by, wave.seconds), start + client.MIN_SLICE_SECONDS) })
+            }
+        }
+    }
+}
+
+fn studio_volume(m: Model) -> f64 {
+    let .Some(studio) = m.client.studio else { return 0.0 }
+    if m.client.library.track(studio.track.id) is .Some(track) { track.volume } else { studio.track.volume }
+}
+
+fn set_studio_volume(mut m: Model, volume: f64) {
+    let .Some(studio) = m.client.studio else { return }
+    let track_id = studio.track.id.clone()
+    tell(mut m, .SetTrackVolume { track_id, volume })
+}
+
+fn toggle_studio_mute(mut m: Model) {
+    let volume = studio_volume(m)
+    if volume > 0.0 { m.unmuted = volume }
+    set_studio_volume(mut m, if volume > 0.0 { 0.0 } else { m.unmuted })
+}
+
+fn studio(m: Model, mut v: ui.View<Msg>) {
+    let .Some(studio) = m.client.studio else { return }
+    let l = m.client.locale
+    let w = m.studio_width()
+    let h = std.num.min(STUDIO_H, m.height - 32.0)
+    let scrim = scrim_style(mut v)
+    let box = dialog_style(mut v)
+    v.col("studio", ui.Box { style: scrim, w: .Fixed(m.width), h: .Fixed(m.height), align: .Center, justify: .Center }) { mut v =>
+        v.on_click(.Client(.Studio(.Close)))
+        if m.client.dialog is .Closed { studio_keys(mut v) }
+        v.stack("dialog", ui.Box { style: box, w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+            v.col("content", ui.Box { h: .Fill, gap: 16.0, pad: ui.Insets.all(DIALOG_PAD) }) { mut v =>
+                v.col("head", ui.Box { gap: 4.0, pad: ui.Insets { right: 32.0 } }) { mut v =>
+                    kit.line(mut v, "title", i18n.studio.title(l), .{ size: .Sm, weight: .Medium })
+                    kit.line(mut v, "hint", i18n.studio.hint(l), .{ color: kit.ink(kit.SOFT), is_relaxed: true })
+                }
+                v.stack("body", ui.Box { h: .Fill }) { mut v =>
+                    // Without slices the invitation to make one reaches down beside the foot
+                    let above_foot: f32 = if studio.slices.len() > 0 { 44.0 } else { 0.0 }
+                    v.row("columns", ui.Box { h: .Fill, gap: STUDIO_GAP, pad: ui.Insets { bottom: above_foot } }) { mut v =>
+                        v.scroll("editor", ui.Box { w: .Fixed(m.editor_width()), h: .Fill }) { mut v => editor(m, studio, mut v) }
+                        slice_list(m, studio, mut v)
+                    }
+                    v.col("bottom", ui.Box { h: .Fill, justify: .End }) { mut v => foot(l, studio, mut v) }
+                }
+            }
+            place(mut v, "close place", w - 32.0, 8.0) { mut v => kit.icon_button(mut v, "close", i18n.common.close(l), .X, .{ height: 24.0 }, .Client(.Studio(.Close))) }
+        }
+        v.on_input() { move ev => if ev.kind is .Down { .. } { .Take } else { .Pass } }
+    }
+}
+
+fn studio_keys(mut v: ui.View<Msg>) {
+    v.key(.Escape, .{}, .Escape)
+    v.key(.Space, .{}, .Client(.Studio(.Toggle)))
+    v.key(.Left, .{}, .Client(.Studio(.SeekBy { seconds: -0.1 })))
+    v.key(.Right, .{}, .Client(.Studio(.SeekBy { seconds: 0.1 })))
+    v.key(.Left, SHIFT, .Client(.Studio(.SeekBy { seconds: -1.0 })))
+    v.key(.Right, SHIFT, .Client(.Studio(.SeekBy { seconds: 1.0 })))
+}
+
+fn editor(m: Model, studio: client.Studio, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let track = studio.track
+    let length = text.format_duration(track.duration)
+    v.col("parts", ui.Box { w: .Fixed(m.editor_width()), gap: 16.0 }) { mut v =>
+        v.col("track", ui.Box {}) { mut v =>
+            kit.line(mut v, "title", track.title, .{ size: .Xl2, weight: .Bold })
+            let detail = if track.artist == "" { length } else { "${track.artist} · $length" }
+            kit.line(mut v, "artist", detail, .{ size: .Sm, color: kit.ink(kit.SOFT), has_even_digits: true })
+        }
+        waveform(m, studio, mut v)
+        v.col("transport", ui.Box { gap: 12.0 }) { mut v =>
+            let clock = text.format_time(m.studio.seeking ?? studio.seconds)
+            kit.line(mut v, "clock", clock, .{ size: .Xl4, weight: .Semibold, has_even_digits: true, align: .Center })
+            transport(m, studio, mut v)
+        }
+        if studio.selected() is .Some(at) {
+            slice_editor(m, studio, at, mut v)
+        } else {
+            empty_note(EmptyWords { icon: .Scissors, name: i18n.studio.empty(l), hint: i18n.studio.empty_hint(l) }, mut v) { mut v =>
+                kit.button(mut v, "add", i18n.studio.add_slice(l), .{ look: .Accent, height: 24.0, icon: .Some(.Plus) }, .Client(.Studio(.Add)))
+            }
+        }
+    }
+}
+
+fn waveform(m: Model, studio: client.Studio, mut v: ui.View<Msg>) {
+    let wave = wave_of(m, studio)
+    let is_zoomed = wave.is_zoomed()
+    let h = WAVE_H + RULER_H
+    let w = m.editor_width()
+    let box_h = h + 8.0 + if is_zoomed { WAVE_SCROLLBAR_H } else { 0.0 }
+    let style = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED, 0.4)), radius: 14.0, clip_children: true })
+    let window = v.style(ui.Style { clip_children: true })
+    v.stack("waveform", ui.Box { style, w: .Fixed(w), h: .Fixed(box_h) }) { mut v =>
+        if !studio.is_loaded { return loading_wave(m, w, box_h, mut v) }
+        place(mut v, "wave place", 8.0, 8.0) { mut v =>
+            v.stack("wave", ui.Box { style: window, w: .Fixed(wave.w), h: .Fixed(h) }) { mut v =>
+                v.on_drag() { ev => .Some(.DragWaveform(ev)) }
+                v.describe(0u8, i18n.studio.title(m.client.locale))
+                let playhead = m.studio.seeking ?? studio.seconds
+                bars(studio.peaks, wave, playhead, mut v)
+                ruler(wave, mut v)
+                playhead_line(wave, playhead, mut v)
+                let selected = studio.selected() ?? studio.slices.len()
+                for at in 0..studio.slices.len() { slice_region(studio.slices[at], at, at == selected, wave, mut v) }
+            }
+            v.cursor(.Pointer)
+            v.on_input() { move ev =>
+                match ev.kind {
+                    .Wheel { dx, dy, .. } => if ev.mods.ctrl || ev.mods.cmd || ev.mods.opt {
+                        .Send(.ZoomStudio { is_in: dy < 0.0 })
+                    } else if dx != 0.0 {
+                        .Send(.ScrollStudio { by: dx })
+                    } else {
+                        .Pass
+                    },
+                    _ => .Pass,
+                }
+            }
+        }
+        if is_zoomed { place(mut v, "bar place", 8.0, 8.0 + h) { mut v => wave_scrollbar(wave, mut v) } }
+    }
+}
+
+fn wave_scrollbar(wave: Wave, mut v: ui.View<Msg>) {
+    let track = v.style(ui.Style { bg: .Some(kit.ink(kit.PANEL)) })
+    let thumb = v.style(ui.Style { bg: .Some(kit.ink(kit.EDGE)), hover_bg: .Some(kit.ink(kit.FAINT)), inherit_hover: true, radius: 4.0 })
+    let thumb_w = std.num.max(wave.w * wave.w / wave.total(), 24.0)
+    let travel = wave.w - thumb_w
+    let room = wave.total() - wave.w
+    v.stack("bar", ui.Box { style: track, w: .Fixed(wave.w), h: .Fixed(WAVE_SCROLLBAR_H) }) { mut v =>
+        v.on_drag() { ev =>
+            match ev.kind {
+                .Start | .Move => .Some(.ScrollStudioTo { x: std.num.clamp((ev.x - ev.rect.x - thumb_w * 0.5) / travel, 0.0, 1.0) * room }),
+                _ => .None,
+            }
+        }
+        v.col("thumb", ui.Box { pad: ui.Insets { left: travel * wave.scroll / room, top: 3.0 } }) { mut v => v.rect("knob", ui.Box { style: thumb, w: .Fixed(thumb_w), h: .Fixed(9.0) }) }
+    }
+}
+
+/// The loudness as thin bars, brighter once played.
+fn bars(peaks: Vec<f64>, wave: Wave, playhead: f64, mut v: ui.View<Msg>) {
+    let count = peaks.len()
+    let played = wave.x(playhead)
+    v.canvas_static("bars", ui.Size { w: wave.w, h: WAVE_H }) { mut c =>
+        // Several peaks can share a bar, which shows the loudest; zoomed in, bars stand apart
+        let bars_per_peak = if count == 0 { 0.0 } else { (wave.total() / BAR_STEP).to_f64() / count.to_f64() }
+        let bar: u64 = 0
+        let loudest: f64 = 0.0
+        for i in 0..(count + 1) {
+            let next = (i.to_f64() * bars_per_peak).round().to_u64()
+            if next > bar {
+                let x = bar.to_f32() * BAR_STEP - wave.scroll
+                if x > -2.0 && x < wave.w {
+                    let half = std.num.max((loudest * WAVE_H.to_f64() * 0.5).round().to_f32(), 1.0)
+                    let ink = kit.ink(if x < played { kit.TEXT } else { kit.SOFT })
+                    let middle = WAVE_H * 0.5
+                    c.line(ui.canvas.Pt.new(x + 1.0, middle - half + 1.0), ui.canvas.Pt.new(x + 1.0, middle + half - 0.99), ui.canvas.StrokeStyle { width: 2.0, ink })
+                }
+                bar = next
+                loudest = 0.0
+            }
+            if i < count { loudest = std.num.max(loudest, peaks[i]) }
+        }
+    }
+}
+
+/// Seconds between the ruler's marks, and at which of them the time stands in full and quietly.
+fn ruler_steps(pace: f64) -> (f64, u64, u64) {
+    if pace >= 25.0 { return (1.0, 10, 5) }
+    if pace * 5.0 >= 25.0 { return (5.0, 6, 2) }
+    if pace * 15.0 >= 25.0 { return (15.0, 4, 2) }
+    ((0.5 / pace).ceil() * 60.0, 4, 2)
+}
+
+fn ruler(wave: Wave, mut v: ui.View<Msg>) {
+    let (step, full, quiet) = ruler_steps(wave.pace)
+    let first = ((wave.scroll.to_f64() / wave.pace / step).floor() - 1.0).max(0.0).to_u64()
+    let last = (std.num.min(wave.at(wave.w), wave.seconds) / step).floor().to_u64()
+    for i in first..=last {
+        let seconds = i.to_f64() * step
+        let x = wave.x(seconds)
+        let alpha: f32 = if i % full == 0 { 1.0 } else { 0.25 }
+        let has_time = i % quiet == 0 || i % full == 0
+        let mark = v.style(ui.Style { bg: .Some(kit.ink(kit.SOFT, alpha)) })
+        if x >= 0.0 && x < wave.w {
+            let mark_h: f32 = if has_time { RULER_H } else { RULER_H * 0.5 }
+            v.col_ix(i, ui.Box { pad: ui.Insets { left: x, top: WAVE_H + RULER_H - mark_h } }) { mut v => v.rect("mark", ui.Box { style: mark, w: .Fixed(1.0), h: .Fixed(mark_h) }) }
+            if has_time {
+                v.col_ix(100000 + i, ui.Box { pad: ui.Insets { left: x + 4.0, top: WAVE_H + 3.4 } }) { mut v =>
+                    kit.words(mut v, "time", text.format_duration(seconds), .{ size: .Xs4, color: kit.ink(kit.SOFT, alpha) })
+                }
+            }
+        }
+    }
+}
+
+/// A blue line with a dot at each end.
+fn playhead_line(wave: Wave, seconds: f64, mut v: ui.View<Msg>) {
+    let h = WAVE_H + RULER_H
+    let x = wave.x(seconds) + 1.0
+    if x < -4.0 || x > wave.w + 4.0 { return }
+    v.canvas_static("playhead", ui.Size { w: wave.w, h }) { mut c =>
+        let ink = kit.ink(kit.BLUE)
+        c.line(ui.canvas.Pt.new(x, 1.0), ui.canvas.Pt.new(x, h - 1.0), ui.canvas.StrokeStyle { width: 2.0, ink })
+        c.line(ui.canvas.Pt.new(x, 4.0), ui.canvas.Pt.new(x, 4.01), ui.canvas.StrokeStyle { width: 8.0, ink })
+        c.line(ui.canvas.Pt.new(x, h - 4.01), ui.canvas.Pt.new(x, h - 4.0), ui.canvas.StrokeStyle { width: 8.0, ink })
+    }
+}
+
+/// A slice on the waveform, in its colour. The one being edited has a yellow frame with handles.
+fn slice_region(slice: api.Segment, at: u64, is_selected: bool, wave: Wave, mut v: ui.View<Msg>) {
+    let (left, right) = (wave.x(slice.start_time), wave.x(slice.end_time))
+    let (from, to) = (std.num.max(left, 0.0), std.num.min(right, wave.w))
+    if to <= from { return }
+    let h = WAVE_H + RULER_H
+    let color = color_of(slice.color)
+    let fill = v.style(ui.Style { bg: .Some(color.with_alpha(if is_selected { 0.3 } else { 0.15 })), radius: 2.0, clip_children: true })
+    let line = v.style(ui.Style { bg: .Some(kit.ink(kit.YELLOW)) })
+    v.col_ix(200000 + at, ui.Box { w: .Hug, pad: ui.Insets { left: from } }) { mut v =>
+        v.stack("region", ui.Box { style: fill, w: .Fixed(to - from), h: .Fixed(h) }) { mut v =>
+            // The name starts where the slice does, or at the edge when that is out of view
+            let room = to - std.num.max(left, 0.0) - 28.0
+            if room > 6.0 {
+                v.col("name", ui.Box { pad: ui.Insets { left: 14.0, top: 4.0, right: 14.0 } }) { mut v => kit.line(mut v, "text", slice.name, .{ size: .Label, weight: .Medium }) }
+            }
+            if is_selected {
+                v.rect("top", ui.Box { style: line, h: .Fixed(2.0) })
+                v.col("bottom", ui.Box { pad: ui.Insets { top: h - 2.0 } }) { mut v => v.rect("line", ui.Box { style: line, h: .Fixed(2.0) }) }
+                if left >= 0.0 { trim_handle(mut v, "start", 0.0, h) }
+                if right <= wave.w + 0.5 { trim_handle(mut v, "end", to - from - HANDLE_W, h) }
+            }
+        }
+    }
+    if is_selected { v.cursor(.Grab) }
+}
+
+fn trim_handle(mut v: ui.View<Msg>, key: str, x: f32, h: f32) {
+    let style = v.style(ui.Style { bg: .Some(kit.ink(kit.YELLOW)), radius: 4.0 })
+    let grip = v.style(ui.Style { bg: .Some(kit.ink(kit.BG, 0.6)), radius: 1.0 })
+    v.col(key, ui.Box { w: .Hug, pad: ui.Insets { left: std.num.max(x, 0.0) } }) { mut v =>
+        v.stack("handle", ui.Box { style, w: .Fixed(HANDLE_W), h: .Fixed(h) }) { mut v =>
+            v.col("grip", ui.Box { pad: ui.Insets { left: 4.0, top: h * 0.4 } }) { mut v => v.rect("line", ui.Box { style: grip, w: .Fixed(2.0), h: .Fixed(h * 0.2) }) }
+        }
+        v.cursor(.ResizeEW)
+    }
+}
+
+fn loading_wave(m: Model, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { bg: .Some(kit.ink(kit.BG, 0.8)) })
+    v.col("loading", ui.Box { style: shade, w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+        v.canvas_static("wave", ui.Size { w: 186.0, h: 48.0 }) { mut c =>
+            for i in 0..24 {
+                let half = 24.0 * (0.4 + 0.6 * (i.to_f32() * 0.5).sin())
+                if half > 0.5 {
+                    let x = i.to_f32() * 8.0 + 1.0
+                    c.line(ui.canvas.Pt.new(x, 24.0 - half), ui.canvas.Pt.new(x, 24.0 + half), ui.canvas.StrokeStyle { width: 2.0, ink: kit.ink(kit.RED, 0.4) })
+                }
+            }
+        }
+        kit.words(mut v, "text", i18n.studio.loading_waveform(m.client.locale), .{ color: kit.ink(kit.SOFT) })
+    }
+}
+
+fn transport(m: Model, studio: client.Studio, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let side = (m.editor_width() - 112.0) * 0.5
+    v.row("controls", ui.Box { h: .Fixed(32.0), align: .Center }) { mut v =>
+        v.row("left", ui.Box { w: .Fixed(side) }) { mut v => zoom_buttons(m, studio, mut v) }
+        v.row("middle", ui.Box { w: .Fixed(112.0), gap: 8.0 }) { mut v =>
+            kit.icon_button(mut v, "back", i18n.studio.back15(l), .RotateCcw, .{ height: 32.0 }, .Client(.Studio(.SeekBy { seconds: -15.0 })))
+            let label = if studio.is_playing { i18n.studio.pause(l) } else { i18n.studio.play(l) }
+            kit.icon_button(mut v, "play", label, if studio.is_playing { .Pause } else { .Play }, .{ look: .Accent, height: 32.0, is_icon_solid: true }, .Client(.Studio(.Toggle)))
+            kit.icon_button(mut v, "forward", i18n.studio.forward15(l), .RotateCw, .{ height: 32.0 }, .Client(.Studio(.SeekBy { seconds: 15.0 })))
+        }
+        v.row("right", ui.Box { w: .Fixed(side), align: .Center, justify: .End, gap: 4.0 }) { mut v =>
+            let volume = studio_volume(m)
+            let is_muted = volume <= 0.0
+            let button = kit.Button { height: 24.0, icon_color: if is_muted { .Some(kit.ink(kit.RED)) } else { .None } }
+            kit.icon_button(mut v, "mute", if is_muted { i18n.player.unmute(l) } else { i18n.player.mute(l) }, if is_muted { .VolumeX } else { .Volume2 }, button, .ToggleStudioMute)
+            let label = i18n.studio.track_volume_tooltip(l, (volume * 100.0).round().to_u64())
+            kit.slider(mut v, "volume", kit.Slider { value: volume, width: 96.0, label }, 24.0) { slide => .SetStudioVolume(slide) }
+        }
+    }
+}
+
+fn zoom_buttons(m: Model, studio: client.Studio, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let zoom = m.studio.zoom
+    let label = "${1 + zoom / ZOOM_STEP}x"
+    let type = kit.Type { weight: .Medium, has_even_digits: true }
+    let frame = v.style(ui.Style { radius: 8.0, border_w: 1.0, border: .Some(kit.ink(kit.RAISED)), bg: .Some(kit.ink(kit.ACTIVE, 0.3)), clip_children: true })
+    let line = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED)) })
+    let middle = type.width(label).ceil() + 16.0
+    v.row("zoom", ui.Box { style: frame, w: .Fixed(24.0 + middle + 25.0), h: .Fixed(24.0) }) { mut v =>
+        zoom_button(mut v, "out", i18n.studio.zoom_out(l), 24.0, studio.is_loaded && zoom > 0, .ZoomStudio { is_in: false }) { mut v => kit.icon(mut v, "icon", .ZoomOut, 12.0, kit.ink(kit.TEXT)) }
+        v.rect("line one", ui.Box { style: line, w: .Fixed(1.0), h: .Fill })
+        zoom_button(mut v, "fit", i18n.studio.zoom_fit(l), middle - 1.0, studio.is_loaded, .FitStudio) { mut v => kit.words(mut v, "text", label, type) }
+        v.rect("line two", ui.Box { style: line, w: .Fixed(1.0), h: .Fill })
+        zoom_button(mut v, "in", i18n.studio.zoom_in(l), 24.0, studio.is_loaded && zoom < MAX_ZOOM, .ZoomStudio { is_in: true }) { mut v => kit.icon(mut v, "icon", .ZoomIn, 12.0, kit.ink(kit.TEXT)) }
+    }
+}
+
+@inline
+fn zoom_button(mut v: ui.View<Msg>, key: str, label: str, w: f32, is_on: bool, move msg: Msg, face: |mut ui.View<Msg>| -> ()) {
+    let style = v.style(ui.Style { hover_bg: if is_on { .Some(kit.ink(kit.ACTIVE, 0.5)) } else { .None }, opacity: if is_on { 1.0 } else { 0.5 } })
+    v.row(key, ui.Box { style, w: .Fixed(w), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        if is_on { v.on_click(msg) }
+        v.describe(0u8, label)
+        face(mut v)
+    }
+}
+
+/// The slice being edited: its name, what to do with it, and where it starts and ends.
+fn slice_editor(m: Model, studio: client.Studio, at: u64, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let slice = studio.slices[at]
+    let id = slice.id.clone()
+    let w = m.editor_width()
+    let frame = v.style(ui.Style { radius: 14.0, border_w: 1.0, border: .Some(kit.ink(kit.RAISED)) })
+    let dot = v.style(ui.Style { radius: 6.0, bg: .Some(color_of(slice.color)) })
+    v.col("slice", ui.Box { style: frame, gap: 12.0, pad: ui.Insets.all(13.0) }) { mut v =>
+        v.row("first", ui.Box { h: .Fixed(28.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("what", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.rect("colour", ui.Box { style: dot, w: .Fixed(12.0), h: .Fixed(12.0) })
+                let field = Field { w: std.num.min(320.0, w - 26.0 - 20.0 - 200.0), label: i18n.studio.slice_placeholder(l), value: slice.name.clone() }
+                field_box(m, mut v, "name", field, |move typed| .Client(.Studio(.Rename { id: id.clone(), name: typed }))) { mut _v => }
+            }
+            v.row("actions", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                kit.button(mut v, "play", i18n.studio.play_slice(l), .{ look: .Outline, height: 24.0, icon: .Some(.Play), is_icon_solid: true }, .Client(.Studio(.Preview { id: slice.id.clone() })))
+                menu_button(m, mut v, "add", i18n.add_to_playlist.title(l), .FolderPlus, .{ height: 28.0 }, .StudioSlice { id: slice.id.clone() }, .Above)
+                kit.icon_button(mut v, "delete", i18n.studio.delete(l), .Trash, .{ height: 28.0 }, .Client(.Studio(.Delete { id: slice.id.clone() })))
+            }
+        }
+        v.row("second", ui.Box { align: .Center, gap: 24.0 }) { mut v =>
+            stepper(mut v, "start", i18n.studio.start(l), slice.start_time, i18n.studio.nudge_start_back(l), i18n.studio.nudge_start_forward(l), slice.id, .Start)
+            stepper(mut v, "end", i18n.studio.end(l), slice.end_time, i18n.studio.nudge_end_back(l), i18n.studio.nudge_end_forward(l), slice.id, .End)
+            kit.words(mut v, "length", i18n.studio.length(l, text.format_time(slice.end_time - slice.start_time)), .{ color: kit.ink(kit.SOFT), has_even_digits: true })
+        }
+    }
+}
+
+/// One end of the slice, moved a tenth of a second at a time.
+fn stepper(mut v: ui.View<Msg>, key: str, label: str, seconds: f64, back: str, forward: str, id: str, edge: client.SliceEdge) {
+    let type = kit.Type { weight: .Medium, has_even_digits: true }
+    let clock = text.format_time(seconds)
+    let plate = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED)) })
+    v.row(key, ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+        kit.words(mut v, "label", label, .{ color: kit.ink(kit.SOFT) })
+        v.row("steps", ui.Box { w: .Hug, h: .Fixed(23.0) }) { mut v =>
+            step_button(mut v, "back", back, "−0.1s", true, .Client(.Studio(.Nudge { id: id.clone(), edge, by: -0.1 })))
+            v.row("clock", ui.Box { style: plate, w: .Fixed(type.width(clock).ceil() + 20.0), h: .Fixed(23.0), align: .Center, justify: .Center }) { mut v => kit.words(mut v, "text", clock, type) }
+            step_button(mut v, "forward", forward, "+0.1s", false, .Client(.Studio(.Nudge { id: id.clone(), edge, by: 0.1 })))
+        }
+    }
+}
+
+fn step_button(mut v: ui.View<Msg>, key: str, label: str, text: str, is_first: bool, move msg: Msg) {
+    let radii = if is_first { ui.CornerRadii { tl: 6.0, tr: 0.0, br: 0.0, bl: 6.0 } } else { ui.CornerRadii { tl: 0.0, tr: 8.0, br: 8.0, bl: 0.0 } }
+    let style = v.style(ui.Style { radii: .Some(radii), border_w: 1.0, border: .Some(kit.ink(kit.RAISED)), bg: .Some(kit.ink(kit.ACTIVE, 0.3)), hover_bg: .Some(kit.ink(kit.ACTIVE, 0.5)) })
+    let type = kit.Type { size: .Xs3, weight: .Medium }
+    v.row(key, ui.Box { style, w: .Fixed(type.width(text).ceil() + 16.0), h: .Fixed(20.0), align: .Center, justify: .Center }) { mut v =>
+        v.on_click(msg)
+        v.describe(0u8, label)
+        kit.words(mut v, "text", text, type)
+    }
+}
+
+const SLICE_ROW_H: f32 = 59.0
+
+fn slice_list(m: Model, studio: client.Studio, mut v: ui.View<Msg>) {
+    let l = m.client.locale
+    let line = v.style(ui.Style { bg: .Some(kit.ink(kit.RAISED)) })
+    v.row("slices", ui.Box { w: .Fixed(SLICES_W), h: .Fill }) { mut v =>
+        v.rect("line", ui.Box { style: line, w: .Fixed(1.0), h: .Fill })
+        v.col("list", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets { left: 24.0 } }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(24.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.row("name", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    kit.words(mut v, "text", i18n.studio.slices_header(l), .{ size: .Sm, weight: .Semibold })
+                    kit.badge(mut v, "count", i18n.format_number(l, studio.slices.len()), .{ color: kit.ink(0xE6E4D9) })
+                }
+                kit.button(mut v, "add", i18n.studio.add_slice(l), .{ look: .Accent, height: 24.0, icon: .Some(.Plus) }, .Client(.Studio(.Add)))
+            }
+            kit.paragraph(mut v, "about", i18n.studio.slices_sub(l), .{ color: kit.ink(kit.SOFT) })
+            let selected = studio.selected() ?? studio.slices.len()
+            v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
+                v.col("all", ui.Box { gap: 8.0 }) { mut v =>
+                    for at in 0..studio.slices.len() { slice_row(studio, at, at == selected, mut v) }
+                }
+            }
+        }
+    }
+}
+
+fn slice_row(studio: client.Studio, at: u64, is_selected: bool, mut v: ui.View<Msg>) {
+    let slice = studio.slices[at]
+    let id = slice.id.clone()
+    let style = v.style(ui.Style { radius: 8.0, bg: if is_selected { .Some(kit.ink(kit.RAISED, 0.5)) } else { .None }, hover_bg: .Some(kit.ink(kit.RAISED)) })
+    let dot = v.style(ui.Style { radius: 5.0, bg: .Some(color_of(slice.color)) })
+    let soft = kit.Type { color: kit.ink(kit.SOFT), has_even_digits: true }
+    v.row_ix(at, ui.Box { style, h: .Fixed(SLICE_ROW_H), align: .Center, gap: 10.0, pad: ui.Insets.xy(11.0, 9.0) }) { mut v =>
+        v.on_click(.Client(.Studio(.Pick { id: slice.id.clone() })))
+        v.describe(if is_selected { ui.SELECTED } else { 0u8 }, slice.name)
+        v.col("mark", ui.Box { w: .Hug, h: .Fill, pad: ui.Insets { top: 2.0 } }) { mut v => v.rect("colour", ui.Box { style: dot, w: .Fixed(10.0), h: .Fixed(10.0) }) }
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            kit.line(mut v, "name", slice.name, .{ weight: .Medium })
+            kit.line(mut v, "span", "${text.format_time(slice.start_time)} – ${text.format_time(slice.end_time)}", kit.Type { is_relaxed: true, ..soft })
+        }
+        if studio.is_playing && studio.preview == .Some(slice.id.clone()) {
+            kit.moving_picture(mut v, "playing", kit.EQUALIZER, 14.0, kit.ink(kit.RED))
+        } else {
+            kit.words(mut v, "length", text.format_duration(slice.end_time - slice.start_time), soft)
+        }
+    }
+    v.on_input() { move ev =>
+        if ev.kind is .Down { button, clicks } && button == .Left && clicks == 2 { .Send(.Client(.Studio(.Preview { id }))) } else { .Pass }
+    }
+}
+
+fn foot(l: i18n.Locale, studio: client.Studio, mut v: ui.View<Msg>) {
+    v.row("foot", ui.Box { h: .Fixed(28.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.row("status", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+            if studio.status is .Some(status) {
+                kit.icon(mut v, "icon", .Check, 14.0, kit.ink(kit.GREEN))
+                kit.words(mut v, "text", status.text(l), .{ color: kit.ink(kit.GREEN) })
+            }
+        }
+        kit.button(mut v, "done", i18n.studio.done_button(l), .{ look: .Accent }, .Client(.Studio(.Close)))
+    }
+}

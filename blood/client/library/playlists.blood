@@ -61,6 +61,7 @@ priv fn on_playlists(mut s: State, mut c: Step, number: u64, move outcome: Outco
     if number != s.playlists_load { return }
     if move outcome is .Reply(.Playlists { playlists }) {
         s.playlists = playlists
+        load_song_playlists(mut s, mut c)
         if s.view.playlist is .Some(_) { s.view.outdated = .Rows }
     }
     let reopen = std.mem.replace(mut s.reopen, Reopen {})

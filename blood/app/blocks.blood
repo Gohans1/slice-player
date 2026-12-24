@@ -1,0 +1,289 @@
+/// A page as a column of parts of known heights, so that only those in view are drawn.
+namespace app
+
+@derive(Copy, Eq)
+enum Block {
+    Gap { height: u64 },
+    /// The page's name, how much it lists and what it is.
+    Title,
+    /// Play, Shuffle and the page's menu.
+    PageButtons,
+    RetryAll,
+    /// The cover, name and buttons of the open playlist.
+    PlaylistHead,
+    SubPlaylistsHead,
+    TableHead,
+    /// Of `View.shown`.
+    Row { row: u64 },
+    /// A line of cards, from this place in `View.shown`.
+    Cards { first: u64 },
+    /// A line of playlists, from this place in `listed_playlists`.
+    Playlists { first: u64 },
+    ShelfHead { shelf: Shelf },
+    ShelfTiles { shelf: Shelf },
+    ShelfSongs { shelf: Shelf },
+    Loading,
+    Nothing,
+}
+
+/// The shelves of Home.
+@derive(Copy, Eq)
+pub enum Shelf { RecentlyPlayed, HeavyRotation, TopPlaylists, RecentlyAdded }
+
+fn Shelf.place(shelf: Shelf) -> u64 {
+    match shelf {
+        .RecentlyPlayed => 0,
+        .HeavyRotation => 1,
+        .TopPlaylists => 2,
+        .RecentlyAdded => 3,
+    }
+}
+
+/// Columns of one width that fill a line.
+@derive(Copy)
+struct Columns { count: u64, width: f32, gap: f32 }
+
+fn columns_in(room: f32, min_width: f32, gap: f32) -> Columns {
+    let count = std.num.max(((room + gap) / (min_width + gap)).to_u64(), 1)
+    let n = count.to_f32()
+    Columns { count, width: (room - gap * (n - 1.0)) / n, gap }
+}
+
+fn Model.card_columns(m: Model) -> Columns { columns_in(m.content_width(), 240.0, 20.0) }
+fn Model.playlist_columns(m: Model) -> Columns { columns_in(m.content_width(), 176.0, 16.0) }
+fn Model.shelf_columns(m: Model) -> Columns {
+    let room = m.content_width()
+    columns_of(if room >= 1152.0 { 6 } else if room >= 896.0 { 5 } else if room >= 672.0 { 4 } else { 3 }, room)
+}
+fn Model.song_columns(m: Model) -> Columns {
+    let room = m.content_width()
+    let count: u64 = if room >= 1280.0 { 4 } else if room >= 896.0 { 3 } else if room >= 576.0 { 2 } else { 1 }
+    columns_of(count, room)
+}
+
+/// Shelves page through a whole number of columns.
+fn columns_of(count: u64, room: f32) -> Columns {
+    let n = count.to_f32()
+    Columns { count, width: (room - 20.0 * (n - 1.0)) / n, gap: 20.0 }
+}
+
+const ROW_H: f32 = 54.0
+const SHELF_SONG_H: f32 = 56.0
+const SONGS_IN_COLUMN: u64 = 4
+
+fn Model.cover_side(m: Model) -> f32 { if m.width >= 1024.0 { 270.0 } else { 208.0 } }
+
+fn height_of(m: Model, block: Block) -> f32 {
+    match block {
+        .Gap(height) => height.to_f32(),
+        .Title => 54.0,
+        .PageButtons => 32.0,
+        .RetryAll => 67.0,
+        .PlaylistHead => m.cover_side(),
+        .SubPlaylistsHead => 55.0,
+        .TableHead => 40.0,
+        .Row(_) => ROW_H,
+        .Cards(_) => (m.card_columns().width * 9.0 / 16.0 + 60.0 + 20.0).round(),
+        .Playlists(_) => (m.playlist_columns().width + 44.0 + 24.0).round(),
+        .ShelfHead(shelf) => if shelf_description(m.client.locale, shelf) == "" { 38.0 } else { 56.0 },
+        .ShelfTiles(_) => (m.shelf_columns().width + 44.0).round(),
+        .ShelfSongs(_) => SHELF_SONG_H * SONGS_IN_COLUMN.to_f32(),
+        .Loading => 176.0,
+        .Nothing => 200.0,
+    }
+}
+
+fn holds_row(m: Model, block: Block, row: u64) -> bool {
+    match block {
+        .Row(at) => at == row,
+        .Cards(first) => row >= first && row < first + m.card_columns().count,
+        _ => false,
+    }
+}
+
+/// Under the player bar.
+const PAGE_END: u64 = 92
+
+fn page_name(m: Model) -> str {
+    if m.client.view.playlist_id() is .Some(id) { return id }
+    match m.client.view.category {
+        .Home => "home",
+        .Playlists => "playlists",
+        .Library(mode) => match mode {
+            .Mixed => "mix",
+            .SlicesOnly => "slices",
+            .OriginalOnly => "tracks",
+        },
+        .Downloading => "downloading",
+        .Errors => "errors",
+    }
+}
+
+fn blocks_of(m: Model) -> Vec<Block> {
+    let out: Vec<Block> = [.Gap { height: 24 }]
+    let view = m.client.view
+    if view.playlist_id() is .Some(id) {
+        out.push(.PlaylistHead)
+        if listed_playlists(m).len() > 0 {
+            out.push(.Gap { height: 20 })
+            out.push(.SubPlaylistsHead)
+            push_playlists(m, mut out)
+            out.push(.Gap { height: 0 })
+        } else {
+            out.push(.Gap { height: 24 })
+        }
+        push_rows(m, mut out)
+        out.push(.Gap { height: PAGE_END })
+        return out
+    }
+    out.push(.Title)
+    match view.category {
+        .Home => push_shelves(m, mut out),
+        .Playlists => {
+            out.push(.Gap { height: 24 })
+            push_playlists(m, mut out)
+        }
+        .Library(_) => {
+            out.push(.Gap { height: 16 })
+            out.push(.PageButtons)
+            out.push(.Gap { height: 24 })
+            push_rows(m, mut out)
+        }
+        .Errors => {
+            if view.rows.len() > 0 {
+                out.push(.Gap { height: 24 })
+                out.push(.RetryAll)
+            }
+            out.push(.Gap { height: if view.rows.len() > 0 { 16 } else { 24 } })
+            push_rows(m, mut out)
+        }
+        .Downloading => {
+            out.push(.Gap { height: 24 })
+            push_rows(m, mut out)
+        }
+    }
+    out.push(.Gap { height: PAGE_END })
+    out
+}
+
+fn push_rows(m: Model, mut out: Vec<Block>) {
+    let count = m.client.view.shown.len()
+    if count == 0 {
+        out.push(if m.client.is_loading_tracks && m.client.library.tracks.len() == 0 { .Loading } else { .Nothing })
+        return
+    }
+    if m.client.view.is_grid {
+        push_lines(count, m.card_columns().count, mut out) { first => .Cards { first } }
+        return
+    }
+    out.push(.TableHead)
+    for place in 0..count { out.push(.Row { row: dragged_row(m, .Page, place) }) }
+}
+
+/// Which row stands at `place` while one is being dragged: the others make room for it.
+fn dragged_row(m: Model, list: RowList, place: u64) -> u64 {
+    let .Some(drag) = m.drag else { return place }
+    if drag.list != list { return place }
+    if place == drag.to { return drag.from }
+    if drag.from < drag.to && place >= drag.from && place < drag.to { return place + 1 }
+    if drag.from > drag.to && place > drag.to && place <= drag.from { return place - 1 }
+    place
+}
+
+fn push_lines(count: u64, in_line: u64, mut out: Vec<Block>, block: u64 -> Block) {
+    let first: u64 = 0
+    while first < count {
+        out.push(block(first))
+        first += in_line
+    }
+}
+
+/// The New Playlist tile stands after the playlists, and the New Mix tile after that.
+fn push_playlists(m: Model, mut out: Vec<Block>) {
+    push_lines(listed_playlists(m).len() + new_tiles(m), m.playlist_columns().count, mut out) { first => .Playlists { first } }
+}
+
+fn new_tiles(m: Model) -> u64 {
+    if m.client.view.playlist is .None && text.can_start_mix(m.client.playlists) { 2 } else { 1 }
+}
+
+/// The playlists the page shows as tiles, by their place in `State.playlists`: all of them that match the
+/// search or, in a playlist, those below it.
+fn listed_playlists(m: Model) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let playlists = m.client.playlists
+    if m.client.view.playlist_id() is .Some(id) {
+        for at in 0..playlists.len() { if playlists[at].parent_id == .Some(id.clone()) { out.push(at) } }
+        return out
+    }
+    let wanted = text.normalize_vi(text.trim(m.client.view.query))
+    for item in text.get_hierarchical_playlists(playlists, .{}) {
+        if wanted == "" || text.normalize_vi(playlists[item.playlist].name).contains(wanted) { out.push(item.playlist) }
+    }
+    out
+}
+
+const SHELVES: [Shelf; 4] = [.RecentlyPlayed, .HeavyRotation, .TopPlaylists, .RecentlyAdded]
+
+fn shelf_len(shelves: text.HomeShelves, shelf: Shelf) -> u64 {
+    match shelf {
+        .RecentlyPlayed => shelves.recently_played.len(),
+        .HeavyRotation => shelves.heavy_rotation.len(),
+        .TopPlaylists => shelves.top_playlists.len(),
+        .RecentlyAdded => shelves.recently_added.len(),
+    }
+}
+
+fn is_song_shelf(shelf: Shelf) -> bool { shelf is .HeavyRotation | .RecentlyAdded }
+
+fn push_shelves(m: Model, mut out: Vec<Block>) {
+    let shelves = m.client.home_shelves()
+    let is_first = true
+    for shelf in SHELVES {
+        if shelf_len(shelves, shelf) > 0 {
+            out.push(.Gap { height: if is_first { 24 } else { 36 } })
+            is_first = false
+            out.push(.ShelfHead { shelf })
+            out.push(if is_song_shelf(shelf) { .ShelfSongs { shelf } } else { .ShelfTiles { shelf } })
+        }
+    }
+    if is_first {
+        out.push(.Gap { height: 24 })
+        out.push(if m.client.home.summary is .None && !m.client.home.has_failed { .Loading } else { .Nothing })
+    }
+}
+
+/// How many of a shelf's columns there are, and how many fit.
+fn shelf_span(m: Model, shelf: Shelf) -> (u64, u64) {
+    let count = shelf_len(m.client.home_shelves(), shelf)
+    if is_song_shelf(shelf) { ((count + SONGS_IN_COLUMN - 1) / SONGS_IN_COLUMN, m.song_columns().count) } else { (count, m.shelf_columns().count) }
+}
+
+/// The last page shows as many as fit, like the end of a scrolled line.
+fn shelf_start(m: Model, shelf: Shelf) -> u64 {
+    let (count, fits) = shelf_span(m, shelf)
+    std.num.min(m.shelf_starts[shelf.place()], count.saturating_sub(fits))
+}
+
+fn turn_shelf(mut m: Model, shelf: Shelf, is_back: bool) {
+    let (count, fits) = shelf_span(m, shelf)
+    let start = shelf_start(m, shelf)
+    m.shelf_starts[shelf.place()] = if is_back { start.saturating_sub(fits) } else { std.num.min(start + fits, count.saturating_sub(fits)) }
+}
+
+fn shelf_name(l: i18n.Locale, shelf: Shelf) -> str {
+    match shelf {
+        .RecentlyPlayed => i18n.home.recently_played(l),
+        .HeavyRotation => i18n.home.heavy_rotation(l),
+        .TopPlaylists => i18n.home.top_playlists(l),
+        .RecentlyAdded => i18n.home.recently_added(l),
+    }
+}
+
+fn shelf_description(l: i18n.Locale, shelf: Shelf) -> str {
+    match shelf {
+        .HeavyRotation => i18n.home.heavy_rotation_desc(l),
+        .TopPlaylists => i18n.home.top_playlists_desc(l),
+        _ => "",
+    }
+}
