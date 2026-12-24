@@ -21,8 +21,7 @@ fn card(m: Model, at: u64, w: f32, mut v: ui.View<Msg>) {
             if can_drag_rows(m) && (is_over || is_dragged) { card_grip(m, at, w, mut v) }
             let is_target = m.drag is .Some(drag) && drag.list == .Page && drag.to == at && !is_dragged
             if is_target || m.client.selection.contains(client.row_id(m.client, row) ?? "") {
-                let ring = v.style(ui.Style { radius: 14.0, border_w: 2.0, border: .Some(kit.ink(kit.RED)) })
-                place(mut v, "ring place", -4.0, -4.0) { mut v => v.rect("ring", ui.Box { style: ring, w: .Fixed(w + 8.0), h: .Fixed(w * 9.0 / 16.0 + 8.0) }) }
+                cover_ring(w, w * 9.0 / 16.0, mut v)
             }
         }
         card_words(m, row, song, is_over, mut v)
@@ -30,6 +29,28 @@ fn card(m: Model, at: u64, w: f32, mut v: ui.View<Msg>) {
     // Makes the whole card one that can be pointed at, also where nothing can be clicked
     v.on_input() { move _ => .Pass }
     v.on_right_click() { at => .Open { popup: .Row { row }, at: pointer(at) } }
+}
+
+/// Around the cover, a gap away from it. A box can't stand outside its parent, but a drawing can reach there.
+fn cover_ring(w: f32, h: f32, mut v: ui.View<Msg>) {
+    let out: f32 = 3.0
+    let round: f32 = 13.0
+    // How far a cubic's handles stay from the corner to follow a quarter of a circle
+    let slack: f32 = round * 0.4477
+    let (left, top, right, bottom): (f32, f32, f32, f32) = (-out, -out, w + out, h + out)
+    v.canvas_static("ring", ui.Size { w, h }) { mut c =>
+        c.path(ui.canvas.Pt.new(w * 0.5, h * 0.5), ui.canvas.PathStyle { ink: kit.ink(kit.RED), width: 2.0 }) { mut p =>
+            p.move_to(ui.canvas.Pt.new(left + round, top))
+            p.line_to(ui.canvas.Pt.new(right - round, top))
+            p.cubic_to(ui.canvas.Pt.new(right - slack, top), ui.canvas.Pt.new(right, top + slack), ui.canvas.Pt.new(right, top + round))
+            p.line_to(ui.canvas.Pt.new(right, bottom - round))
+            p.cubic_to(ui.canvas.Pt.new(right, bottom - slack), ui.canvas.Pt.new(right - slack, bottom), ui.canvas.Pt.new(right - round, bottom))
+            p.line_to(ui.canvas.Pt.new(left + round, bottom))
+            p.cubic_to(ui.canvas.Pt.new(left + slack, bottom), ui.canvas.Pt.new(left, bottom - slack), ui.canvas.Pt.new(left, bottom - round))
+            p.line_to(ui.canvas.Pt.new(left, top + round))
+            p.cubic_to(ui.canvas.Pt.new(left, top + slack), ui.canvas.Pt.new(left + slack, top), ui.canvas.Pt.new(left + round, top))
+        }
+    }
 }
 
 fn card_cover(m: Model, row: client.Row, song: SongLine, w: f32, is_over: bool, mut v: ui.View<Msg>) {

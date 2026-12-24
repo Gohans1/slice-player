@@ -32,6 +32,10 @@ pub enum Command {
     /// Starts a segment. The caller numbers its requests, and events name the one they are about, so
     /// late news of a song that was replaced is told apart.
     Play { request: u64, segment: Segment }
+    /// Which song is likely played next, and from where. A player that loads over a network loads it
+    /// ahead: a browser slows a hidden page down as soon as it falls silent, so a load that starts
+    /// between two songs can take many seconds.
+    Prepare { source: str, from: f64 }
     Pause
     /// Goes on after a pause; [[Event.NothingLoaded]] answers when there is nothing to go on with.
     Resume

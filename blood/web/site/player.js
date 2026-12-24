@@ -10,6 +10,8 @@ const END = 0.06
 const LOAD_TIMEOUT_MS = 15000
 const SEEK_TIMEOUT_MS = 1500
 
+const streamOf = trackId => `/api/tracks/${encodeURIComponent(trackId)}/stream`
+
 const wait = ms => new Promise(done => setTimeout(done, ms))
 const safeVolume = volume => Number.isFinite(volume) ? Math.min(Math.max(volume, 0), 1) : 0.5
 const curved = volume => safeVolume(volume) ** 2
@@ -52,6 +54,8 @@ export class Player {
     this.decks = []
     this.song = null
     this.fading = null
+    // The next song, until a deck is free to load it
+    this.upcoming = null
     this.crossfade = 0
     this.master = 0.5
     this.ticker = new Worker('ticker.js')
@@ -77,8 +81,15 @@ export class Player {
     const fade = this.context.createGain(), level = this.context.createGain()
     fade.gain.value = SILENT
     this.context.createMediaElementSource(audio).connect(fade).connect(level).connect(this.masterGain)
-    const deck = { audio, fade, level, url: '' }
+    const deck = { audio, fade, level, url: '', from: 0, isRetried: false }
     const isCurrent = () => this.song?.deck === deck
+    // A download that stands still is started over once: a hidden page can wait for it until it's looked at again
+    audio.addEventListener('stalled', () => {
+      if (!deck.url || deck.isRetried || audio.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) return
+      if (isCurrent() && this.song.phase !== 'loading') return
+      this.setSource(deck, deck.url, deck.from)
+      deck.isRetried = true
+    })
     audio.addEventListener('waiting', () => { if (isCurrent() && this.song.phase === 'playing') this.tell({ type: 'buffering', is_buffering: true }) })
     audio.addEventListener('playing', () => { if (isCurrent()) this.tell({ type: 'buffering', is_buffering: false }) })
     audio.addEventListener('ended', () => { if (isCurrent() && this.song.phase === 'playing') this.finish() })
@@ -92,6 +103,10 @@ export class Player {
   carryOut(order) {
     switch (order.type) {
       case 'play': return void this.play(order)
+      case 'prepare': {
+        this.upcoming = { url: streamOf(order.track_id), from: order.from }
+        return this.prepare()
+      }
       case 'pause': return this.pause()
       case 'resume': return void this.resume()
       case 'seek': return void this.seek(order.seconds)
@@ -140,19 +155,50 @@ export class Player {
 
   crossfadeOf(song) { return Math.min(this.crossfade, (song.end - song.start) / 2) }
 
+  // Loads the next song into the deck that is free, once the song crossing out has left it.
+  prepare() {
+    if (!this.upcoming || !this.song || this.fading) return
+    const { url, from } = this.upcoming
+    this.upcoming = null
+    const deck = this.decks.find(other => other !== this.song.deck)
+    deck.audio.pause()
+    if (deck.url !== url || deck.audio.error) this.setSource(deck, url, from)
+    else deck.audio.currentTime = from
+  }
+
+  setSource(deck, url, from) {
+    Object.assign(deck, { url, from, isRetried: false })
+    deck.audio.src = url
+    deck.audio.currentTime = from
+  }
+
+  // Resolves with what went wrong, or null once the deck can play.
+  async load(deck, url, from) {
+    const { audio } = deck
+    if (deck.url !== url || audio.error) this.setSource(deck, url, from)
+    if (audio.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) return null
+    const news = await eventOf(audio, ['canplay', 'error'], LOAD_TIMEOUT_MS)
+    return news === 'canplay' ? null : news ? reasonOf(audio) : 'timed_out'
+  }
+
   async play({ request, track_id, from, start, end, volume, sound_check_gain, is_crossfade }) {
     this.open()
     void this.context.resume()
     const before = this.song
     const crossing = is_crossfade && before?.phase === 'playing' ? this.crossfadeOf(before) : 0
-    const url = `/api/tracks/${encodeURIComponent(track_id)}/stream`
+    const url = streamOf(track_id)
+    this.upcoming = null
     this.endFading(CUT)
     let deck = before?.deck ?? this.decks[0]
+    const other = this.decks.find(one => one !== deck)
     if (crossing > 0) {
       const left = Math.max(before.end - deck.audio.currentTime, 0.05)
       this.fadeAlong(deck, false, left)
       this.fading = { deck, timer: setTimeout(() => this.endFading(0), left * 1000 + 20) }
-      deck = this.decks.find(other => other !== deck)
+      deck = other
+    } else if (other.url === url && !other.audio.error) {
+      this.silence(deck, CUT)
+      deck = other
     }
     const song = { request, deck, start, end, volume, soundCheck: sound_check_gain, phase: 'loading', isPaused: false, isHeard: false, isCrossfadeAsked: false, isFadingOut: false, saidAt: 0 }
     this.song = song
@@ -163,13 +209,9 @@ export class Player {
       if (this.song !== song) return
     }
     audio.pause()
-    if (deck.url !== url || audio.error) {
-      deck.url = url
-      audio.src = url
-      const loaded = await eventOf(audio, ['canplay', 'error'], LOAD_TIMEOUT_MS)
-      if (this.song !== song) return
-      if (loaded !== 'canplay') return this.fail(loaded ? reasonOf(audio) : 'timed_out')
-    }
+    const error = await this.load(deck, url, from)
+    if (this.song !== song) return
+    if (error) return this.fail(error)
     await this.moveTo(song, from)
     if (this.song !== song) return
     this.setLevel(song)
@@ -299,20 +341,31 @@ export class Player {
     const { deck, timer } = this.fading
     this.fading = null
     clearTimeout(timer)
-    if (!seconds) return deck.audio.pause()
+    if (seconds) return this.silence(deck, seconds)
+    deck.audio.pause()
+    this.prepare()
+  }
+
+  // Cuts off a deck whose song is over or was replaced.
+  silence(deck, seconds) {
     this.fadeTo(deck, SILENT, seconds)
-    setTimeout(() => { if (this.song?.deck !== deck && this.fading?.deck !== deck) deck.audio.pause() }, seconds * 1000 + 5)
+    setTimeout(() => {
+      if (this.song?.deck === deck || this.fading?.deck === deck) return
+      deck.audio.pause()
+      this.prepare()
+    }, seconds * 1000 + 5)
   }
 
   unload() {
     this.endFading(0)
     this.ticker.postMessage(false)
-    if (!this.song) return
-    const { deck } = this.song
     this.song = null
-    deck.url = ''
-    deck.audio.pause()
-    deck.audio.removeAttribute('src')
-    deck.audio.load()
+    this.upcoming = null
+    for (const deck of this.decks) {
+      deck.url = ''
+      deck.audio.pause()
+      deck.audio.removeAttribute('src')
+      deck.audio.load()
+    }
   }
 }

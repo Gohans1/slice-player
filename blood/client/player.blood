@@ -45,6 +45,10 @@ priv struct Listening {
     play: api.PlayRecord,
 }
 
+/// Where the next song starts.
+@derive(Eq)
+priv struct Upcoming { track_id: str, from: f64 }
+
 pub struct Player {
     pub song: Option<Song> = .None,
     pub phase: Phase = .Paused,
@@ -73,6 +77,8 @@ pub struct Player {
     /// Songs that failed in a row.
     priv failures: u64 = 0,
     priv listening: Option<Listening> = .None,
+    /// What the player was last told to load ahead.
+    priv prepared: Option<Upcoming> = .None,
     /// The saved queue is out of date.
     priv is_unsaved: bool = false,
 }
@@ -85,6 +91,8 @@ priv const SKIP_UNPLAYABLE_MS: u64 = 500
 priv const SKIP_BROKEN_MS: u64 = 1000
 /// This many songs failing in a row stop playback, or as many as the queue has.
 priv const MAX_FAILURES: u64 = 3
+/// The next song loads once this one was heard for so long: skipping through a queue loads nothing ahead.
+priv const PREPARE_AFTER_SECONDS: f64 = 3.0
 /// A song this close to its end starts over instead of going on.
 priv const END_MARGIN_SECONDS: f64 = 0.05
 
@@ -186,6 +194,7 @@ priv fn start_song(mut s: State, mut c: Step, move song: Song, from: Option<f64>
     let start = if from is .Some(at) && at >= slice.start_time && at < slice.end_time { at } else { slice.start_time }
     restore_dismissed(mut s.player, song)
     s.player.request += 1
+    s.player.prepared = .None
     s.player.phase = .Starting
     s.player.is_buffering = true
     s.player.seconds = start
@@ -417,6 +426,24 @@ priv fn on_time(mut s: State, mut c: Step, seconds: f64) {
         if listening.counter.tick(seconds, c.at.steady_ms) { ask(mut c, .Nothing, .RecordPlay { play: listening.play.clone() }) }
         s.player.listening = .Some(listening)
     }
+    if s.player.song is .Some(song) && seconds - song.segment.start_time >= PREPARE_AFTER_SECONDS { prepare_next(mut s.player, mut c) }
+}
+
+/// Has the player load what follows the song playing, again whenever that changes.
+priv fn prepare_next(mut p: Player, mut c: Step) {
+    let next = upcoming(p)
+    if next == p.prepared { return }
+    if next is .Some(song) { tell_player(mut c, .Prepare { source: song.track_id.clone(), from: song.from }) }
+    p.prepared = next
+}
+
+priv fn upcoming(p: Player) -> Option<Upcoming> {
+    if repeats_song(p) {
+        let song = p.song ?? return .None
+        return .Some(Upcoming { track_id: song.track.id.clone(), from: song.segment.start_time })
+    }
+    let item = p.queue().get_view(next_index(p) ?? return .None) ?? return .None
+    .Some(Upcoming { track_id: item.track.id.clone(), from: item.segment.start_time })
 }
 
 priv fn on_song_failed(mut s: State, mut c: Step, at: playback.FailedAt, error: playback.SongError) {

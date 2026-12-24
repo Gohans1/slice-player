@@ -348,7 +348,8 @@ fn popups(m: Model, mut v: ui.View<Msg>) {
             place(mut v, "submenu place", sub_x, std.num.min(y, m.height - 8.0 - sub_h)) { mut v => menu(mut v, "submenu", 224.0, sub_h, choices, m.popup_line) }
         }
     }
-    v.on_right_click() { _at => .ClosePopup }
+    // Closing on the press lets the release ask what is below for its own menu
+    v.on_input() { move ev => if ev.kind is .Down { button, .. } && button == .Right { .Send(.ClosePopup) } else { .Pass } }
 }
 
 /// Beside its anchor, or on the other side where there's no room.

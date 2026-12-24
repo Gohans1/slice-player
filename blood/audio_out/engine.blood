@@ -313,6 +313,8 @@ priv fn engine_command(mut e: Engine, command: playback.Command, now: u64) {
             e.master = playback.safe_volume(volume)
             send_level(mut e)
         }
+        // Files on this machine open at once
+        .Prepare { .. } => {}
         .Unload => {
             cut_crossing(mut e, playback.CROSS_CUT_MS)
             cut_current(mut e, playback.CROSS_CUT_MS)
