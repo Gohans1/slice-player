@@ -1,0 +1,30 @@
+namespace ui.fonts.embed
+
+priv const FILES: u32 = 2u32
+
+/// The files linked into the executable. Provide it at the program's root.
+pub extern service FontsSys {
+    @target(os = "macos", os = "linux", os = "windows")
+    fn size(file: u32) -> u64 = "blood_ui_fonts_size"
+
+    @target(os = "macos", os = "linux", os = "windows")
+    fn read(file: u32, mut out: [u8]) -> u64 = "blood_ui_fonts_read"
+}
+
+/// Adds the bundled files to a window and registers every `ui.fonts.Face` on its slot. False if the window
+/// refuses one: its text then comes in another font.
+pub fn install(mut sh: ui.Window) -> bool needs { FontsSys, ui.WindowHost } {
+    let is_whole = true
+    for file in 0u32..FILES {
+        let len = FontsSys.size(file)
+        let data = std.bytes.Bytes.zeroed(len)
+        let _ = FontsSys.read(file, mut data.slice_mut(0u64, len))
+        is_whole = sh.install_font(data) && is_whole
+    }
+    for face in ui.fonts.ALL {
+        let r = face.registration()
+        is_whole = sh.font(face.slot(), r.family, r.weight) && is_whole
+        if !r.features.is_empty() { is_whole = sh.font_features(face.slot(), r.features) && is_whole }
+    }
+    is_whole
+}

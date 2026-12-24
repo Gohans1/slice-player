@@ -43,6 +43,8 @@ fn shortcuts(m: Model, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 'q' }, .{}, .ToggleQueue)
     v.key(.Char { ch: '/' }, .{}, .FocusSearch)
     v.key(.Char { ch: 'k' }, ui.Mods { ctrl: true }, .FocusSearch)
+    // Windows' Ctrl arrives as `cmd` in a window of `ui`
+    v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .FocusSearch)
     v.key(.F { n: 6 }, .{}, .FocusNotices)
     v.key(.Char { ch: '?' }, SHIFT, .Client(.Dialog(.ShowShortcuts)))
     v.key(.Char { ch: '`' }, .{}, .Client(.Logs(.Toggle)))

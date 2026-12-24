@@ -1,0 +1,82 @@
+/// The music player and the studio's: each has threads of its own, takes its orders from a channel, and tells
+/// the window what comes of them.
+namespace native
+
+@derive(Copy, Eq)
+priv enum Voice { Music, Studio }
+
+const NEWS_WAIT_NS: u64 = 1_000_000_000
+
+/// The program for the songs that neither Windows nor Blood can decode.
+const FFMPEG: str = "ffmpeg"
+
+/// The studio's own player, `audio_out.Player` being the one for music.
+priv shareable service StudioPlayer {
+    fn send(command: playback.Command);
+    fn events(timeout_ns: u64) -> Option<Vec<playback.Event>>;
+    fn run(role: u64);
+    fn stop();
+}
+
+/// Takes the player provided so far for the studio. Another one is to follow for music.
+priv layer PlayerForStudio: StudioPlayer needs { audio_out.Player } {
+    fn send(command: playback.Command) { audio_out.Player.send(command) }
+    fn events(timeout_ns: u64) -> Option<Vec<playback.Event>> { audio_out.Player.events(timeout_ns) }
+    fn run(role: u64) { audio_out.Player.run(role) }
+    fn stop() { audio_out.Player.stop() }
+}
+
+priv bundle Players = { audio_out.Player, StudioPlayer }
+
+/// Plays until `orders` closes.
+priv fn run_player(orders: std.sync.Channel<playback.Command>, voice: Voice) needs { engine.Services, Inbox, Players, std.tasks.Tasks } {
+    scope {
+        let roles = fork { run_roles(voice) }
+        let news = fork { tell_news(voice) }
+        while (try orders.recv()).ok() is .Some(command) { carry_out(command, voice) }
+        if voice == .Music { audio_out.Player.stop() } else { StudioPlayer.stop() }
+        std.tasks.Task.join_ok(move news)
+        std.tasks.Task.join_ok(move roles)
+    }
+}
+
+/// All of `audio_out.ROLES`, written out: `blood build` refuses an `all` that forks its own function.
+priv fn run_roles(voice: Voice) needs { Players, std.tasks.Tasks } {
+    let _ = all { run_role(voice, 0), run_role(voice, 1), run_role(voice, 2), run_role(voice, 3), run_role(voice, 4), run_role(voice, 5) }
+}
+
+priv fn run_role(voice: Voice, role: u64) needs { Players } {
+    if voice == .Music { audio_out.Player.run(role) } else { StudioPlayer.run(role) }
+}
+
+priv fn send(voice: Voice, command: playback.Command) needs { Players } {
+    if voice == .Music { audio_out.Player.send(command) } else { StudioPlayer.send(command) }
+}
+
+priv fn tell_news(voice: Voice) needs { Players, Inbox } {
+    while (if voice == .Music { audio_out.Player.events(NEWS_WAIT_NS) } else { StudioPlayer.events(NEWS_WAIT_NS) }) is .Some(events) {
+        for event in events { Inbox.put(.Told(heard(voice, event))) }
+    }
+}
+
+priv fn heard(voice: Voice, event: playback.Event) -> client.Msg {
+    if voice == .Music { .Playback(event) } else { .StudioPlayback(event) }
+}
+
+/// The app names songs by their track, the player by their file.
+priv fn carry_out(command: playback.Command, voice: Voice) needs { engine.Services, Players, Inbox } {
+    match command {
+        .Play { request, segment } => if song_file(segment.source) is .Some(source) {
+            send(voice, .Play { request, segment: playback.Segment { source, ..segment.clone() } })
+        } else {
+            Inbox.put(.Told(heard(voice, .Failed { request, at: .Loading, error: .Unreadable })))
+        },
+        .Prepare { source, from } => if song_file(source) is .Some(source) { send(voice, .Prepare { source, from }) },
+        _ => send(voice, command),
+    }
+}
+
+priv fn song_file(track_id: str) -> Option<str> needs { engine.Services } {
+    let found = try engine.run(.LocateAudio { track_id: track_id.clone() })
+    if move found is .Ok(.File(file)) { .Some(file.path) } else { .None }
+}

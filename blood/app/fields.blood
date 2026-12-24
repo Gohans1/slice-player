@@ -11,6 +11,8 @@ struct Field {
 }
 
 const FIELD_H: f32 = 28.0
+/// As high as the caret.
+const LINE_H: f32 = 20.0
 
 /// A field in its box. `after` draws what stands at its right end.
 @inline
@@ -26,7 +28,7 @@ fn field_box(m: Model, mut v: ui.View<Msg>, key: str, f: Field, send: |move str|
     v.stack(key, ui.Box { style: frame, w: .Fixed(f.w), h: .Fixed(FIELD_H) }) { mut v =>
         v.row("parts", ui.Box { h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets { left: 9.0, right: 4.0 } }) { mut v =>
             if f.icon is .Some(icon) { kit.icon(mut v, "icon", icon, 14.0, kit.ink(kit.SOFT)) }
-            v.field("field", f.label, f.value, ui.FieldSpec { h: .Fixed(FIELD_H - 2.0), style: ink }, |move typed| send(typed.replace("\n", " ")))
+            v.field("field", f.label, f.value, ui.FieldSpec { h: .Fixed(if m.are_fields_covered { FIELD_H - 2.0 } else { LINE_H }), style: ink }, |move typed| send(typed.replace("\n", " ")))
             let id = v.last_id()
             v.on_input() { move ev =>
                 match ev.kind {
@@ -46,19 +48,21 @@ struct Area { w: f32, label: str, value: str, is_disabled: bool = false }
 
 const AREA_H: f32 = 64.0
 
-/// The browser's own field shows what is typed and breaks its lines, so only the hint is drawn here.
+/// In a browser its own field shows what is typed and breaks its lines, so only the hint is drawn here. In a
+/// window of our own what is typed stands in one line: `ui` has no other field for a plain text.
 @inline
 fn area_box(m: Model, mut v: ui.View<Msg>, key: str, a: Area, send: |move str| -> Msg) {
     let is_focused = m.focused == .Some(v.scope_id().child(key).child("parts").child("field"))
     let opacity: f32 = if a.is_disabled { 0.5 } else { 1.0 }
     let frame = v.style(ui.Style { radius: 8.0, border_w: 1.0, border: .Some(kit.ink(if is_focused { kit.RED } else { kit.ACTIVE })), bg: .Some(kit.ink(kit.ACTIVE, 0.3)), opacity })
-    let ink = v.style(ui.Style { font: kit.Type {}.font(), color: .Some(kit.ink(kit.TEXT, 0.0)), caret_ink: .Some(kit.ink(kit.TEXT)), bg: .Some(kit.ink(kit.PANEL, 0.0)), pad: ui.Insets.all(0.0) })
+    let text_ink = kit.ink(kit.TEXT, if m.are_fields_covered { 0.0 } else { 1.0 })
+    let ink = v.style(ui.Style { font: kit.Type {}.font(), color: .Some(text_ink), caret_ink: .Some(kit.ink(kit.TEXT)), bg: .Some(kit.ink(kit.PANEL, 0.0)), pad: ui.Insets.all(0.0) })
     v.stack(key, ui.Box { style: frame, w: .Fixed(a.w), h: .Fixed(AREA_H) }) { mut v =>
         if a.value == "" {
             v.col("hint", ui.Box { pad: ui.Insets { left: 9.0, top: 9.0, right: 9.0 } }) { mut v => kit.paragraph(mut v, "text", a.label, .{ color: kit.ink(kit.SOFT), is_relaxed: true }) }
         }
-        v.col("parts", ui.Box { h: .Fill, pad: ui.Insets { left: 9.0, top: 1.0, right: 1.0, bottom: 1.0 } }) { mut v =>
-            v.field("field", a.label, a.value, ui.FieldSpec { h: .Fixed(AREA_H - 2.0), style: ink }, |move typed| send(move typed))
+        v.col("parts", ui.Box { h: .Fill, pad: ui.Insets { left: 9.0, top: if m.are_fields_covered { 1.0 } else { 8.0 }, right: 1.0, bottom: 1.0 } }) { mut v =>
+            v.field("field", a.label, a.value, ui.FieldSpec { h: .Fixed(if m.are_fields_covered { AREA_H - 2.0 } else { LINE_H }), style: ink }, |move typed| send(move typed))
             let id = v.last_id()
             v.on_input() { move ev =>
                 match ev.kind {

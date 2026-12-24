@@ -1,0 +1,132 @@
+/// The system's media overlay and the keyboard's media keys, the native counterpart of a browser's
+/// `navigator.mediaSession`.
+namespace ui.desktop
+
+@derive(Eq, Show, Copy)
+pub enum Playback { Stopped, Playing, Paused }
+
+@derive(Eq, Show, Copy)
+pub enum MediaButton { Play, Pause, Next, Previous }
+
+/// What the overlay shows. `artwork` is an encoded image file (PNG, JPEG); empty for none.
+@derive(Eq, Show)
+pub struct NowPlaying { title: str, artist: str = "", artwork: Vec<u8> = [] }
+
+/// Belongs to the interface thread. A button press wakes the window it is attached to, so an app
+/// that drains `take_button` once per turn answers at once without polling.
+pub service MediaControls {
+    /// Binds the overlay to a window (`ui.Window.native_window`); 0 takes it down.
+    fn attach(window: u64) fails { Error }
+    fn show(item: NowPlaying) fails { Error }
+    /// `.Stopped` hides the overlay; the other two show it and set its play or pause button.
+    fn set_playback(playback: Playback) fails { Error }
+    /// The oldest press not yet taken.
+    fn take_button() -> Option<MediaButton>
+}
+
+pub extern service MediaSys {
+    @target(os = "windows")
+    fn attach(window: u64) -> i32 = "blood_ui_desktop_media_attach"
+
+    @target(os = "windows")
+    fn show(title: [u8], artist: [u8], artwork: [u8]) -> i32 = "blood_ui_desktop_media_show"
+
+    @target(os = "windows")
+    fn playback(playback: u32) -> i32 = "blood_ui_desktop_media_playback"
+
+    @target(os = "windows")
+    fn take_button() -> u32 = "blood_ui_desktop_media_take_button"
+}
+
+/// Windows' System Media Transport Controls; every other host answers `.Unsupported`.
+pub layer MediaControls.Live: MediaControls needs { MediaSys } {
+    fn attach(window: u64) fails { Error } {
+        if std.os.target() is .Windows { check(MediaSys.attach(window))? } else { fail .Unsupported }
+    }
+
+    fn show(item: NowPlaying) fails { Error } {
+        if std.os.target() is .Windows { check(MediaSys.show(item.title, item.artist, item.artwork.view_of()))? } else { fail .Unsupported }
+    }
+
+    fn set_playback(playback: Playback) fails { Error } {
+        let code: u32 = match playback { .Stopped => 0u32, .Playing => 1u32, .Paused => 2u32 }
+        if std.os.target() is .Windows { check(MediaSys.playback(code))? } else { fail .Unsupported }
+    }
+
+    fn take_button() -> Option<MediaButton> {
+        let code: u32 = if std.os.target() is .Windows { MediaSys.take_button() } else { 0u32 }
+        match code {
+            1u32 => .Some(.Play)
+            2u32 => .Some(.Pause)
+            3u32 => .Some(.Next)
+            4u32 => .Some(.Previous)
+            _ => .None
+        }
+    }
+}
+
+priv fn check(code: i32) fails { Error } {
+    if code != DESKTOP_OK { fail status_to_error(code) }
+}
+
+priv struct MediaState {
+    window: u64 = 0u64
+    shown: Option<NowPlaying> = .None
+    playback: Playback = .Stopped
+    presses: Vec<MediaButton> = []
+}
+
+/// What a test sees of the overlay behind `MediaControls.Memory`, and its buttons.
+pub service MediaOverlay {
+    fn press(button: MediaButton)
+    fn shown() -> Option<NowPlaying>
+    fn playback() -> Playback
+}
+
+/// An overlay in memory. Like the real one it refuses everything before `attach` to a window.
+pub layer MediaControls.Memory: MediaControls, MediaOverlay {
+    let state: std.sync.Shared<std.sync.Mutex<MediaState>> = std.sync.Shared.new_mutex<MediaState>(MediaState {})
+
+    fn attach(window: u64) fails { Error } {
+        std.sync.Shared.with_mutex<MediaState, ()>(state, |mut st: MediaState| { st = MediaState { window } })
+    }
+
+    fn show(item: NowPlaying) fails { Error } {
+        let attached = std.sync.Shared.with_mutex<MediaState, bool>(state, |mut st: MediaState| -> bool {
+            if st.window != 0u64 { st.shown = .Some(item.clone()) }
+            st.window != 0u64
+        })
+        if !attached { fail .InvalidInput { message: "no window attached" } }
+    }
+
+    fn set_playback(playback: Playback) fails { Error } {
+        let attached = std.sync.Shared.with_mutex<MediaState, bool>(state, |mut st: MediaState| -> bool {
+            if st.window != 0u64 { st.playback = playback }
+            st.window != 0u64
+        })
+        if !attached { fail .InvalidInput { message: "no window attached" } }
+    }
+
+    fn take_button() -> Option<MediaButton> {
+        std.sync.Shared.with_mutex<MediaState, Option<MediaButton>>(state, |mut st: MediaState| -> Option<MediaButton> {
+            if st.presses.len() == 0u64 { return .None }
+            let first = st.presses[0u64]
+            st.presses.drop_front(1u64)
+            .Some(first)
+        })
+    }
+
+    fn press(button: MediaButton) {
+        std.sync.Shared.with_mutex<MediaState, ()>(state, |mut st: MediaState| {
+            if st.window != 0u64 { st.presses.push(button) }
+        })
+    }
+
+    fn shown() -> Option<NowPlaying> {
+        std.sync.Shared.with_mutex<MediaState, Option<NowPlaying>>(state, |mut st: MediaState| -> Option<NowPlaying> { st.shown.clone() })
+    }
+
+    fn playback() -> Playback {
+        std.sync.Shared.with_mutex<MediaState, Playback>(state, |mut st: MediaState| -> Playback { st.playback })
+    }
+}

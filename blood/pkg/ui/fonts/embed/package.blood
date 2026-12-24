@@ -1,0 +1,15 @@
+/// `ui.fonts.embed`: Inter and JetBrains Mono (SIL Open Font License, see `../OFL-*.txt`) inside the
+/// executable, for a native window to install.
+Package {
+    name: "ui.fonts.embed"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "ui", allow_ffi: true },
+        Dep { name: "ui.fonts" },
+    ]
+    ffi: Ffi {
+        symbols: ["blood_ui_fonts_*"]
+        windows: Link { c_sources: ["fonts_embed.c"], include_dirs: ["."], c_flags: ["-std=c23", "-Wall", "-Wextra"] }
+    }
+}

@@ -1,0 +1,44 @@
+/// One running copy of an app per user session.
+namespace ui.desktop
+
+@derive(Eq, Show, Copy)
+pub enum Instance {
+    /// This process holds the name until it ends.
+    First
+    /// Another process holds it, and its window has been brought to the front.
+    Running
+}
+
+pub service SingleInstance {
+    /// Claims `app` (at most 200 bytes, no backslash) before anything else is opened.
+    fn claim(app: str) -> Instance fails { Error }
+    /// Names the window (`ui.Window.native_window`) that later starts bring to the front.
+    fn publish(window: u64) fails { Error }
+}
+
+pub extern service InstanceSys {
+    @target(os = "windows")
+    fn claim(app: [u8], mut out_running: u32) -> i32 = "blood_ui_desktop_instance_claim"
+
+    @target(os = "windows")
+    fn publish(window: u64) -> i32 = "blood_ui_desktop_instance_publish"
+}
+
+pub layer SingleInstance.Live: SingleInstance needs { InstanceSys } {
+    fn claim(app: str) -> Instance fails { Error } {
+        if !(std.os.target() is .Windows) { fail .Unsupported }
+        let running: u32 = 0u32
+        check(InstanceSys.claim(app, mut running))?
+        if running == 0u32 { .First } else { .Running }
+    }
+
+    fn publish(window: u64) fails { Error } {
+        if std.os.target() is .Windows { check(InstanceSys.publish(window))? } else { fail .Unsupported }
+    }
+}
+
+/// Answers every claim with `.First`.
+pub layer SingleInstance.Memory: SingleInstance {
+    fn claim(_app: str) -> Instance fails { Error } { .First }
+    fn publish(_window: u64) fails { Error } {}
+}

@@ -1,0 +1,329 @@
+/// Covers: fetched and scaled on threads of their own, kept as images of the window, and put in place of
+/// the pictures `kit` only names.
+namespace native
+
+/// Of the 256 images a window can hold.
+const MAX_COVERS: u64 = 240
+/// Covers on their way at once. The rest are asked for in a later frame, if they are still seen then.
+const MAX_LOADING: u64 = 32
+/// Uploading an image stalls the window for a moment.
+const MAX_UPLOADS_PER_FRAME: u64 = 12
+
+priv struct CoverJob {
+    /// Its name in `Covers.known`.
+    key: str,
+    url: str,
+    is_large: bool,
+    w: u32,
+    h: u32,
+}
+
+priv struct PaintedCover {
+    key: str,
+    w: u32,
+    h: u32,
+    /// Straight RGBA, or nothing when there is no picture to be had.
+    pixels: Vec<u8>,
+}
+
+@derive(Copy, Eq)
+priv enum Cover {
+    Loading,
+    Missing,
+    /// `seen` is the last frame it was in, `shape` its width over its height.
+    Ready { image: ui.ImageId, seen: u64, shape: f32 },
+}
+
+priv struct Covers {
+    known: Map<str, Cover> = Map.new(),
+    /// Of a picture's name, the key of the size it was last shown in.
+    last_shown: Map<str, str> = Map.new(),
+    /// Asked for by the last frame, for the threads.
+    jobs: Vec<CoverJob> = [],
+    loading: u64 = 0,
+    ready: u64 = 0,
+    frame: u64 = 0,
+    /// Whether covers have come that the last frame lacks.
+    is_stale: bool = false,
+    /// Whether the last frame holds pictures that move.
+    is_moving: bool = false,
+}
+
+/// Puts a loaded cover into the window.
+priv fn add_cover(mut c: Covers, mut sh: ui.Window, move cover: PaintedCover) needs { ui.WindowHost } {
+    c.loading -= 1
+    c.is_stale = true
+    if cover.pixels.is_empty() {
+        c.known.insert(cover.key, .Missing)
+        return
+    }
+    if c.ready >= MAX_COVERS { drop_oldest(mut c, mut sh) }
+    let image = sh.upload_image(cover.pixels, cover.w.to_u64(), cover.h.to_u64())
+    if image.is_none() {
+        let _ = c.known.remove(cover.key)
+        return
+    }
+    c.ready += 1
+    c.known.insert(cover.key, .Ready { image, seen: c.frame, shape: cover.w.to_f32() / cover.h.to_f32() })
+}
+
+priv fn drop_oldest(mut c: Covers, mut sh: ui.Window) needs { ui.WindowHost } {
+    let oldest: Option<(str, ui.ImageId, u64)> = .None
+    for key in c.known.keys_view() {
+        if c.known.lookup(key) is .Some(.Ready { image, seen, .. }) && (oldest is .None || oldest is .Some((_, _, before)) && seen < before) {
+            oldest = .Some((key.clone(), image, seen))
+        }
+    }
+    if oldest is .Some((key, image, _)) {
+        sh.release_image(image)
+        let _ = c.known.remove(key)
+        c.ready -= 1
+    }
+}
+
+/// Replaces the named pictures of the frame just encoded with what they stand for. `scale` is the pixels of a point.
+priv fn place_covers(mut c: Covers, mut fb: ui.engine.FrameBuffers, text: [u8], scale: f32, now_ms: f64) {
+    c.frame += 1
+    c.is_moving = false
+    c.is_stale = false
+    let pictures = std.mem.take(mut fb.icons)
+    for picture in pictures {
+        let from = picture.byte_off.to_u64()
+        let name = std.text.from_utf8_lossy(text[from..from + picture.byte_len.to_u64()])
+        let spot = spot_of(picture, mut fb)
+        if (picture.kind & ui.engine.ICON_KIND_MASK) == ui.engine.ICON_SYMBOL {
+            c.is_moving = true
+            if name == kit.SPINNER { draw_spinner(mut fb, spot, now_ms) } else { draw_equalizer(mut fb, spot, now_ms) }
+        } else {
+            place_cover(mut c, mut fb, spot, name, scale)
+        }
+    }
+}
+
+priv fn place_cover(mut c: Covers, mut fb: ui.engine.FrameBuffers, spot: Spot, name: str, scale: f32) {
+    let space = name.find(" ") catch { NotFound { .. } => return draw_disc(mut fb, spot) }
+    let w = std.f32.round(spot.rect.w * scale).to_u32()
+    let h = std.f32.round(spot.rect.h * scale).to_u32()
+    if w == 0 || h == 0 { return }
+    let key = "${w}x$h $name"
+    if draw_ready(mut c, mut fb, spot, key) {
+        c.last_shown.insert(name.clone(), key)
+        return
+    }
+    if c.known.lookup(key) is .Some(.Missing) { return draw_disc(mut fb, spot) }
+    // Another size of it stands in, or every picture would go blank while the window is resized
+    if c.last_shown.lookup(name) is .Some(other) && has_shape(c, other, spot.rect.w / spot.rect.h) { let _ = draw_ready(mut c, mut fb, spot, other) }
+    if c.known.contains(key) || c.loading >= MAX_LOADING { return }
+    c.loading += 1
+    c.known.insert(key.clone(), .Loading)
+    c.jobs.push(CoverJob { key, url: name[space + 1..name.len()].clone(), is_large: name.starts_with("large"), w, h })
+}
+
+/// False if there is no such picture yet.
+priv fn draw_ready(mut c: Covers, mut fb: ui.engine.FrameBuffers, spot: Spot, key: str) -> bool {
+    let .Some(.Ready { image, shape, .. }) = c.known.lookup(key) else { return false }
+    c.known.insert(key.clone(), .Ready { image, seen: c.frame, shape })
+    let flags = spot.overlay | (spot.band << ui.engine.IMAGE_DRAW_BAND_SHIFT)
+    fb.images.push(ui.engine.image_inst(spot.rect, spot.clip, image, flags, spot.color.a).with_clip_ix(spot.clip_ix))
+    true
+}
+
+/// Close enough to `shape` to be stretched to it unnoticed.
+priv fn has_shape(c: Covers, key: str, shape: f32) -> bool {
+    c.known.lookup(key) is .Some(.Ready { shape: own, .. }) && std.f32.abs(own / shape - 1.0) < 0.1
+}
+
+/// Where and how a named picture is drawn.
+@derive(Copy)
+priv struct Spot { rect: ui.Rect, clip: ui.Rect, clip_ix: u32, overlay: u32, band: u32, color: ui.Color }
+
+priv fn spot_of(picture: ui.engine.IconRun, mut fb: ui.engine.FrameBuffers) -> Spot {
+    let at = std.simd.f32x4.to_array(picture.rect)
+    let clip = std.simd.f32x4.to_array(picture.clip)
+    let is_indexed = (picture.kind & ui.engine.ICON_CLIP_INDEX) != 0
+    let inline_clip = if is_indexed { ui.Rect.zero() } else { ui.Rect.new(clip[0], clip[1], clip[2], clip[3]) }
+    let clip_ix = if is_indexed { clip[0].to_bits() } else { ui.engine.NO_CLIP }
+    // A stroke has no clip of its own, only a place in the table
+    if !is_indexed && (inline_clip.w != 0.0 || inline_clip.h != 0.0) && fb.clips.len() < ui.engine.MAX_CLIPS {
+        clip_ix = fb.clips.len().to_u32()
+        fb.clips.push(ui.engine.clip_rect(inline_clip))
+    }
+    let band = ((picture.kind & ui.engine.ICON_BAND_LO_MASK) >> ui.engine.ICON_BAND_LO_SHIFT) | (picture.weight & ui.engine.ICON_BAND_HI_MASK)
+    let rgb = picture.rgba[0].to_u32() << 16 | picture.rgba[1].to_u32() << 8 | picture.rgba[2].to_u32()
+    Spot {
+        rect: ui.Rect.new(at[0], at[1], at[2], at[3]),
+        clip: inline_clip,
+        clip_ix,
+        overlay: if (picture.kind & ui.engine.ICON_OVERLAY) != 0 { ui.engine.QUAD_OVERLAY } else { 0 },
+        band: band.to_u32(),
+        color: ui.Color.from_rgb(rgb, picture.rgba[3].to_f32() / 255.0),
+    }
+}
+
+/// An arc around the middle of the picture. The angles are in radians, clockwise from the right.
+priv fn draw_arc(mut fb: ui.engine.FrameBuffers, spot: Spot, radius: f32, width: f32, from: f32, span: f32, color: ui.Color) {
+    let x = spot.rect.x + spot.rect.w * 0.5
+    let y = spot.rect.y + spot.rect.h * 0.5
+    let len = radius * span
+    let caps = ui.CAP_ROUND | spot.overlay
+    fb.strokes.push(ui.engine.stroke_inst(x, y, from, from + span, radius, 0.0, width * 0.5, len, 0.0, len, 0.0, 0.0, 0,
+        ui.engine.STROKE_ARC, caps, color, 1.0, spot.clip_ix).with_band(spot.band))
+}
+
+const TURN: f32 = 6.2831855
+/// Of Lucide's loader circle, which is open at the top right.
+const SPINNER_SPAN: f32 = 5.0265
+const SPINNER_TURN_MS: f64 = 1000.0
+
+priv fn draw_spinner(mut fb: ui.engine.FrameBuffers, spot: Spot, now_ms: f64) {
+    let k = spot.rect.w / icons.VIEW_BOX.to_f32()
+    let turned = (now_ms % SPINNER_TURN_MS / SPINNER_TURN_MS).to_f32() * TURN
+    draw_arc(mut fb, spot, 9.0 * k, 2.0 * k, turned, SPINNER_SPAN, spot.color)
+}
+
+/// Lucide's disc, for a song without a cover.
+priv fn draw_disc(mut fb: ui.engine.FrameBuffers, spot: Spot) {
+    let size = std.num.min(if spot.rect.w >= 160.0 { 40.0 } else { 24.0 }, spot.rect.w * 0.6)
+    let k = size / icons.VIEW_BOX.to_f32()
+    let color = kit.ink(kit.SOFT, 0.4 * spot.color.a)
+    draw_arc(mut fb, spot, 10.0 * k, 2.0 * k, 0.0, TURN, color)
+    draw_arc(mut fb, spot, 2.0 * k, 2.0 * k, 0.0, TURN, color)
+}
+
+/// A bar's time for a round trip in ms, and its height at the ends and halfway.
+@derive(Copy)
+priv struct Bar { ms: f64, ends: f64, middle: f64 }
+
+const BARS: [Bar; 3] = [
+    Bar { ms: 750.0, ends: 0.25, middle: 1.0 }, Bar { ms: 620.0, ends: 1.0, middle: 0.2 }, Bar { ms: 880.0, ends: 0.45, middle: 0.9 },
+]
+const BARS_TALL: f32 = 12.0
+
+priv fn draw_equalizer(mut fb: ui.engine.FrameBuffers, spot: Spot, now_ms: f64) {
+    let left = spot.rect.x + (spot.rect.w - 10.0) * 0.5
+    let bottom = spot.rect.y + (spot.rect.h + BARS_TALL) * 0.5
+    for i in 0..BARS.len {
+        let bar = BARS[i]
+        let eased = 0.5 - std.f64.cos(TURN.to_f64() * (now_ms % bar.ms / bar.ms)) * 0.5
+        let tall = BARS_TALL * (bar.ends + (bar.middle - bar.ends) * eased).to_f32()
+        let rect = ui.Rect.new(left + i.to_f32() * 4.0, bottom - tall, 2.0, tall)
+        let flags = spot.overlay | (spot.band << ui.engine.QUAD_DRAW_BAND_SHIFT)
+        fb.quads.push(ui.engine.quad(rect, spot.clip, ui.engine.QUAD_RECT, flags, 1.0, 0.0, spot.color, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0).with_clip_ix(spot.clip_ix))
+    }
+}
+
+/// Makes covers until `jobs` closes. Those that aren't on this machine yet go to `downloads`, so that a slow
+/// network holds up none of the others.
+priv fn run_painters(jobs: std.sync.Channel<CoverJob>, downloads: std.sync.Channel<CoverJob>, folder: str) needs { engine.Services, Inbox, std.tasks.Tasks } {
+    let _ = all {
+        paint_covers(jobs, downloads, folder), paint_covers(jobs, downloads, folder),
+        paint_covers(jobs, downloads, folder), paint_covers(jobs, downloads, folder),
+    }
+}
+
+priv fn paint_covers(jobs: std.sync.Channel<CoverJob>, downloads: std.sync.Channel<CoverJob>, folder: str) needs { engine.Services, Inbox } {
+    while (try jobs.recv()).ok() is .Some(job) {
+        if needs_download(job, folder) { let _ = downloads.send(job) } else { show_painted(job, painted(job, folder)) }
+    }
+}
+
+priv fn run_downloads(downloads: std.sync.Channel<CoverJob>, folder: str) needs { engine.Services, Inbox, Windows, std.tasks.Tasks } {
+    let _ = all { download_covers(downloads, folder), download_covers(downloads, folder), download_covers(downloads, folder), download_covers(downloads, folder) }
+}
+
+priv fn download_covers(downloads: std.sync.Channel<CoverJob>, folder: str) needs { engine.Services, Inbox, Windows } {
+    while (try downloads.recv()).ok() is .Some(job) {
+        for address in addresses_of(job.url, job.is_large) {
+            if fetch(address, place_of(address, folder)) && picture_at(place_of(address, folder)) is .Some(art) && !is_placeholder(art) { break }
+        }
+        show_painted(job, painted(job, folder))
+    }
+}
+
+priv fn show_painted(job: CoverJob, move pixels: Vec<u8>) needs { Inbox } {
+    Inbox.put(.Painted(PaintedCover { key: job.key.clone(), w: job.w, h: job.h, pixels }))
+}
+
+/// Where a downloaded picture is kept.
+priv fn place_of(address: str, folder: str) -> str { "$folder/${std.enc.hex_str(std.crypto.md5(address))}" }
+
+priv fn is_here(address: str, folder: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(place_of(address, folder))).unwrap_or(false) }
+
+/// The best address counts: a lesser one is tried only after that has failed, and stands for it from then on.
+priv fn needs_download(job: CoverJob, folder: str) -> bool needs { std.sys.Fs } {
+    !job.url.starts_with(THUMBS) && !addresses_of(job.url, job.is_large).any { address => is_here(address, folder) }
+}
+
+/// Empty if there is no picture on this machine.
+priv fn painted(job: CoverJob, folder: str) -> Vec<u8> needs { engine.Services } {
+    if job.url.starts_with(THUMBS) {
+        let .Some(path) = library_cover(job) else { return [] }
+        let .Some(art) = picture_at(path) else { return [] }
+        return cut_to(art, job)
+    }
+    for address in addresses_of(job.url, job.is_large) {
+        if !is_here(address, folder) { continue }
+        if picture_at(place_of(address, folder)) is .Some(art) && !is_placeholder(art) { return cut_to(art, job) }
+    }
+    []
+}
+
+const THUMBS: str = "/api/thumbs/"
+
+priv fn library_cover(job: CoverJob) -> Option<str> needs { engine.Services } {
+    let name = job.url[THUMBS.len()..job.url.len()].clone()
+    let end = name.find("?") catch { NotFound { .. } => name.len() }
+    let dot = std.num.min(end, name.find(".") catch { NotFound { .. } => end })
+    let track_id = ""
+    std.enc.push_percent_decode(mut track_id, name[0..dot]) catch { std.Malformed { .. } => return .None }
+    let found = try engine.run(.LocateThumbnail { track_id, size: .Some(if job.is_large { .Large } else { .Small }) })
+    if move found is .Ok(.File(file)) { .Some(file.path) } else { .None }
+}
+
+/// Written next to its place first, so that a download cut short is never taken for the picture.
+priv fn fetch(url: str, path: str) -> bool needs { Windows, std.sys.Fs, std.sys.Random } {
+    let id = std.Uuid.v4() catch { std.os.Errno { .. } => return false }
+    let partial = "$path.${id.text()}"
+    if !download(url, partial) {
+        let _ = try std.sys.Fs.remove(partial)
+        return false
+    }
+    (try std.sys.Fs.rename(partial, path)).is_ok()
+}
+
+const YOUTUBE_PICTURES: str = "https://i.ytimg.com/vi"
+
+/// The addresses to try for a cover, best first.
+priv fn addresses_of(url: str, is_large: bool) -> Vec<str> {
+    let end = url.rfind("/") catch { NotFound { .. } => return [url.clone()] }
+    let file = url[end + 1..url.len()].clone()
+    if !url.starts_with(YOUTUBE_PICTURES) { return [url.clone()] }
+    let ending = if file.contains(".webp") { ".webp" } else { ".jpg" }
+    let folder = url[0..end + 1].clone()
+    if is_large { [url.clone(), "${folder}hqdefault$ending"] } else { ["${folder}mqdefault$ending", url.clone(), "${folder}hqdefault$ending"] }
+}
+
+/// What YouTube sends in place of a picture it doesn't have.
+priv fn is_placeholder(art: image.Image) -> bool { art.w == 120 && art.h == 90 }
+
+priv fn picture_at(path: str) -> Option<image.Image> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    (try image.decode(bytes, image.Caps.default())).ok()
+}
+
+/// Cut to the shape it is shown in, and scaled to its pixels.
+priv fn cut_to(art: image.Image, job: CoverJob) -> Vec<u8> {
+    if art.w == 0 || art.h == 0 { return [] }
+    let k = std.num.min(art.w.to_f64() / job.w.to_f64(), art.h.to_f64() / job.h.to_f64())
+    let w = std.num.clamp(std.f64.round(job.w.to_f64() * k).to_u32(), 1, art.w)
+    let h = std.num.clamp(std.f64.round(job.h.to_f64() * k).to_u32(), 1, art.h)
+    let left = ((art.w - w) / 2).to_u64()
+    let top = ((art.h - h) / 2).to_u64()
+    let cut: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h.to_u64() {
+        let from = ((top + y) * art.w.to_u64() + left) * 4
+        cut.append_copy(art.pixels.slice(from, from + w.to_u64() * 4))
+    }
+    let .Ok(scaled) = try image.resize(image.Image { w, h, pixels: cut }, job.w, job.h) else { return [] }
+    scaled.pixels
+}

@@ -1,0 +1,284 @@
+/// The window: hands what happens to `app`, shows what it draws, and has done what it asks for.
+namespace native
+
+const TITLE: str = "Slice Player"
+const WIDTH: f32 = 1440.0
+const HEIGHT: f32 = 900.0
+const MIN_WIDTH: f32 = 760.0
+const MIN_HEIGHT: f32 = 480.0
+
+const NS_PER_MS: f64 = 1000000.0
+const EVENTS_AT_ONCE: u64 = 32
+/// While something moves the host ticks with the display; this is only for when it doesn't.
+const MOVING_WAIT_MS: u64 = 8
+const IDLE_WAIT_MS: u64 = 1000
+/// A notch of the wheel is 24 points to `ui` and 100 to a browser, which `app` is made for.
+const WHEEL_SCALE: f64 = 100.0 / 24.0
+/// How fast the page catches up with the wheel.
+const WHEEL_EASE_MS: f64 = 45.0
+
+/// The ways to the threads that do the work.
+@derive(Copy)
+priv struct Lines {
+    jobs: view std.sync.Channel<Job>,
+    covers: view std.sync.Channel<CoverJob>,
+    music: view std.sync.Channel<playback.Command>,
+    studio: view std.sync.Channel<playback.Command>,
+    dialogs: view std.sync.Channel<client.FilesFor>,
+}
+
+priv struct Alarm { timer: client.Timer, at_ms: f64 }
+
+priv struct Desk {
+    model: app.Model,
+    covers: Covers = Covers {},
+    /// Requests on their way, by number.
+    waiting: Map<u64, client.Asked> = Map.new(),
+    asked: u64 = 0,
+    alarms: Vec<Alarm> = [],
+    /// Points the wheel has turned that the page hasn't scrolled yet, and when it last did.
+    wheel: f64 = 0.0,
+    wheel_at_ms: f64 = 0.0,
+    are_files_over: bool = false,
+    /// The Unix time at zero of the host's clock.
+    epoch_ms: f64 = 0.0,
+}
+
+priv bundle Around = {
+    Inbox, Windows, std.sys.Fs, std.sys.Clock, std.sys.Stdio,
+    ui.WindowHost, ui.desktop.MediaControls,
+}
+
+priv fn on(mut model: app.Model, move msg: app.Msg, move cmds: ui.Cmds<app.Msg>) -> ui.Cmds<app.Msg> {
+    app.on(mut model, move msg, mut cmds)
+    cmds
+}
+
+/// Shows the window until it is closed. False if it can't be opened.
+priv fn run_window(lines: Lines, seed: u64) -> bool
+    needs { Around, IconFile, ui.fonts.embed.FontsSys, ui.desktop.SingleInstance }
+{
+    let mode: ui.SurfaceMode = .Standard { blend: .Srgb, min_w_pt: MIN_WIDTH, min_h_pt: MIN_HEIGHT }
+    let sh = ui.Window.open(WIDTH, HEIGHT, TITLE, .Dark, mode)
+    defer sh.close()
+    if !sh.is_open() { return false }
+    if !ui.fonts.embed.install(mut sh) { std.sys.Stdio.eprintln("[Window] the fonts can't be used") }
+    let _ = sh.set_icon(icon())
+    let window = sh.native_window()
+    Inbox.wake(window)
+    defer Inbox.wake(0)
+    if (try ui.desktop.SingleInstance.publish(window)) is .Err(e) { std.sys.Stdio.eprintln("[Window] $e") }
+    if (try ui.desktop.MediaControls.attach(window)) is .Err(e) { std.sys.Stdio.eprintln("[Window] no media keys: $e") }
+
+    let scene = ui.Scene.open<app.Msg>(4096, WIDTH, HEIGHT)
+    let desk = Desk { model: app.Model.new(WIDTH, HEIGHT) }
+    desk.epoch_ms = std.sys.Clock.wall().ns.to_f64() / NS_PER_MS - now_ms()
+    set_clock(mut desk)
+    desk.model.start(client.Start { languages: [language()], seed, utc_offset_minutes: utc_offset_minutes() })
+    tell(mut scene, mut desk, lines, mut sh, .Started)
+
+    let events: [ui.engine.HostEvent; 32] = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 32]
+    let is_open = true
+    while is_open {
+        let is_drawing = show(mut scene, mut desk, mut sh)
+        let count = sh.poll(wait_ms(scene, desk, is_drawing), mut events)
+        set_clock(mut desk)
+        for i in 0..count {
+            is_open = take_event(mut scene, mut desk, lines, mut sh, events[i])
+            if !is_open { break }
+        }
+        if is_open { catch_up(mut scene, mut desk, lines, mut sh) }
+    }
+    sh.set_visible(false)
+    tell(mut scene, mut desk, lines, mut sh, .Leaving)
+    true
+}
+
+priv fn now_ms() -> f64 needs { ui.WindowHost } { ui.WindowHost.now_ns().to_f64() / NS_PER_MS }
+
+priv fn set_clock(mut desk: Desk) needs { ui.WindowHost } {
+    let steady_ms = now_ms()
+    desk.model.at = client.Moment { unix_ms: (desk.epoch_ms + steady_ms).to_i64(), steady_ms }
+}
+
+/// Draws the next frame if there is one. True while the picture moves.
+priv fn show(mut scene: ui.Scene<app.Msg>, mut desk: Desk, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    let kind = scene.step_host_with_deferred(desk.model, mut sh, app.draw)
+    let is_moving = scene.wants_frame_now() || desk.wheel != 0.0 || desk.covers.is_moving
+    if kind is .Idle && !desk.covers.is_moving && !desk.covers.is_stale {
+        if sh.needs_active_disarm(is_moving) { let _ = sh.present(mut scene, kind, is_moving) }
+        return is_moving
+    }
+    let shown: ui.engine.FrameKind = if kind is .Idle { .Paint } else { kind }
+    sh.encode(scene, shown)
+    let scale = sh.pixel_size().w.to_f32() / desk.model.width
+    let text = if sh.core.fb.text.is_empty() { scene.slab.v.decl.bytes.view_of() } else { sh.core.fb.text.view_of() }
+    place_covers(mut desk.covers, mut sh.core.fb, text, scale, desk.model.at.steady_ms)
+    let _ = sh.present(mut scene, shown, is_moving || desk.covers.is_moving)
+    let _ = sh.set_cursor(scene.cursor() ?? .Default)
+    is_moving || desk.covers.is_moving
+}
+
+/// How long nothing is due.
+priv fn wait_ms(scene: ui.Scene<app.Msg>, desk: Desk, is_drawing: bool) -> u64 needs { ui.WindowHost } {
+    if is_drawing { return MOVING_WAIT_MS }
+    let now = now_ms()
+    let wait = IDLE_WAIT_MS.to_f64()
+    if scene.next_deadline_ns() is .Some(due) { wait = std.f64.min(wait, due.to_f64() / NS_PER_MS - now) }
+    for alarm in desk.alarms { wait = std.f64.min(wait, alarm.at_ms - now) }
+    std.f64.ceil(std.f64.max(wait, 0.0)).to_u64()
+}
+
+/// False once the window is to close.
+priv fn take_event(mut scene: ui.Scene<app.Msg>, mut desk: Desk, lines: Lines, mut sh: ui.Window, event: ui.engine.HostEvent) -> bool needs { Around } {
+    match event.kind {
+        ui.engine.EV_QUIT => return !may_close(desk, sh),
+        ui.engine.EV_RESIZE => desk.model.resize(event.a.to_f32() / 16.0, event.b.to_f32() / 16.0),
+        ui.engine.EV_FILES => {
+            take_files(mut scene, mut desk, lines, mut sh, event)
+            return true
+        }
+        ui.engine.EV_SCROLL => {
+            let is_plain = event.a == 0 && (event.mods & CTRL) == 0
+            if is_plain {
+                if desk.wheel == 0.0 { desk.wheel_at_ms = desk.model.at.steady_ms }
+                desk.wheel -= event.b.to_f64() / 16.0 * WHEEL_SCALE
+                return true
+            }
+            let a = std.f64.round(event.a.to_f64() * WHEEL_SCALE).to_i32()
+            let b = std.f64.round(event.b.to_f64() * WHEEL_SCALE).to_i32()
+            return route(mut scene, mut desk, lines, mut sh, ui.engine.HostEvent { a, b, ..event })
+        }
+        _ => (),
+    }
+    route(mut scene, mut desk, lines, mut sh, event)
+}
+
+const CTRL: u32 = 1
+
+priv fn route(mut scene: ui.Scene<app.Msg>, mut desk: Desk, lines: Lines, mut sh: ui.Window, event: ui.engine.HostEvent) -> bool needs { Around } {
+    let is_alive = sh.route_event_with(event, mut scene, mut desk.model, app.draw, on)
+    carry_out_effects(mut desk, lines, sh)
+    is_alive
+}
+
+priv fn may_close(desk: Desk, sh: ui.Window) -> bool needs { Around } {
+    !desk.model.client.is_busy() || does_agree(sh.native_window(), match desk.model.client.locale.lang {
+        .Vi => "Vẫn còn việc đang làm dở. Đóng Slice Player luôn?",
+        _ => "Something is still being worked on. Close Slice Player anyway?",
+    })
+}
+
+/// Hands the program a message.
+priv fn tell(mut scene: ui.Scene<app.Msg>, mut desk: Desk, lines: Lines, mut sh: ui.Window, move msg: client.Msg) needs { Around } {
+    ui.dispatch_with(mut scene, mut desk.model, .Client(msg), app.draw, on)
+    carry_out_effects(mut desk, lines, sh)
+}
+
+priv fn take_files(mut scene: ui.Scene<app.Msg>, mut desk: Desk, lines: Lines, mut sh: ui.Window, event: ui.engine.HostEvent) needs { Around } {
+    let input = sh.event_input(event, 0.0, 0.0)
+    if input is .Some(.FilesDropped { paths, .. }) {
+        desk.are_files_over = false
+        tell(mut scene, mut desk, lines, mut sh, .Dropped { files: files_at(paths) })
+        return
+    }
+    let are_over = input is .Some(.FilesOver { .. })
+    if are_over != desk.are_files_over {
+        desk.are_files_over = are_over
+        tell(mut scene, mut desk, lines, mut sh, .FilesOver { are_over })
+    }
+}
+
+/// What happened besides the events: the news of the threads, alarms, media keys and the wheel's glide.
+priv fn catch_up(mut scene: ui.Scene<app.Msg>, mut desk: Desk, lines: Lines, mut sh: ui.Window) needs { Around } {
+    let uploads: u64 = 0
+    while uploads < MAX_UPLOADS_PER_FRAME && Inbox.take() is .Some(news) {
+        match move news {
+            .Told(msg) => tell(mut scene, mut desk, lines, mut sh, msg),
+            .Answered { id, outcome } => if desk.waiting.remove(id) is .Some(asked) {
+                tell(mut scene, mut desk, lines, mut sh, .Answered { asked, outcome })
+            },
+            .Painted(cover) => {
+                uploads += 1
+                add_cover(mut desk.covers, mut sh, cover)
+            }
+        }
+    }
+    while due_timer(mut desk) is .Some(timer) { tell(mut scene, mut desk, lines, mut sh, .Elapsed(timer)) }
+    while ui.desktop.MediaControls.take_button() is .Some(button) {
+        tell(mut scene, mut desk, lines, mut sh, .Player(match button {
+            .Play => .Resume,
+            .Pause => .Pause,
+            .Next => .Next,
+            .Previous => .Previous,
+        }))
+    }
+    if desk.wheel != 0.0 {
+        let turned = turn_wheel(mut desk)
+        let b = std.f64.round(-turned * 16.0).to_i32()
+        let _ = route(mut scene, mut desk, lines, mut sh, host_event(ui.engine.EV_SCROLL, b))
+    }
+    let _ = route(mut scene, mut desk, lines, mut sh, host_event(ui.engine.EV_TICK, 0))
+    let jobs = std.mem.take(mut desk.covers.jobs)
+    for job in move jobs { let _ = lines.covers.send(job) }
+}
+
+priv fn host_event(kind: u32, b: i32) -> ui.engine.HostEvent needs { ui.WindowHost } {
+    ui.engine.HostEvent { kind, mods: 0, a: 0, b, t_ns: ui.WindowHost.now_ns() }
+}
+
+priv fn due_timer(mut desk: Desk) -> Option<client.Timer> {
+    for i in 0..desk.alarms.len() {
+        if desk.alarms[i].at_ms <= desk.model.at.steady_ms { return (try desk.alarms.swap_remove(i)).ok().map { move alarm => alarm.timer } }
+    }
+    .None
+}
+
+/// The points to scroll now. A notch of the wheel is a glide, not a jump.
+priv fn turn_wheel(mut desk: Desk) -> f64 {
+    let now = desk.model.at.steady_ms
+    let part = 1.0 - std.f64.exp(-std.f64.min(now - desk.wheel_at_ms, 50.0) / WHEEL_EASE_MS)
+    desk.wheel_at_ms = now
+    let turned = if std.f64.abs(desk.wheel) < 1.0 { desk.wheel } else { desk.wheel * part }
+    desk.wheel = if std.f64.abs(desk.wheel) < 1.0 { 0.0 } else { desk.wheel - turned }
+    turned
+}
+
+priv fn carry_out_effects(mut desk: Desk, lines: Lines, sh: ui.Window) needs { Around } {
+    let effects = std.mem.take(mut desk.model.effects)
+    for effect in move effects {
+        match move effect {
+            .Ask { asked, request } => {
+                desk.asked += 1
+                desk.waiting.insert(desk.asked, asked)
+                let _ = lines.jobs.send(Job { id: desk.asked, request })
+            }
+            .Player(command) => { let _ = lines.music.send(command) }
+            .StudioPlayer(command) => { let _ = lines.studio.send(command) }
+            .StartTimer { timer, after_ms } => desk.alarms.push(Alarm { timer, at_ms: desk.model.at.steady_ms + after_ms.to_f64() }),
+            .CopyText { text, copied } => if sh.clipboard_write(text) { Inbox.put(.Told(.Copied(copied))) },
+            .Abandon(asked) => forget(mut desk, asked),
+            .PickFiles(purpose) => { let _ = lines.dialogs.send(purpose) }
+            .Connect => Inbox.put(.Told(.Live(.Connected))),
+            .ShowMedia(card) => show_media(card),
+            // The app scrolls by itself
+            .ShowRow(_) => (),
+        }
+    }
+}
+
+/// The work goes on, but its answer comes to nothing.
+priv fn forget(mut desk: Desk, asked: client.Asked) {
+    for id in desk.waiting.keys_view() {
+        if desk.waiting.get_view(id) is .Some(waits) && waits == asked {
+            let _ = desk.waiting.remove(id)
+            return
+        }
+    }
+}
+
+priv fn show_media(card: client.MediaCard) needs { ui.desktop.MediaControls } {
+    let is_empty = card.title.is_empty()
+    if !is_empty { let _ = try ui.desktop.MediaControls.show(ui.desktop.NowPlaying { title: card.title.clone(), artist: card.artist.clone() }) }
+    let _ = try ui.desktop.MediaControls.set_playback(if is_empty { .Stopped } else if card.is_playing { .Playing } else { .Paused })
+}

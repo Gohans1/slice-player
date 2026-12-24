@@ -1,0 +1,121 @@
+namespace native
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host, std.tasks.PoolTasks, winsqlite.Lib, media.FileAttributes, Windows,
+            audio_out.Win, audio_out.Player.Native(FFMPEG.clone()),
+            ui.WindowHost, ui.fonts.embed.FontsSys, IconFile, ui.desktop.DesktopSys, ui.desktop.Host.Live,
+            ui.desktop.InstanceSys, ui.desktop.MediaSys, ui.desktop.SingleInstance.Live, ui.desktop.MediaControls.Live,
+        } {
+            provide { PlayerForStudio } {
+                provide { audio_out.Player.Native(FFMPEG.clone()) } { start() }
+            }
+        }
+    }
+}
+
+priv fn start() -> u8
+    needs {
+        winsqlite.Lib, media.FileAttributes, std.tasks.Tasks, Windows, Players, ui.desktop.Host,
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
+        ui.WindowHost, ui.fonts.embed.FontsSys, IconFile, ui.desktop.SingleInstance, ui.desktop.MediaControls,
+    }
+{
+    // The window of the program already running has come to the front
+    if (try ui.desktop.SingleInstance.claim("slice-player-blood")) is .Ok(.Running) { return 0 }
+    let data_dir = std.sys.Env.var("SLICE_DATA_DIR") ?? std.path.join_in(std.path.host_flavor(), program_folder(), "data")
+    let folder = engine.DataFolder.open(data_dir) catch {
+        e => {
+            show_error(e.message())
+            return 1
+        }
+    }
+    defer folder.close()
+    let paths = folder.paths.clone()
+    run(paths, folder.settings_path) catch {
+        winsqlite.Failure { message, .. } => {
+            show_error("The library can't be opened: $message")
+            1
+        }
+        e => {
+            show_error("The library can't be brought up to date: $e")
+            1
+        }
+    }
+}
+
+priv fn run(paths: ingest.LibraryPaths, settings_path: str) -> u8
+    needs {
+        winsqlite.Lib, media.FileAttributes, std.tasks.Tasks, Windows, Players, ui.desktop.Host,
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio,
+        ui.WindowHost, ui.fonts.embed.FontsSys, IconFile, ui.desktop.SingleInstance, ui.desktop.MediaControls,
+    }
+    fails { sql.Error, winsqlite.Failure }
+{
+    provide {
+        NewsForWindow,
+        EventsToWindow,
+        winsqlite.Open(paths.db_path, .{}),
+        ingest.Ingest.Memory(ingest.IngestConfig { paths: paths.clone() }),
+        engine.Settings.File(settings_path),
+        engine.Parts,
+    } {
+        engine.start()?
+        work(std.path.join_in(std.path.host_flavor(), paths.data_dir, "cache/web-covers"))
+    }
+}
+
+/// Runs the window and the threads that work for it.
+priv fn work(covers_dir: str) -> u8
+    needs {
+        engine.Services, engine.Loudness, Inbox, Windows, Players, ui.desktop.Host, std.sys.Env, std.tasks.Tasks,
+        ui.WindowHost, ui.fonts.embed.FontsSys, IconFile, ui.desktop.SingleInstance, ui.desktop.MediaControls,
+    }
+{
+    let _ = try std.sys.Fs.make_dir_all(covers_dir)
+    let downloads_dir = std.path.join_in(std.path.host_flavor(), std.sys.Env.var("USERPROFILE") ?? ".", "Downloads")
+    let seed = std.sys.Clock.wall().ns.to_u64()
+    let jobs = std.sync.Channel.new<Job>(0)
+    let covers = std.sync.Channel.new<CoverJob>(0)
+    let downloads = std.sync.Channel.new<CoverJob>(0)
+    let music = std.sync.Channel.new<playback.Command>(0)
+    let studio = std.sync.Channel.new<playback.Command>(0)
+    let dialogs = std.sync.Channel.new<client.FilesFor>(0)
+    let is_shown = false
+    scope {
+        let engine_workers = fork { engine.run_workers() }
+        let requests = fork { run_requests(jobs, downloads_dir) }
+        let painters = fork { run_painters(covers, downloads, covers_dir) }
+        let downloaders = fork { run_downloads(downloads, covers_dir) }
+        let music_player = fork { run_player(music, .Music) }
+        let studio_player = fork { run_player(studio, .Studio) }
+        let picker = fork { pick_files(dialogs) }
+        is_shown = run_window(Lines { jobs, covers, music, studio, dialogs }, seed)
+        music.close()
+        studio.close()
+        covers.close()
+        downloads.close()
+        dialogs.close()
+        jobs.close()
+        std.tasks.Task.join_ok(move music_player)
+        std.tasks.Task.join_ok(move studio_player)
+        std.tasks.Task.join_ok(move painters)
+        ingest.abort()
+        std.tasks.Task.join_ok(move requests)
+        engine.stop()
+        std.tasks.Task.join_ok(move engine_workers)
+        // All that matters is saved by now, and a download or a dialog left open can take its time
+        if is_shown { Windows.exit_process(0) }
+        std.tasks.Task.join_ok(move downloaders)
+        std.tasks.Task.join_ok(move picker)
+    }
+    std.sync.Channel.release<Job>(move jobs)
+    std.sync.Channel.release<CoverJob>(move covers)
+    std.sync.Channel.release<CoverJob>(move downloads)
+    std.sync.Channel.release<playback.Command>(move music)
+    std.sync.Channel.release<playback.Command>(move studio)
+    std.sync.Channel.release<client.FilesFor>(move dialogs)
+    show_error("The window can't be opened. Slice Player needs a graphics driver with Direct3D 12.")
+    1
+}

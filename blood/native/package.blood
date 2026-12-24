@@ -1,0 +1,37 @@
+/// The desktop program (`namespace native`): `app` in a window of its own, with the engine and the player in
+/// the same process. The window's thread never waits: requests, covers, sound and dialogs have threads of
+/// their own, and what comes of them arrives through `Inbox`.
+Package {
+    name: "native"
+    entry: "native.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "api" },
+        Dep { name: "app", allow_ffi: true },
+        Dep { name: "audio_out", allow_ffi: true, caps: [.Clock, .Fs, .Process] },
+        Dep { name: "client" },
+        Dep { name: "engine", allow_ffi: true, caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio] },
+        Dep { name: "engine_api" },
+        Dep { name: "i18n" },
+        Dep { name: "icons" },
+        Dep { name: "image", source: .Blood },
+        Dep { name: "ingest", allow_ffi: true, caps: [.Clock, .Fs, .Process, .Random, .Stdio] },
+        Dep { name: "kit", allow_ffi: true },
+        Dep { name: "media", allow_ffi: true, caps: [.Clock, .Fs, .Process, .Stdio] },
+        Dep { name: "playback" },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+        Dep { name: "ui", allow_ffi: true },
+        Dep { name: "ui.desktop", allow_ffi: true },
+        Dep { name: "ui.fonts" },
+        Dep { name: "ui.fonts.embed", allow_ffi: true },
+        Dep { name: "ui.tokens" },
+        Dep { name: "winsqlite", allow_ffi: true, caps: [.Clock] },
+    ]
+    ffi: Ffi {
+        symbols: ["ExitProcess", "GetModuleFileNameW", "GetTimeZoneInformation", "GetUserDefaultLocaleName", "MessageBoxW", "PostMessageW", "URLDownloadToFileW", "slice_player_icon_*"]
+        windows: Link {
+            libs: ["kernel32", "user32", "urlmon"]
+            c_sources: ["win/program.c"], c_flags: ["-std=c23", "-Wall", "-Wextra"]
+        }
+    }
+}

@@ -1,0 +1,40 @@
+/// What the other threads have for the window.
+namespace native
+
+priv enum News {
+    Told(client.Msg),
+    /// The request the window numbered `id` was carried out.
+    Answered { id: u64, outcome: client.Outcome },
+    Painted(PaintedCover),
+}
+
+priv shareable service Inbox {
+    fn put(move news: News);
+    fn take() -> Option<News>;
+    /// The window to wake when something arrives, 0 for none.
+    fn wake(window: u64);
+}
+
+const WM_NULL: u32 = 0
+
+priv layer NewsForWindow: Inbox needs { Windows } {
+    let waiting: std.sync.Channel<News> = open_news()
+    defer close_news(move waiting)
+    let window: Atomic<u64> = Atomic.new(0)
+
+    fn put(move news: News) {
+        let _ = waiting.try_send(news)
+        let sleeper = window.load(.Acquire)
+        if sleeper != 0 { let _ = Windows.post_message(sleeper, WM_NULL, 0, 0) }
+    }
+    fn take() -> Option<News> { waiting.try_recv().ok() }
+    fn wake(sleeper: u64) { window.store(sleeper, .Release) }
+}
+
+priv fn open_news() -> std.sync.Channel<News> { std.sync.Channel.new(0) }
+priv fn close_news(move waiting: std.sync.Channel<News>) { waiting.release() }
+
+/// The engine's news goes to the window.
+priv layer EventsToWindow: api.Events needs { Inbox } {
+    fn emit(event: api.Event) { Inbox.put(.Told(.Live(.Event(event.clone())))) }
+}

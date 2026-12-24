@@ -1,0 +1,56 @@
+/// What may take long, away from the window: requests to the engine and the dialogs of Windows.
+namespace native
+
+/// A request, under the number the window waits for it by.
+priv struct Job { id: u64, request: engine_api.Request }
+
+/// Runs until `jobs` closes. `downloads` is the user's folder for them.
+/// 12 side by side: a few long ones, such as a backup, leave room for the quick ones.
+priv fn run_requests(jobs: std.sync.Channel<Job>, downloads: str) needs { engine.Services, Inbox, ui.desktop.Host, std.tasks.Tasks } {
+    let _ = all {
+        answer_requests(jobs, downloads), answer_requests(jobs, downloads), answer_requests(jobs, downloads), answer_requests(jobs, downloads),
+        answer_requests(jobs, downloads), answer_requests(jobs, downloads), answer_requests(jobs, downloads), answer_requests(jobs, downloads),
+        answer_requests(jobs, downloads), answer_requests(jobs, downloads), answer_requests(jobs, downloads), answer_requests(jobs, downloads),
+    }
+}
+
+priv fn answer_requests(jobs: std.sync.Channel<Job>, downloads: str) needs { engine.Services, Inbox, ui.desktop.Host } {
+    while (try jobs.recv()).ok() is .Some(job) {
+        let result = if job.request is .ExportLibrary { .. } { try export_library(downloads) } else { try engine.run(job.request) }
+        Inbox.put(.Answered { id: job.id, outcome: client.Outcome.of(move result) })
+    }
+}
+
+/// Saves a backup where a browser would put a download, and shows it there.
+priv fn export_library(folder: str) -> engine_api.Reply needs { engine.Services, ui.desktop.Host } fails { engine_api.Error } {
+    let path = std.path.join_in(std.path.host_flavor(), folder, engine.backup_file_name(std.sys.Clock.wall()))
+    let reply = engine.run(.ExportLibrary { destination: path.clone() })?
+    let _ = try ui.desktop.reveal_file(path)
+    move reply
+}
+
+const SONG_FILES: [str; 9] = ["flac", "mp3", "m4a", "wav", "ogg", "opus", "webm", "aac", "mp4"]
+const BACKUP_FILES: [str; 2] = ["gz", "tar"]
+
+/// Opens a dialog for every purpose that arrives, one after the other.
+priv fn pick_files(wanted: std.sync.Channel<client.FilesFor>) needs { Inbox, ui.desktop.Host, std.sys.Fs } {
+    while (try wanted.recv()).ok() is .Some(purpose) {
+        let is_songs = purpose == .Songs
+        let extensions: Vec<str> = []
+        if is_songs { for name in SONG_FILES { extensions.push(name.clone()) } } else { for name in BACKUP_FILES { extensions.push(name.clone()) } }
+        let picked = try ui.desktop.open_files(ui.desktop.OpenFileOptions { allows_multiple: is_songs, allowed_extensions: extensions })
+        if picked is .Ok(.Some(paths)) { Inbox.put(.Told(.Picked { purpose, files: files_at(paths) })) }
+    }
+}
+
+/// The files at these places. Folders and what can't be read are left out.
+priv fn files_at(paths: Vec<str>) -> Vec<engine_api.PickedFile> needs { std.sys.Fs } {
+    let files: Vec<engine_api.PickedFile> = []
+    for path in paths {
+        let info = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        if info.kind != .File { continue }
+        let name = std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone()
+        files.push(engine_api.PickedFile { name, size: info.len, source: path.clone() })
+    }
+    files
+}

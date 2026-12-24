@@ -1,0 +1,74 @@
+/// What the program asks of Windows itself.
+namespace native
+
+/// `shareable` holds because Windows lets any thread make these calls.
+priv shareable extern service Windows {
+    priv fn module_file(module: u64, @ptr mut name: [u16], room: u32) -> u32 = "GetModuleFileNameW";
+    priv fn time_zone(@ptr mut zone: [i32]) -> u32 = "GetTimeZoneInformation";
+    priv fn locale(@ptr mut name: [u16], room: i32) -> i32 = "GetUserDefaultLocaleName";
+    priv fn message_box(window: u64, @ptr text: [u16], @ptr caption: [u16], kind: u32) -> i32 = "MessageBoxW";
+    priv fn exit_process(status: u32) = "ExitProcess";
+    priv fn post_message(window: u64, message: u32, w: u64, l: i64) -> i32 = "PostMessageW";
+    priv fn download(caller: u64, @ptr url: [u16], @ptr path: [u16], reserved: u32, progress: u64) -> i32 = "URLDownloadToFileW";
+}
+
+/// The `.ico` file linked into the program.
+priv extern service IconFile {
+    priv fn size() -> u64 = "slice_player_icon_size";
+    priv fn read(mut out: [u8]) -> u64 = "slice_player_icon_read";
+}
+
+const MAX_PATH_UNITS: u32 = 32_768
+const LOCALE_UNITS: u64 = 85
+/// The size of `TIME_ZONE_INFORMATION` in 32-bit words, and where its three offsets are, in minutes.
+const ZONE_WORDS: u64 = 43
+const BIAS: u64 = 0
+const STANDARD_BIAS: u64 = 21
+const DAYLIGHT_BIAS: u64 = 42
+const IS_DAYLIGHT: u32 = 2
+
+const ERROR_BOX: u32 = 0x10
+const QUESTION_BOX: u32 = 0x24
+const ANSWER_YES: i32 = 6
+
+priv fn text_of(units: [u16], len: u64) -> str { std.utf16.utf16_to_utf8_lossy(units[0..len]) }
+
+priv fn icon() -> Vec<u8> needs { IconFile } {
+    let bytes: Vec<u8> = Vec.filled(IconFile.size(), 0u8)
+    let _ = IconFile.read(mut bytes.items.slice_mut(0, bytes.len()))
+    bytes
+}
+
+/// The folder the program is in.
+priv fn program_folder() -> str needs { Windows } {
+    let name: Vec<u16> = Vec.filled(MAX_PATH_UNITS.to_u64(), 0u16)
+    let len = Windows.module_file(0, mut name.items.slice_mut(0, name.len()), MAX_PATH_UNITS)
+    std.path.parent_in(std.path.host_flavor(), text_of(name, len.to_u64())) ?? "."
+}
+
+priv fn utc_offset_minutes() -> i64 needs { Windows } {
+    let zone: [i32; 43] = [0; 43]
+    let season = Windows.time_zone(mut zone)
+    let bias = zone[BIAS] + if season == IS_DAYLIGHT { zone[DAYLIGHT_BIAS] } else { zone[STANDARD_BIAS] }
+    -bias.to_i64()
+}
+
+/// The user's language, `vi-VN`.
+priv fn language() -> str needs { Windows } {
+    let name: [u16; 85] = [0; 85]
+    let len = Windows.locale(mut name, LOCALE_UNITS.to_i32())
+    if len > 1 { text_of(name, (len - 1).to_u64()) } else { "en" }
+}
+
+priv fn show_error(text: str) needs { Windows } {
+    let _ = Windows.message_box(0, std.sys.utf8_to_utf16_nul(text), std.sys.utf8_to_utf16_nul(TITLE), ERROR_BOX)
+}
+
+priv fn does_agree(window: u64, question: str) -> bool needs { Windows } {
+    Windows.message_box(window, std.sys.utf8_to_utf16_nul(question), std.sys.utf8_to_utf16_nul(TITLE), QUESTION_BOX) == ANSWER_YES
+}
+
+/// Fetches a file the way the user's browser would: with Windows' own certificates and proxy.
+priv fn download(url: str, path: str) -> bool needs { Windows } {
+    Windows.download(0, std.sys.utf8_to_utf16_nul(url), std.sys.utf8_to_utf16_nul(path), 0, 0) == 0
+}
